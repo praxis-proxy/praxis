@@ -160,23 +160,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   value PPE can use as the policy session, as `X-Session-Id` was before. It is
   optional and off by default. The value becomes `agent.asserted_session_id`,
   which PPE uses only when neither a host session nor a verified `session_id`
-  claim is present, binds to the authenticated subject, and records in audit
-  with the source `asserted`. A caller that can set the header can leave a
-  tainted session by sending a new value, so choose the name by what sets it:
-  any name, such as `x-session-id`, when a gateway in front of Praxis sets or
-  strips it, and a reserved name, such as `x-praxis-session-id`, when a Praxis
-  filter writes it. The filter warns at load for a name outside the reserved
-  prefixes. It keeps existing `X-Session-Id` deployments working
-  (`session_id_header: x-session-id`), and covers callers whose credentials
-  cannot carry a `session_id` claim, such as one workload identity serving
-  many conversations behind a trusted orchestrator, or API key and service
-  account callers. A Limitador binding that read `agent.session_id` from the
-  header reads `agent.asserted_session_id` instead. The value is read where
-  `policy` decides, after the header writes of the filters that ran before
-  that point, and a client header that no filter wrote and that arrived on
-  several lines or as non-text bytes is ignored. Setting the option turns head
-  admission off, as `context_headers` does. A value that is not a valid header
-  name fails the load.
+  claim is present, keys by the authenticated subject, the calling workload
+  and this gateway, and records in audit with the source `asserted`. A caller
+  that can set the header can leave a tainted session by sending a new value
+  or none, so use it only when a gateway in front of Praxis always sets the
+  header or strips the client's copy; the filter warns at load. Filters inside
+  Praxis cannot reliably control it: a policy with entity or LLM routes or
+  `body_access: read_write` reads it before any filter's `on_request` runs, so
+  `headers` writes and removals do not count. It covers deployments that
+  scoped sessions by `X-Session-Id` (`session_id_header: x-session-id`),
+  though the header now ranks below a verified `session_id` claim and labels
+  stored under the old `agent` session keys are not carried over, and callers
+  whose credentials cannot carry a `session_id` claim, such as one workload
+  identity serving many conversations behind a trusted orchestrator, or API
+  key and service account callers. Set `global.session_store.ttl_seconds` in
+  the policy, since asserted sessions fill a per-subject budget of their own
+  until they expire. A Limitador binding that read `agent.session_id` from the
+  header reads `agent.asserted_session_id` instead. The value is read once
+  where `policy` decides, and a client header that arrived on several lines or
+  as non-text bytes is ignored. Setting the option turns head admission off,
+  as `context_headers` does. A value that is not a valid header name, or that
+  names a credential header such as `authorization` or `cookie`, fails the
+  load.
 
 ### Changed
 

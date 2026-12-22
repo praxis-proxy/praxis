@@ -230,42 +230,45 @@ pub(crate) struct PolicyFilterConfig {
     /// ```
     #[serde(default)]
     pub dpop_replay_store: DpopReplayStore,
-    /// Request header whose value becomes `agent.asserted_session_id`, a
-    /// session id the request names and nothing verifies. Unset by default,
-    /// so no header selects the session and the engine scopes taint to the
-    /// verified `session_id` token claim, else to the caller's identity.
+    /// Request header whose value becomes `agent.asserted_session_id`, a session
+    /// id the request names and nothing verifies. Unset by default, so no header
+    /// selects the session and the engine scopes taint to the verified
+    /// `session_id` token claim, else to the caller's identity.
     ///
     /// PPE uses the header's session only when neither a host session nor a
-    /// verified `session_id` claim is present, so it can split an
-    /// identity-derived session but never a verified login. The session stays
-    /// bound to the resolved subject, so the same value under another subject
-    /// is a different session, and audit records its source as `asserted`.
-    /// The header still reaches the upstream unchanged.
+    /// verified `session_id` claim is present, so it can split an identity-
+    /// derived session but never a verified login. The session is keyed by the
+    /// resolved subject, the calling workload and this gateway, as the identity
+    /// session is, so the same value under another subject or agent is a
+    /// different session, and audit records its source as `asserted`. Asserted
+    /// sessions fill a per-subject budget of their own, so set
+    /// `global.session_store.ttl_seconds` in the policy. The header still reaches
+    /// the upstream unchanged.
     ///
-    /// A caller that can set the header picks its own session and can shed
-    /// taint by sending a fresh value, so the name depends on what sets it:
+    /// A caller that can set the header picks its own session and can shed taint
+    /// by sending a fresh value, or by leaving it out, since falling back to the
+    /// identity session is also a session switch. Use it only when a gateway in
+    /// front of Praxis always sets the header or strips the client's copy; Praxis
+    /// uses the value as it arrives, and the filter warns at load. Filters inside
+    /// Praxis cannot reliably control it: a policy with entity or LLM routes or
+    /// `body_access: read_write` reads it before any filter's `on_request` runs,
+    /// so a `headers` filter's writes and removals do not count. A reserved name
+    /// such as `x-praxis-session-id` keeps client copies out, but only a write
+    /// made before that point counts, such as a `json_body_field` promotion,
+    /// whose value comes from the client.
     ///
-    /// - A gateway in front of Praxis that sets or strips the header can use any name, such as `x-session-id`. Praxis
-    ///   uses the value as it arrives, and the filter warns at load that the gateway must control a name outside the
-    ///   reserved prefixes.
-    /// - When a Praxis filter writes the header, use a reserved name such as `x-praxis-session-id`. Clients cannot
-    ///   send one, so a request whose writer has not run yet falls back to the identity session, never to a client's
-    ///   value.
+    /// The value is read once, where this filter decides: at admission, or for
+    /// entity routes at the end of the request body. Conflicting values, or a
+    /// client header that arrived on several lines or as non-text bytes and that
+    /// no filter rewrote, leave no asserted session. Setting this turns head
+    /// admission off, as `context_headers` does. A credential header
+    /// (`authorization`, `proxy-authorization`, `cookie`, `set-cookie`, or one an
+    /// identity resolver reads) fails the load.
     ///
-    /// The value is read once, where this filter decides: at admission, or
-    /// for entity routes at the end of the request body. It reflects the
-    /// header writes of the filters that ran before that point, whatever the
-    /// client sent. When a later filter buffers the request body, admission
-    /// can come before earlier filters' `on_request`, so their writes there
-    /// are not seen. Conflicting values, or a client header that no
-    /// filter wrote and that arrived on several lines or as non-text bytes,
-    /// leave no asserted session. Setting this turns head admission off, as
-    /// `context_headers` does.
-    ///
-    /// It suits deployments that scoped sessions by `X-Session-Id`, and
-    /// callers whose credentials cannot carry a `session_id` claim, such as
-    /// one workload identity serving many conversations behind a trusted
-    /// orchestrator, or API key and service account callers.
+    /// It suits deployments that scoped sessions by `X-Session-Id`, and callers
+    /// whose credentials cannot carry a `session_id` claim, such as one workload
+    /// identity serving many conversations behind a trusted orchestrator, or API
+    /// key and service account callers.
     ///
     /// ```yaml
     /// session_id_header: x-session-id

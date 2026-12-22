@@ -1195,17 +1195,6 @@ impl PolicyFilter {
         cfg.session_id_header = cfg
             .normalized_session_id_header()
             .map_err(|e| -> FilterError { format!("policy: {e}").into() })?;
-        if let Some(name) = cfg.session_id_header.as_deref()
-            && !praxis_core::reserved_headers::is_reserved(name)
-        {
-            tracing::warn!(
-                target: "policy.filter",
-                "policy: session_id_header `{name}` is not a reserved name, so Praxis uses its value as it \
-                 arrives and a client that sends it picks its own policy session; a gateway in front of \
-                 Praxis must set or strip it. When a Praxis filter writes the header, use a reserved name \
-                 such as `x-praxis-session-id`"
-            );
-        }
         cfg.secrets
             .validate()
             .map_err(|e| -> FilterError { format!("policy: {e}").into() })?;
@@ -1424,6 +1413,7 @@ impl PolicyFilter {
         }
         Self::warn_on_inert_inference_defaults(&policy_config, llm_routes);
         super::credential_warning::warn_on_forwarded_credentials(&policy_config);
+        Self::check_session_id_header(&cfg, &policy_config)?;
         warn_on_rate_limits(&policy_config, &cfg.config_path);
         Self::warn_on_entity_response_gaps(&cfg, mcp_post_tool, mcp_post_prompt_resource);
 
@@ -1821,6 +1811,52 @@ impl PolicyFilter {
              a separate listener/filter. A route-scoped `authentication:` list or \
              `assertions.request.credential` opt-in is unaffected and may stay."
         ))
+    }
+
+    /// Warn which writers can set `session_id_header`, and refuse one that
+    /// carries a credential: the value would become
+    /// `agent.asserted_session_id`, which plugins and PDPs can read, and a
+    /// session that changes with every token refresh. Kept out of line so it
+    /// does not grow `build`'s stack frame.
+    #[inline(never)]
+    fn check_session_id_header(cfg: &PolicyFilterConfig, policy: &PolicyConfig) -> Result<(), FilterError> {
+        const CREDENTIAL_HEADERS: [&str; 4] = ["authorization", "proxy-authorization", "cookie", "set-cookie"];
+        let Some(name) = cfg.session_id_header.as_deref() else {
+            return Ok(());
+        };
+        let resolver_reads = super::credential_warning::resolver_headers(policy)
+            .iter()
+            .any(|header| header.eq_ignore_ascii_case(name));
+        if CREDENTIAL_HEADERS.contains(&name) || resolver_reads {
+            return Err(format!(
+                "policy: session_id_header `{name}` carries a credential, which would become a session id that \
+                 plugins can read; name a header that carries only the session"
+            )
+            .into());
+        }
+        Self::warn_on_session_id_header(name);
+        Ok(())
+    }
+
+    /// Warn which writers can set `session_id_header` before policy reads it.
+    fn warn_on_session_id_header(name: &str) {
+        if praxis_core::reserved_headers::is_reserved(name) {
+            tracing::warn!(
+                target: "policy.filter",
+                "policy: session_id_header `{name}` is a reserved name, so only a Praxis filter can set it, and a \
+                 policy with entity or LLM routes or `body_access: read_write` reads it before any filter's \
+                 `on_request` runs; only a write made before that counts, such as a `json_body_field` promotion, \
+                 whose value comes from the client"
+            );
+        } else {
+            tracing::warn!(
+                target: "policy.filter",
+                "policy: session_id_header `{name}` is not a reserved name, so Praxis uses its value as it arrives \
+                 and a client that sends it picks its own policy session; a gateway in front of Praxis must set or \
+                 strip it. Filters inside Praxis cannot reliably change it: a policy with entity or LLM routes or \
+                 `body_access: read_write` reads it before any filter's `on_request` runs"
+            );
+        }
     }
 
     /// Warn when inference defaults have no route to apply them.

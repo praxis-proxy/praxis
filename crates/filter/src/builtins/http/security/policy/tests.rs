@@ -522,8 +522,11 @@ async fn dispatch_tool_session(
     dispatch_tool_session_after(filter, token, tool, session_header, |_ctx| {}).await
 }
 
-/// Like [`dispatch_tool_session`], with `earlier` standing in for a filter
-/// that ran before `policy` and queued header writes.
+/// Like [`dispatch_tool_session`], with `earlier` standing in for header
+/// writes queued before `policy` reads the session. In a pipeline, an entity
+/// route reads it during the body pre-read, so only writers that run before
+/// that, such as body hooks, reach it; see
+/// `a_headers_filter_cannot_set_the_session_for_an_entity_route`.
 async fn dispatch_tool_session_after(
     filter: &PolicyFilter,
     token: &str,
@@ -4406,9 +4409,9 @@ async fn the_session_claim_takes_precedence_over_session_id_header() {
     }
 }
 
-/// The header's session follows an earlier filter's writes, not the client's
-/// value: an overwrite selects the written session, a removal leaves the
-/// identity-derived session, and a set alone selects the written session.
+/// The header's session follows writes queued before the read, not the
+/// client's value: an overwrite selects the written session, a removal leaves
+/// the identity-derived session, and a set alone selects the written session.
 #[tokio::test(flavor = "multi_thread")]
 #[expect(clippy::too_many_lines, reason = "one scenario across four requests")]
 async fn session_id_header_follows_earlier_filter_writes() {
@@ -4457,8 +4460,8 @@ async fn session_id_header_follows_earlier_filter_writes() {
     );
 }
 
-/// Entity routes read the header at the end of the body, so an earlier filter
-/// that writes it only on the last chunk still decides the session.
+/// Entity routes read the header at the end of the body, so a body-hook
+/// writer that writes it only on the last chunk still decides the session.
 #[tokio::test(flavor = "multi_thread")]
 #[expect(clippy::too_many_lines, reason = "one request delivered in two chunks")]
 async fn a_session_id_header_written_on_the_last_chunk_decides_the_session() {
@@ -4551,8 +4554,8 @@ async fn a_session_id_header_on_two_lines_is_ignored() {
     );
 }
 
-/// An earlier filter's write decides the session even when the client sent
-/// the header on two lines, so duplicate lines cannot shed the written session.
+/// A write queued before the read decides the session even when the client
+/// sent the header on two lines, so duplicate lines cannot shed it.
 #[tokio::test(flavor = "multi_thread")]
 #[expect(clippy::too_many_lines, reason = "inline request with two header lines")]
 async fn a_written_session_id_header_outranks_duplicate_client_lines() {
@@ -4625,7 +4628,7 @@ fn a_session_id_header_outside_the_reserved_prefixes_warns_at_load() {
 }
 
 #[test]
-fn a_reserved_session_id_header_does_not_warn() {
+fn a_reserved_session_id_header_warns_about_the_read_order() {
     let (_dir, path) = write_taint_config();
     let cfg = PolicyFilterConfig {
         session_id_header: Some("x-praxis-session-id".into()),
@@ -4633,8 +4636,90 @@ fn a_reserved_session_id_header_does_not_warn() {
     };
     let logs = capture_warnings(|| drop(PolicyFilter::new(cfg, None).expect("filter should construct")));
     assert!(
-        !logs.contains("session_id_header"),
-        "clients cannot send a reserved name, so it must not warn; got {logs}",
+        logs.contains("session_id_header `x-praxis-session-id` is a reserved name")
+            && logs.contains("before any filter's `on_request` runs")
+            && logs.contains("json_body_field"),
+        "a reserved name must warn which writers count; got {logs}",
+    );
+}
+
+/// A credential header would become a readable session id, so it fails
+/// construction, whether it is a well-known one or the one a resolver reads.
+#[test]
+fn a_credential_session_id_header_is_refused() {
+    let (_dir, path) = write_taint_config();
+    for name in ["Authorization", "proxy-authorization", "Cookie", "set-cookie"] {
+        let cfg = PolicyFilterConfig {
+            session_id_header: Some(name.into()),
+            ..filter_config(path.clone())
+        };
+        let Err(err) = PolicyFilter::new(cfg, None) else {
+            panic!("session_id_header `{name}` must fail construction");
+        };
+        assert!(err.to_string().contains("carries a credential"), "{name}: {err}");
+    }
+}
+
+/// Run a `tools/call` through `pipeline` in `StreamBuffer` order, every body
+/// hook before any `on_request`, and report whether policy found the marker.
+#[expect(clippy::too_many_lines, reason = "one request built and run through both phases")]
+async fn pipeline_tool_call_marked(pipeline: &FilterPipeline, token: &str, tool: &str, session: &str) -> bool {
+    let mut req = make_request(Method::POST, "/");
+    req.headers.insert(
+        "Authorization",
+        HeaderValue::from_str(&format!("Bearer {token}")).expect("header value"),
+    );
+    req.headers
+        .insert("X-Session-Id", HeaderValue::from_str(session).expect("session header"));
+    let mut ctx = make_filter_context(&req);
+    ctx.filter_metadata
+        .insert("mcp.method", "tools/call")
+        .expect("entry must fit in the filter's metadata");
+    ctx.filter_metadata
+        .insert("mcp.name", tool)
+        .expect("entry must fit in the filter's metadata");
+    let body = bytes::Bytes::from(
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": {}}})
+            .to_string(),
+    );
+    let marked = |action: &FilterAction| matches!(action, FilterAction::Reject(rejection) if has_header(rejection, "x-policy-violation", "session_marked"));
+    let body_action = pipeline
+        .execute_http_request_body(&mut ctx, &mut Some(body), true)
+        .await
+        .expect("body phase ran");
+    if marked(&body_action) {
+        return true;
+    }
+    let request_action = pipeline
+        .execute_http_request(&mut ctx)
+        .await
+        .expect("request phase ran");
+    marked(&request_action)
+}
+
+/// An entity route reads the session during the body pre-read, before any
+/// filter's `on_request`, so a `headers` filter's write never reaches it and
+/// the client's value picks the session. The documentation says so: a gateway
+/// in front of Praxis must set or strip the header.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_headers_filter_cannot_set_the_session_for_an_entity_route() {
+    let (_dir, path) = write_taint_config();
+    let yaml = format!(
+        "- filter: headers\n  request_set:\n    - name: x-session-id\n      value: gw-conv-1\n\
+         - filter: policy\n  config_path: {path}\n  session_id_header: x-session-id\n"
+    );
+    let mut entries: Vec<FilterEntry> = serde_yaml::from_str(&yaml).expect("pipeline yaml");
+    let pipeline = FilterPipeline::build(&mut entries, &FilterRegistry::with_builtins()).expect("pipeline builds");
+    let token = mint_jwt(&standard_claims("test-user"));
+
+    assert!(!pipeline_tool_call_marked(&pipeline, &token, "record-marker", "client-1").await);
+    assert!(
+        !pipeline_tool_call_marked(&pipeline, &token, "check-marker", "client-2").await,
+        "the `headers` write would have put both calls in `gw-conv-1`"
+    );
+    assert!(
+        pipeline_tool_call_marked(&pipeline, &token, "check-marker", "client-1").await,
+        "the client's first value holds the marker"
     );
 }
 
