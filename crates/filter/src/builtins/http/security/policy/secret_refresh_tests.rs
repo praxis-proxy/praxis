@@ -828,6 +828,7 @@ fn config(config_path: String, interval_secs: u64) -> PolicyFilterConfig {
         llm: LlmOptions::default(),
         context_headers: std::collections::HashMap::default(),
         dpop_replay_store: super::config::DpopReplayStore::Memory,
+        session_id_header: None,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig {
             refresh_interval_secs: RefreshInterval::try_from(interval_secs).expect("valid interval"),

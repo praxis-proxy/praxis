@@ -156,6 +156,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   the protocol crate also adds UDP fields to `StatsMetricsSnapshot`. Use
   `..Default::default()` in snapshot literals shared across feature sets.
 
+- `policy` filter option `session_id_header` names a request header whose
+  value PPE can use as the policy session, as `X-Session-Id` was before. It is
+  optional and off by default. The value becomes `agent.asserted_session_id`,
+  which PPE uses only when neither a host session nor a verified `session_id`
+  claim is present, binds to the authenticated subject, and records in audit
+  with the source `asserted`. A caller that can set the header can leave a
+  tainted session by sending a new value, so choose the name by what sets it:
+  any name, such as `x-session-id`, when a gateway in front of Praxis sets or
+  strips it, and a reserved name, such as `x-praxis-session-id`, when a Praxis
+  filter writes it. The filter warns at load for a name outside the reserved
+  prefixes. It keeps existing `X-Session-Id` deployments working
+  (`session_id_header: x-session-id`), and covers callers whose credentials
+  cannot carry a `session_id` claim, such as one workload identity serving
+  many conversations behind a trusted orchestrator, or API key and service
+  account callers. A Limitador binding that read `agent.session_id` from the
+  header reads `agent.asserted_session_id` instead. The value is read where
+  `policy` decides, after the header writes of the filters that ran before
+  that point, and a client header that no filter wrote and that arrived on
+  several lines or as non-text bytes is ignored. Setting the option turns head
+  admission off, as `context_headers` does. A value that is not a valid header
+  name fails the load.
+
 ### Changed
 
 - Comparison benchmarks now default to Envoy 1.40 and use Fortio 1.77.0
@@ -173,14 +195,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - **Breaking:** the `policy` filter no longer fills `agent.session_id` from
   `X-Session-Id`. To keep separate policy sessions, issue verified JWTs with
-  distinct mapped `session_id` claims. Otherwise PPE uses the authenticated
-  identity to derive the session. Calls that resolve to the same policy
+  distinct mapped `session_id` claims, or set the optional, off-by-default
+  `session_id_header` described under Added. Otherwise PPE uses the
+  authenticated identity to derive the session. Calls that resolve to the same policy
   session share its labels. Praxis does not migrate labels from earlier
   session keys. During an upgrade or rollback, keep each active session
   on one version until it ends. Even with a shared store, versions that
   derive different keys cannot see each other's labels.
   Replace direct Limitador bindings to `agent.session_id` with
-  `claim.session_id` after identity resolution. Grant the plugin
+  `claim.session_id` after identity resolution, or with
+  `agent.asserted_session_id` when `session_id_header` is set. Grant the plugin
   `read_claims` and provide the string claim on every matching request
   to avoid HTTP 400.
 

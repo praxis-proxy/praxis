@@ -497,6 +497,7 @@ fn identity_only_fallbacks_beside_http_rules_warn_at_startup() {
         llm: LlmOptions::default(),
         context_headers: HashMap::default(),
         dpop_replay_store: super::config::DpopReplayStore::Memory,
+        session_id_header: None,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
     };
@@ -610,6 +611,7 @@ fn filter_with(path: String, llm: LlmOptions) -> PolicyFilter {
             llm,
             context_headers: HashMap::default(),
             dpop_replay_store: super::config::DpopReplayStore::Memory,
+            session_id_header: None,
             context_meta: ContextMetaConfig::default(),
             secrets: SecretRefreshConfig::default(),
         },

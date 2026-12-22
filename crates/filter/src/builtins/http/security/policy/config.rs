@@ -230,6 +230,48 @@ pub(crate) struct PolicyFilterConfig {
     /// ```
     #[serde(default)]
     pub dpop_replay_store: DpopReplayStore,
+    /// Request header whose value becomes `agent.asserted_session_id`, a
+    /// session id the request names and nothing verifies. Unset by default,
+    /// so no header selects the session and the engine scopes taint to the
+    /// verified `session_id` token claim, else to the caller's identity.
+    ///
+    /// PPE uses the header's session only when neither a host session nor a
+    /// verified `session_id` claim is present, so it can split an
+    /// identity-derived session but never a verified login. The session stays
+    /// bound to the resolved subject, so the same value under another subject
+    /// is a different session, and audit records its source as `asserted`.
+    /// The header still reaches the upstream unchanged.
+    ///
+    /// A caller that can set the header picks its own session and can shed
+    /// taint by sending a fresh value, so the name depends on what sets it:
+    ///
+    /// - A gateway in front of Praxis that sets or strips the header can use any name, such as `x-session-id`. Praxis
+    ///   uses the value as it arrives, and the filter warns at load that the gateway must control a name outside the
+    ///   reserved prefixes.
+    /// - When a Praxis filter writes the header, use a reserved name such as `x-praxis-session-id`. Clients cannot
+    ///   send one, so a request whose writer has not run yet falls back to the identity session, never to a client's
+    ///   value.
+    ///
+    /// The value is read once, where this filter decides: at admission, or
+    /// for entity routes at the end of the request body. It reflects the
+    /// header writes of the filters that ran before that point, whatever the
+    /// client sent. When a later filter buffers the request body, admission
+    /// can come before earlier filters' `on_request`, so their writes there
+    /// are not seen. Conflicting values, or a client header that no
+    /// filter wrote and that arrived on several lines or as non-text bytes,
+    /// leave no asserted session. Setting this turns head admission off, as
+    /// `context_headers` does.
+    ///
+    /// It suits deployments that scoped sessions by `X-Session-Id`, and
+    /// callers whose credentials cannot carry a `session_id` claim, such as
+    /// one workload identity serving many conversations behind a trusted
+    /// orchestrator, or API key and service account callers.
+    ///
+    /// ```yaml
+    /// session_id_header: x-session-id
+    /// ```
+    #[serde(default)]
+    pub session_id_header: Option<String>,
 
     /// Static operator-supplied metadata for the `meta` extension slot.
     ///
@@ -355,6 +397,19 @@ impl PolicyFilterConfig {
             }
         }
         Ok(())
+    }
+
+    /// Validate `session_id_header` and return it in lowercase, the form
+    /// request headers are looked up in.
+    pub(crate) fn normalized_session_id_header(&self) -> Result<Option<String>, String> {
+        self.session_id_header
+            .as_deref()
+            .map(|name| {
+                http::HeaderName::from_bytes(name.as_bytes())
+                    .map(|header| header.as_str().to_owned())
+                    .map_err(|_err| format!("session_id_header: `{name}` is not a valid HTTP header name"))
+            })
+            .transpose()
     }
 }
 

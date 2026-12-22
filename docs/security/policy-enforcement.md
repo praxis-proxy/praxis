@@ -89,8 +89,8 @@ The read adds a session taint label, and the email route denies the call when
 the label is present, even if the email has no recognizable sensitive
 pattern. A persistent session store keeps the label across requests and
 proxy restarts. The session follows the signed `session_id` token claim, else
-the caller's identity; no request header selects it. See the
-[data-flow example][data-flow] and
+the caller's identity; a client header selects it only when the `policy`
+filter's `session_id_header` names one. See the [data-flow example][data-flow] and
 [session taint][taint].
 
 ### Sensitive data in tool arguments

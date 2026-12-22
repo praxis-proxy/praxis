@@ -411,10 +411,12 @@ pub(super) enum ResponseCustomState {
 /// client IDs are absent, requests from the same subject share session labels
 /// even when their caller workloads differ.
 /// A request without a resolved subject has no policy session.
-/// The filter ignores `X-Session-Id` for session selection.
+/// The filter ignores `X-Session-Id` for session selection unless the
+/// `session_id_header` option names it. That option is off by default.
 ///
 /// A mapped claim selects the session for label storage. It leaves
-/// `agent.session_id` unset. For a Limitador binding that used that attribute,
+/// `agent.session_id` unset. A header named by `session_id_header` is
+/// readable as `agent.asserted_session_id`. For a Limitador binding that used that attribute,
 /// issue a nonempty string `session_id` claim on every applicable request,
 /// grant the plugin `read_claims` and bind `claim.session_id` after identity
 /// resolution. Include `subject.id` in the counter key to separate users who
@@ -522,8 +524,9 @@ pub(super) enum ResponseCustomState {
 ///
 /// Every hook sees the downstream request as this filter first received
 /// it: method, path, raw query, the validated host lowercased without a port,
-/// the effective client address, and headers. Trusted reserved-prefix and
-/// `context_headers` updates remain visible to later hooks. The scheme is
+/// the effective client address, and headers. Trusted reserved-prefix,
+/// `context_headers` and `session_id_header` updates remain visible to later
+/// hooks. The scheme is
 /// `https` only when the downstream connection is TLS; `X-Forwarded-Proto`
 /// is never trusted. Place `policy`
 /// before `path_rewrite`, `url_rewrite` and header-rewriting filters so the
@@ -1094,8 +1097,9 @@ pub struct PolicyFilter {
 
 /// Request-head admission supported by the policy configuration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum HeadAdmission {
-    /// No head admission when `context_headers` require later header values.
+pub(super) enum HeadAdmission {
+    /// No head admission when `context_headers` or `session_id_header`
+    /// require later header values.
     Off,
     /// Pre-identity rate limiting with identity resolution deferred to the route.
     Defer,
@@ -1105,8 +1109,8 @@ enum HeadAdmission {
 
 impl HeadAdmission {
     /// Select head admission for `cfg` and an optional identity-resolution blocker.
-    fn for_policy(cfg: &PolicyFilterConfig, blocker: Option<&str>) -> Self {
-        if !cfg.context_headers.is_empty() {
+    pub(super) fn for_policy(cfg: &PolicyFilterConfig, blocker: Option<&str>) -> Self {
+        if !cfg.context_headers.is_empty() || cfg.session_id_header.is_some() {
             Self::Off
         } else if blocker.is_some() {
             Self::Defer
@@ -1182,12 +1186,26 @@ impl PolicyFilter {
     /// Compile policy and optionally initialize runtime resources.
     #[expect(clippy::too_many_lines, reason = "linear construction and policy shape validation")]
     fn build(
-        cfg: PolicyFilterConfig,
+        mut cfg: PolicyFilterConfig,
         subrequest_connector: Option<SubRequestConnector>,
         validation_only: bool,
     ) -> Result<Self, FilterError> {
         cfg.validate_context_headers()
             .map_err(|e| -> FilterError { format!("policy: {e}").into() })?;
+        cfg.session_id_header = cfg
+            .normalized_session_id_header()
+            .map_err(|e| -> FilterError { format!("policy: {e}").into() })?;
+        if let Some(name) = cfg.session_id_header.as_deref()
+            && !praxis_core::reserved_headers::is_reserved(name)
+        {
+            tracing::warn!(
+                target: "policy.filter",
+                "policy: session_id_header `{name}` is not a reserved name, so Praxis uses its value as it \
+                 arrives and a client that sends it picks its own policy session; a gateway in front of \
+                 Praxis must set or strip it. When a Praxis filter writes the header, use a reserved name \
+                 such as `x-praxis-session-id`"
+            );
+        }
         cfg.secrets
             .validate()
             .map_err(|e| -> FilterError { format!("policy: {e}").into() })?;
@@ -1891,6 +1909,74 @@ impl PolicyFilter {
         }
     }
 
+    /// Resolve `session_id_header` once, where this instance decides: at
+    /// admission, or for entity routes at the end of the request body. It
+    /// reads the effective headers, so an earlier filter's set or removal up
+    /// to that point counts. An absent,
+    /// empty, removed or ambiguous value leaves no asserted session, so the
+    /// client's own value never outlives a trusted filter's change. So does a
+    /// request that sends the header on more than one line or as non-text
+    /// bytes, since the upstream might read a different value than policy.
+    fn capture_asserted_session(&self, ctx: &mut HttpFilterContext<'_>) {
+        let Some(name) = self.cfg.session_id_header.as_deref() else {
+            return;
+        };
+        if state(ctx).is_some_and(|state| state.asserted_session.get().is_some()) {
+            return;
+        }
+        let value = http::HeaderName::from_bytes(name.as_bytes())
+            .ok()
+            .and_then(|header| Self::effective_session_header(ctx, &header));
+        let _already_set = state_mut(ctx).asserted_session.set(value);
+    }
+
+    /// The value `header` has for this filter: an earlier filter's write
+    /// whatever the client sent, else the client's single line of text.
+    fn effective_session_header(ctx: &HttpFilterContext<'_>, header: &http::HeaderName) -> Option<String> {
+        use crate::{
+            condition::HeaderSource as _,
+            context::{EffectiveHeaders, PendingHeaderResult, TrustedHeaderState},
+        };
+
+        let mutated = !matches!(ctx.pending_header_value(header), Ok(PendingHeaderResult::Absent))
+            || !matches!(ctx.resolve_trusted_header_state(header), Ok(TrustedHeaderState::Absent));
+        if !mutated && !Self::single_text_line(&ctx.request.headers, header) {
+            return None;
+        }
+        match EffectiveHeaders(ctx).header(header) {
+            Ok(Some(value)) if !value.is_empty() => Some(value.into_owned()),
+            Ok(_) => None,
+            Err(_err) => {
+                tracing::warn!(
+                    target: "policy.filter",
+                    header = header.as_str(),
+                    "session_id_header has conflicting values; ignoring it for the session"
+                );
+                None
+            },
+        }
+    }
+
+    /// Whether `headers` carries `name` on at most one line of text. Several
+    /// lines, or bytes that are not text, could let policy and the upstream
+    /// read different values, so the session header is ignored then.
+    fn single_text_line(headers: &http::HeaderMap, name: &http::HeaderName) -> bool {
+        let mut lines = headers.get_all(name).iter();
+        let single = match (lines.next(), lines.next()) {
+            (Some(line), None) => line.to_str().is_ok(),
+            (None, _) => true,
+            (Some(_), Some(_)) => false,
+        };
+        if !single {
+            tracing::warn!(
+                target: "policy.filter",
+                header = name.as_str(),
+                "session_id_header arrived on several lines or as non-text bytes; ignoring it for the session"
+            );
+        }
+        single
+    }
+
     /// The facts this instance captured, if any.
     fn stored_request_facts(ctx: &HttpFilterContext<'_>) -> Option<Arc<RequestFacts>> {
         state(ctx).and_then(|state| state.facts.clone())
@@ -1932,7 +2018,8 @@ impl PolicyFilter {
             .get::<AssertedSecretHeaders>()
             .map(|asserted| asserted.0.clone())
             .unwrap_or_default();
-        RequestView::new(facts, headers, secret_headers)
+        let asserted_session = state(ctx).and_then(|state| state.asserted_session.get().cloned().flatten());
+        RequestView::new(facts, headers, secret_headers).with_asserted_session(asserted_session)
     }
 
     /// Overlay effective header values for `context_headers` targets onto
@@ -2134,7 +2221,8 @@ impl PolicyFilter {
 
     /// Build the CMF `Extensions` from an already-resolved identity,
     /// stamping `MetaExtension.entity_type` / `entity_name` for route
-    /// resolution.
+    /// resolution and threading the `session_id_header`, when configured,
+    /// into `agent.asserted_session_id`.
     ///
     /// Pure field-mapping — no token validation, no network — so it is
     /// safe to call in the response phase against the identity resolved
@@ -2149,7 +2237,6 @@ impl PolicyFilter {
         entity_name: &str,
         cfg: &PolicyFilterConfig,
     ) -> Extensions {
-        let headers = view.headers();
         let mut ext = identity.apply_to_extensions(Extensions {
             http: Some(Arc::new(view.http_extension())),
             request: view.get_request_context_with_environment(cfg.environment.as_deref()),
@@ -2157,7 +2244,7 @@ impl PolicyFilter {
         });
 
         // -- operator-supplied context + entity coordinates in a single meta clone --
-        Self::stamp_operator_context(&mut ext, headers, cfg, Some((entity_type, entity_name)));
+        Self::stamp_operator_context(&mut ext, view, cfg, Some((entity_type, entity_name)));
 
         ext
     }
@@ -2172,7 +2259,7 @@ impl PolicyFilter {
     /// of whether a request-phase identity was stashed.
     fn stamp_operator_context(
         ext: &mut Extensions,
-        headers: &std::collections::HashMap<String, String>,
+        view: &RequestView,
         cfg: &PolicyFilterConfig,
         entity: Option<(&str, &str)>,
     ) {
@@ -2194,9 +2281,16 @@ impl PolicyFilter {
         }
         ext.meta = Some(Arc::new(meta));
 
+        // -- agent.asserted_session_id: only from the opted-in header --
+        if let Some(session_id) = view.asserted_session().map(str::to_owned) {
+            let mut agent = ext.agent.as_ref().map(|arc| (**arc).clone()).unwrap_or_default();
+            agent.asserted_session_id = Some(session_id);
+            ext.agent = Some(Arc::new(agent));
+        }
+
         // -- context_headers: map reserved-prefix headers → extension fields --
         if !cfg.context_headers.is_empty() {
-            Self::apply_context_headers(headers, &cfg.context_headers, ext);
+            Self::apply_context_headers(view.headers(), &cfg.context_headers, ext);
         }
     }
 
@@ -3320,6 +3414,11 @@ impl PolicyFilter {
     /// Admit the request in the header phase, unless the body phase already did.
     async fn admit_on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         self.capture_request_facts(ctx);
+        // Entity routes decide at the end of the body, so they read the
+        // session header there, after earlier body filters' writes.
+        if !self.entity_routes {
+            self.capture_asserted_session(ctx);
+        }
         // A StreamBuffer filter can force the body phase to run before this
         // header phase. In that case admission already ran in on_request_body,
         // and re-running it could fail after credential-stripping mutations.
@@ -3465,7 +3564,7 @@ impl PolicyFilter {
                  an entry sourced from it renders nothing",
             );
             let mut ext = Self::entity_less_extensions();
-            Self::stamp_operator_context(&mut ext, view.headers(), cfg, None);
+            Self::stamp_operator_context(&mut ext, &view, cfg, None);
             ext.request = view.get_request_context_with_environment(cfg.environment.as_deref());
             ext
         };
@@ -4284,6 +4383,7 @@ impl HttpFilter for PolicyFilter {
             if Self::admission_complete(ctx) {
                 return Ok(FilterAction::BodyDone);
             }
+            self.capture_asserted_session(ctx);
             let action = if self.http_request_policy {
                 Box::pin(self.on_request_http_authz(ctx)).await?
             } else {
@@ -4317,6 +4417,9 @@ impl HttpFilter for PolicyFilter {
         if !end_of_stream {
             return Ok(FilterAction::Continue);
         }
+        // Read where the route decides, after earlier filters' writes up to
+        // the end of the body.
+        self.capture_asserted_session(ctx);
 
         // MCP routes use classifier metadata; inference routes use the body model.
         let Some(method) = ctx.filter_metadata.get("mcp.method").map(str::to_owned) else {
