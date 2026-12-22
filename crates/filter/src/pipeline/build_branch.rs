@@ -8,7 +8,9 @@
 //! [`FilterPipeline::build`](super::FilterPipeline::build) (in
 //! [`build`]) skips branch resolution;
 //! [`FilterPipeline::build_with_chains`](super::FilterPipeline::build_with_chains)
-//! delegates here via [`resolve_chain_filters_in`].
+//! delegates here via [`resolve_chain_filters_with_stack`], threading one
+//! [`PipelineBuildContext`]
+//! through every recursive call.
 //!
 //! ## Resolution flow
 //!
@@ -33,11 +35,13 @@
 //! [`build`]: super::build
 //! [`pipeline_filter_type_names`]: BuildContext::pipeline_filter_type_names
 
-use std::{cell::Cell, collections::HashMap, mem, sync::Arc};
+#[cfg(test)]
+use std::cell::Cell;
+use std::{collections::HashMap, mem, sync::Arc};
 
-use praxis_core::config::{
-    BranchChainConfig, BranchCondition, ChainRef, FilterEntry, InsecureOptions, MAX_BRANCH_DEPTH, count_build_branches,
-};
+use praxis_core::config::{BranchChainConfig, BranchCondition, ChainRef, FilterEntry, MAX_BRANCH_DEPTH};
+#[cfg(test)]
+use praxis_core::config::{Cluster, ClusterDeclarations, InsecureOptions, count_build_branches};
 use tracing::debug;
 
 /// Hard ceiling on the total number of filter instances one build may
@@ -55,17 +59,13 @@ use tracing::debug;
 /// config fast instead.
 const MAX_PIPELINE_FILTER_INSTANCES: usize = 100_000;
 
-use praxis_core::config::{Cluster, ClusterDeclarations};
-
 use super::{
     branch::{RejoinTarget, ResolvedBranch, ResolvedBranchCondition},
     filter::PipelineFilter,
 };
-use crate::{
-    FilterError,
-    binding::{ChainBindingContext, ResolutionStack},
-    registry::FilterRegistry,
-};
+use crate::{FilterError, context_build::PipelineBuildContext};
+#[cfg(test)]
+use crate::{binding::ResolutionStack, registry::FilterRegistry};
 
 // -----------------------------------------------------------------------------
 // BuildContext
@@ -73,8 +73,9 @@ use crate::{
 
 /// Shared context for branch resolution, bundling repeated parameters.
 struct BuildContext<'a> {
-    /// Top-level chain lookup table.
-    chains: &'a HashMap<&'a str, &'a [FilterEntry]>,
+    /// The unified build context filters resolve through; its shared state
+    /// (budgets, cycle stack, service ledger) is the whole listener build's.
+    ctx: &'a PipelineBuildContext<'a>,
 
     /// Shared counter for unique filter invocation IDs.
     next_filter_id: &'a mut usize,
@@ -87,40 +88,6 @@ struct BuildContext<'a> {
     /// [`HttpFilter::name()`]: crate::HttpFilter::name
     /// [`FilterEntry::name`]: praxis_core::config::FilterEntry::name
     pipeline_filter_type_names: Vec<&'a str>,
-
-    /// Filter registry for instantiating filters.
-    registry: &'a FilterRegistry,
-
-    /// Operator's declared insecure posture, threaded so outbound chains bound
-    /// from inside a branch are gated by the same rules as top-level chains.
-    insecure: &'a InsecureOptions,
-
-    /// Shared cycle-detection stack, threaded through nested resolution so a
-    /// chain reference that re-enters an in-progress chain is rejected.
-    stack: &'a ResolutionStack,
-
-    /// Build-wide count of materialized filter instances, checked against
-    /// [`MAX_PIPELINE_FILTER_INSTANCES`]. Shared across branch resolution and
-    /// outbound binding so the ceiling bounds the whole build, not each pipeline.
-    budget: &'a Cell<usize>,
-
-    /// Build-wide count of branch *definitions* seen so far, checked against the
-    /// core total-branch ceiling. Distinct from `budget` (materialized instances):
-    /// this counts config-text branch definitions and is shared across the listener
-    /// pipeline and every bound outbound chain so bindings cannot each reset it and
-    /// evade the ceiling collectively.
-    branch_budget: &'a Cell<usize>,
-
-    /// Outbound nesting depth of the pipeline being resolved, forwarded into
-    /// each [`ChainBindingContext`] so a chain-binding filter reached through
-    /// branch resolution binds at the correct outbound depth rather than
-    /// inheriting the branch depth.
-    outbound_depth: usize,
-
-    /// Top-level cluster declarations, threaded so outbound chains bound
-    /// from inside a branch resolve cluster references against the same
-    /// set whole-config validation uses.
-    top_level_clusters: &'a ClusterDeclarations<'a>,
 }
 
 // -----------------------------------------------------------------------------
@@ -129,17 +96,17 @@ struct BuildContext<'a> {
 
 /// Resolve filter entries into [`PipelineFilter`]s with branch chains.
 ///
-/// Builds filters from entries, resolves `branch_chains` on each
-/// entry into runtime [`ResolvedBranch`] types, and recursively
-/// resolves nested branches up to [`MAX_BRANCH_DEPTH`].
+/// Test-only convenience assembling a standalone build context (fresh stack,
+/// budgets, and empty service ledger); the listener path goes through
+/// [`FilterPipeline::build_with_chains`](super::FilterPipeline::build_with_chains).
 ///
 /// [`ResolvedBranch`]: super::branch::ResolvedBranch
 #[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "threads the shared build resources plus the cluster declarations the binding path needs"
+    reason = "test convenience keeping the historical pre-context signature"
 )]
-pub(super) fn resolve_chain_filters(
+fn resolve_chain_filters(
     entries: &mut [FilterEntry],
     registry: &FilterRegistry,
     chains: &HashMap<&str, &[FilterEntry]>,
@@ -148,116 +115,62 @@ pub(super) fn resolve_chain_filters(
     top_level_clusters: &[Cluster],
 ) -> Result<Vec<PipelineFilter>, FilterError> {
     let stack = ResolutionStack::new();
-    resolve_chain_filters_in(entries, registry, chains, depth, insecure, top_level_clusters, &stack)
+    let budget = Cell::new(0);
+    // Seed the branch budget the way the listener build does, so
+    // branch-budget behavior under test matches production.
+    let known: std::collections::HashSet<&str> = chains.keys().copied().collect();
+    let chain_slices: Vec<&[FilterEntry]> = chains.values().copied().collect();
+    let branch_budget = Cell::new(count_build_branches(entries, &chain_slices, &known));
+    let service_refs = std::cell::RefCell::new(Vec::new());
+    let usage = std::cell::RefCell::new(std::collections::BTreeSet::new());
+    let clusters = ClusterDeclarations::new(top_level_clusters);
+    let ctx = PipelineBuildContext::new(
+        registry,
+        crate::context_build::ServiceBuildView::empty(),
+        chains,
+        "",
+        insecure,
+        &clusters,
+        &stack,
+        &budget,
+        &branch_budget,
+        &service_refs,
+        &usage,
+    );
+    let mut next_filter_id: usize = 0;
+    resolve_chain_filters_with_stack(entries, &ctx, depth, &mut next_filter_id)
 }
 
-/// Resolve filter entries with a caller-owned resolution stack, so the caller
-/// can read build-wide state (the bound cluster handles) afterwards.
+/// Resolve filter entries against a caller-owned build context, so every
+/// recursive step (branches, IRR steps, bound outbound chains) shares the
+/// listener build's budgets, cycle-detection stack, and service ledger.
 ///
 /// Builds filters from entries, resolves `branch_chains` on each entry into
 /// runtime [`ResolvedBranch`] types, and recursively resolves nested branches
 /// up to [`MAX_BRANCH_DEPTH`].
 ///
 /// [`ResolvedBranch`]: super::branch::ResolvedBranch
-#[expect(
-    clippy::too_many_arguments,
-    reason = "threads the shared build resources plus the caller-owned stack"
-)]
-pub(super) fn resolve_chain_filters_in(
-    entries: &mut [FilterEntry],
-    registry: &FilterRegistry,
-    chains: &HashMap<&str, &[FilterEntry]>,
-    depth: usize,
-    insecure: &InsecureOptions,
-    top_level_clusters: &[Cluster],
-    stack: &ResolutionStack,
-) -> Result<Vec<PipelineFilter>, FilterError> {
-    let mut next_filter_id: usize = 0;
-    let budget = Cell::new(0);
-    // Seed the shared branch budget with the configuration-wide branch count —
-    // this pipeline's own entries plus every named chain — so bound outbound
-    // chains are counted on top of the whole configuration rather than each
-    // starting from zero. A named outbound chain the listener never references
-    // still materializes when bound and is already counted config-wide by
-    // `validate_branch_chains`, so seeding config-wide (not listener-scoped)
-    // keeps the named pool and the later-accumulated inline pool from each
-    // sitting under the ceiling while exceeding it together. `Named` refs resolve
-    // to chains counted here, so they are not counted again when bound.
-    let known: std::collections::HashSet<&str> = chains.keys().copied().collect();
-    let chain_slices: Vec<&[FilterEntry]> = chains.values().copied().collect();
-    let branch_budget = Cell::new(count_build_branches(entries, &chain_slices, &known));
-    resolve_chain_filters_with_stack(
-        entries,
-        registry,
-        chains,
-        depth,
-        &mut next_filter_id,
-        insecure,
-        stack,
-        &budget,
-        &branch_budget,
-        0,
-        &ClusterDeclarations::new(top_level_clusters),
-    )
-}
-
-/// Inner implementation that threads a shared filter-ID counter and a shared
-/// cycle-detection stack through all recursive resolution.
-///
-/// The stack lets outbound-chain binding (via [`ChainBindingContext`]) and
-/// branch resolution share one view of the chains currently being expanded, so
-/// a cycle is rejected regardless of which path re-enters an in-progress chain.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "threads shared filter-ID and cycle-detection state through recursive resolution"
-)]
 pub(crate) fn resolve_chain_filters_with_stack(
     entries: &mut [FilterEntry],
-    registry: &FilterRegistry,
-    chains: &HashMap<&str, &[FilterEntry]>,
+    ctx: &PipelineBuildContext<'_>,
     depth: usize,
     next_filter_id: &mut usize,
-    insecure: &InsecureOptions,
-    stack: &ResolutionStack,
-    budget: &Cell<usize>,
-    branch_budget: &Cell<usize>,
-    outbound_depth: usize,
-    top_level_clusters: &ClusterDeclarations<'_>,
 ) -> Result<Vec<PipelineFilter>, FilterError> {
     if depth > MAX_BRANCH_DEPTH {
         return Err(format!("branch nesting depth exceeds maximum ({MAX_BRANCH_DEPTH})").into());
     }
-    // Branch depth and outbound depth are tracked independently: `depth` bounds
-    // branch nesting within this pipeline, while `outbound_depth` bounds how many
-    // outbound bindings deep we are. The binding context carries only the latter.
-    let binding_ctx = ChainBindingContext::new(
-        registry,
-        chains,
-        stack,
-        outbound_depth,
-        insecure,
-        top_level_clusters,
-        budget,
-        branch_budget,
-    );
-    let (mut filters, branch_configs) = build_filters(entries, next_filter_id, &binding_ctx, budget)?;
+    let (mut filters, branch_configs) = build_filters(entries, next_filter_id, ctx)?;
     let pipeline_filter_type_names: Vec<&str> = filters.iter().map(|pf| pf.filter.name()).collect();
     let mut bctx = BuildContext {
-        chains,
+        ctx,
         next_filter_id,
         pipeline_filter_type_names,
-        registry,
-        insecure,
-        stack,
-        budget,
-        branch_budget,
-        outbound_depth,
-        top_level_clusters,
     };
     let name_index = build_name_index(&filters);
     attach_branches(&mut filters, branch_configs, &mut bctx, &name_index, depth)?;
     Ok(filters)
 }
+
 
 // -----------------------------------------------------------------------------
 // Filter Construction
@@ -274,23 +187,23 @@ type BranchConfigs = Vec<Option<Vec<BranchChainConfig>>>;
 fn build_filters(
     entries: &mut [FilterEntry],
     next_filter_id: &mut usize,
-    binding_ctx: &ChainBindingContext<'_>,
-    budget: &Cell<usize>,
+    ctx: &PipelineBuildContext<'_>,
 ) -> Result<(Vec<PipelineFilter>, BranchConfigs), FilterError> {
     let mut filters = Vec::with_capacity(entries.len());
     let mut branch_configs: BranchConfigs = Vec::with_capacity(entries.len());
+    let budget = ctx.pipeline.instance_budget;
     for entry in entries.iter_mut() {
-        let registry = binding_ctx.registry();
+        let registry = ctx.server.filters;
         let common = entry.config.get("outbound_chain");
         #[cfg(feature = "chain-binding")]
         let common = common.filter(|_| !registry.owns_outbound_binding(&entry.filter_type));
         #[cfg(feature = "chain-binding")]
         let (filter, outbound_http) = if let Some(outbound) = common {
-            let (filter, binding) = binding_ctx.build_outbound_http(&entry.filter_type, &entry.config, outbound)?;
+            let (filter, binding) = ctx.build_outbound_http(&entry.filter_type, &entry.config, outbound)?;
             (filter, Some(binding))
         } else {
             (
-                registry.create_with_binding(&entry.filter_type, &entry.config, binding_ctx)?,
+                registry.create_with_context(&entry.filter_type, &entry.config, ctx)?,
                 None,
             )
         };
@@ -303,7 +216,7 @@ fn build_filters(
                 )
                 .into());
             }
-            registry.create_with_binding(&entry.filter_type, &entry.config, binding_ctx)?
+            registry.create_with_context(&entry.filter_type, &entry.config, ctx)?
         };
         super::build::reject_non_http_unsupported_fields(&filter, entry)?;
         let has_conditions = !entry.conditions.is_empty() || !entry.response_conditions.is_empty();
@@ -337,7 +250,7 @@ fn build_filters(
             pf.outbound_http = outbound_http;
         }
         pf.failure_mode = entry.failure_mode;
-        pf.is_security = binding_ctx.registry().is_security_filter(&entry.filter_type);
+        pf.is_security = registry.is_security_filter(&entry.filter_type);
         pf.name = entry.name.as_ref().map(|n| Arc::from(n.as_str()));
         branch_configs.push(entry.branch_chains.take());
         filters.push(pf);
@@ -492,6 +405,7 @@ fn resolve_chain_refs(
         let (name, mut entries) = match chain_ref {
             ChainRef::Named(name) => {
                 let entries = bctx
+                    .ctx
                     .chains
                     .get(name.as_str())
                     .ok_or_else(|| FilterError::from(format!("branch references unknown chain '{name}'")))?
@@ -503,19 +417,12 @@ fn resolve_chain_refs(
         // Track named-chain expansion on the shared stack so a chain that
         // re-enters itself (directly or through outbound binding) is rejected
         // with a cycle error rather than hitting the depth/instance backstops.
-        let _guard = name.map(|n| bctx.stack.enter(n)).transpose()?;
+        let _guard = name.map(|n| bctx.ctx.pipeline.resolution.enter(n)).transpose()?;
         filters.append(&mut resolve_chain_filters_with_stack(
             &mut entries,
-            bctx.registry,
-            bctx.chains,
+            bctx.ctx,
             depth,
             bctx.next_filter_id,
-            bctx.insecure,
-            bctx.stack,
-            bctx.budget,
-            bctx.branch_budget,
-            bctx.outbound_depth,
-            bctx.top_level_clusters,
         )?);
     }
     Ok(filters)
@@ -602,23 +509,10 @@ mod tests {
             make_entry("request_id", Some("first")),
             make_entry("request_id", Some("second")),
         ];
-        let chains: HashMap<&str, &[FilterEntry]> = HashMap::new();
-        let stack = ResolutionStack::new();
-        let insecure = InsecureOptions::default();
-        let budget = Cell::new(0);
-        let branch_budget = Cell::new(0);
-        let clusters = ClusterDeclarations::default();
-        let ctx = ChainBindingContext::new(
-            &registry,
-            &chains,
-            &stack,
-            0,
-            &insecure,
-            &clusters,
-            &budget,
-            &branch_budget,
-        );
-        let (filters, _) = build_filters(&mut entries, &mut 0, &ctx, &budget).unwrap();
+        let filters = PipelineBuildContext::with_standalone(&registry, &InsecureOptions::default(), |ctx| {
+            build_filters(&mut entries, &mut 0, ctx).map(|(filters, _)| filters)
+        })
+        .unwrap();
         let index = build_name_index(&filters);
         assert_eq!(index.get("first"), Some(&vec![0]), "first filter at index 0");
         assert_eq!(index.get("second"), Some(&vec![1]), "second filter at index 1");
@@ -628,23 +522,10 @@ mod tests {
     fn build_name_index_unnamed_skipped() {
         let registry = FilterRegistry::with_builtins();
         let mut entries = vec![make_entry("request_id", None), make_entry("request_id", Some("named"))];
-        let chains: HashMap<&str, &[FilterEntry]> = HashMap::new();
-        let stack = ResolutionStack::new();
-        let insecure = InsecureOptions::default();
-        let budget = Cell::new(0);
-        let branch_budget = Cell::new(0);
-        let clusters = ClusterDeclarations::default();
-        let ctx = ChainBindingContext::new(
-            &registry,
-            &chains,
-            &stack,
-            0,
-            &insecure,
-            &clusters,
-            &budget,
-            &branch_budget,
-        );
-        let (filters, _) = build_filters(&mut entries, &mut 0, &ctx, &budget).unwrap();
+        let filters = PipelineBuildContext::with_standalone(&registry, &InsecureOptions::default(), |ctx| {
+            build_filters(&mut entries, &mut 0, ctx).map(|(filters, _)| filters)
+        })
+        .unwrap();
         let index = build_name_index(&filters);
         assert_eq!(index.len(), 1, "only named filters should appear");
         assert_eq!(index.get("named"), Some(&vec![1]), "named filter at index 1");
@@ -704,23 +585,10 @@ mod tests {
             make_entry("request_id", Some("shared")),
             make_entry("request_id", Some("shared")),
         ];
-        let chains: HashMap<&str, &[FilterEntry]> = HashMap::new();
-        let stack = ResolutionStack::new();
-        let insecure = InsecureOptions::default();
-        let budget = Cell::new(0);
-        let branch_budget = Cell::new(0);
-        let clusters = ClusterDeclarations::default();
-        let ctx = ChainBindingContext::new(
-            &registry,
-            &chains,
-            &stack,
-            0,
-            &insecure,
-            &clusters,
-            &budget,
-            &branch_budget,
-        );
-        let (filters, _) = build_filters(&mut entries, &mut 0, &ctx, &budget).unwrap();
+        let filters = PipelineBuildContext::with_standalone(&registry, &InsecureOptions::default(), |ctx| {
+            build_filters(&mut entries, &mut 0, ctx).map(|(filters, _)| filters)
+        })
+        .unwrap();
         let index = build_name_index(&filters);
         assert_eq!(
             index.get("shared"),
@@ -947,31 +815,18 @@ mod tests {
     #[test]
     fn resolve_unknown_chain_errors() {
         let registry = FilterRegistry::with_builtins();
-        let chains: HashMap<&str, &[FilterEntry]> = HashMap::new();
-        let mut next_id: usize = 0;
-        let stack = ResolutionStack::new();
-        let insecure = InsecureOptions::default();
-        let budget = Cell::new(0);
-        let branch_budget = Cell::new(0);
-        let clusters = ClusterDeclarations::default();
-        let mut bctx = BuildContext {
-            chains: &chains,
-            next_filter_id: &mut next_id,
-            pipeline_filter_type_names: vec![],
-            registry: &registry,
-            insecure: &insecure,
-            stack: &stack,
-            budget: &budget,
-            branch_budget: &branch_budget,
-            outbound_depth: 0,
-            top_level_clusters: &clusters,
-        };
-        let refs = vec![ChainRef::Named("nonexistent".to_owned())];
-        let err = resolve_chain_refs(&refs, &mut bctx, 0).unwrap_err();
-        assert!(
-            err.to_string().contains("unknown chain"),
-            "should report unknown chain: {err}"
-        );
+        let err = PipelineBuildContext::with_standalone(&registry, &InsecureOptions::default(), |ctx| {
+            let mut next_id: usize = 0;
+            let mut bctx = BuildContext {
+                ctx,
+                next_filter_id: &mut next_id,
+                pipeline_filter_type_names: vec![],
+            };
+            let refs = vec![ChainRef::Named("nonexistent".to_owned())];
+            resolve_chain_refs(&refs, &mut bctx, 0).map_err(|err| err.to_string())
+        })
+        .unwrap_err();
+        assert!(err.contains("unknown chain"), "should report unknown chain: {err}");
     }
 
     #[test]

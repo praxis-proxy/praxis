@@ -9,9 +9,17 @@
 //! filter binds the chain once at construction time through a
 //! [`ChainBindingContext`] and stores the resulting pipeline.
 //!
+//! Since the service-registry unification, [`ChainBindingContext`] is the
+//! unified pipeline build context: a type alias for
+//! [`PipelineBuildContext`], so `bind_chain`, `cluster`, and
+//! `build_nested_step_pipeline` have exactly one implementation, and nested
+//! builds (branches, IRR steps, bound outbound chains) share the parent
+//! listener's build state — budgets, cycle-detection stack, and the
+//! service-reference ledger.
+//!
 //! The context is handed to the filter's factory by the pipeline builder. It
-//! exposes exactly one operation, [`ChainBindingContext::bind_chain`], which
-//! resolves a [`ChainRef`] into a [`FilterPipeline`]:
+//! resolves a [`ChainRef`] into a [`FilterPipeline`] via
+//! [`ChainBindingContext::bind_chain`]:
 //!
 //! - **Named** references resolve against the top-level `filter_chains`, so outbound chains can be shared and reused.
 //! - **Inline** references embed their filters directly.
@@ -23,26 +31,15 @@
 //! build (and any hot reload) instead of the request.
 //!
 //! [`ChainRef`]: praxis_core::config::ChainRef
+//! [`FilterPipeline`]: crate::FilterPipeline
+//! [`FilterRegistry`]: crate::FilterRegistry
+//! [`PipelineBuildContext`]: crate::context_build::PipelineBuildContext
 
+use std::cell::RefCell;
 #[cfg(feature = "chain-binding")]
-use std::sync::Arc;
-use std::{
-    cell::{Cell, RefCell},
-    collections::HashMap,
-};
+use std::{collections::HashMap, sync::Arc};
 
-#[cfg(feature = "chain-binding")]
-use praxis_core::config::{
-    ChainRef, validate_chain_entries_branch_chains, validate_chain_entries_cardinality,
-    validate_chain_entries_conditions, validate_chain_entries_inline_clusters,
-};
-use praxis_core::config::{ClusterDeclarations, FilterEntry, InsecureOptions};
-
-#[cfg(any(feature = "iterative-request-router", feature = "chain-binding"))]
-use crate::pipeline::FilterPipeline;
-#[cfg(feature = "chain-binding")]
-use crate::{ClusterRef, filter::HttpFilter};
-use crate::{FilterError, registry::FilterRegistry};
+use crate::FilterError;
 
 /// Maximum nesting depth permitted when resolving outbound chain references.
 ///
@@ -62,9 +59,141 @@ pub(crate) const MAX_OUTBOUND_CHAIN_DEPTH: usize = 10;
 /// application state (clients, credentials providers) at registration time.
 ///
 /// [`FilterRegistry::register_chain_binding`]: crate::FilterRegistry::register_chain_binding
+/// [`FilterPipeline`]: crate::FilterPipeline
 #[cfg(feature = "chain-binding")]
-pub type ChainBindingHttpFactory =
-    Arc<dyn Fn(&serde_yaml::Value, &ChainBindingContext<'_>) -> Result<Box<dyn HttpFilter>, FilterError> + Send + Sync>;
+pub type ChainBindingHttpFactory = Arc<
+    dyn Fn(&serde_yaml::Value, &ChainBindingContext<'_>) -> Result<Box<dyn crate::filter::HttpFilter>, FilterError>
+        + Send
+        + Sync,
+>;
+
+/// Construction-time handle a chain-binding filter uses to resolve its
+/// outbound chains, named clusters, and nested step pipelines.
+///
+/// A thin wrapper over the unified [`PipelineBuildContext`] so existing
+/// chain-binding callers keep their historical surface: every HTTP and TCP
+/// pipeline construction path hands the same underlying context around,
+/// and `bind_chain`, `cluster`, and `build_nested_step_pipeline` delegate
+/// to its single implementation, sharing the parent listener's build state
+/// (budgets, cycle-detection stack, service-reference ledger).
+///
+/// [`PipelineBuildContext`]: crate::context_build::PipelineBuildContext
+pub struct ChainBindingContext<'a> {
+    /// The unified build context this handle delegates to.
+    #[cfg_attr(
+        not(any(feature = "iterative-request-router", feature = "chain-binding")),
+        expect(
+            dead_code,
+            reason = "read only by the gated bind_chain / build_nested_step_pipeline paths"
+        )
+    )]
+    context: &'a crate::context_build::PipelineBuildContext<'a>,
+}
+
+#[cfg_attr(
+    not(any(feature = "chain-binding", feature = "iterative-request-router")),
+    expect(
+        single_use_lifetimes,
+        reason = "the gated constructor and delegating methods are the only `'a` users"
+    )
+)]
+impl<'a> ChainBindingContext<'a> {
+    /// Wrap the unified build context (crate-internal).
+    #[cfg(any(feature = "chain-binding", feature = "iterative-request-router"))]
+    pub(crate) fn new(context: &'a crate::context_build::PipelineBuildContext<'a>) -> Self {
+        Self { context }
+    }
+
+    /// Run `f` with a standalone binding context: no top-level named chains, a
+    /// fresh cycle-detection stack, and fresh budgets, using the given registry
+    /// and insecure posture at outbound depth zero.
+    ///
+    /// This is the fallback for a registry factory that needs a
+    /// [`ChainBindingContext`] but is invoked outside a chain-aware build — e.g.
+    /// [`FilterRegistry::create`], or building an `iterative_request_router`
+    /// directly (its `from_config`/test entry points). With no containing build
+    /// to inherit from, named-chain resolution is unavailable and every shared
+    /// budget starts empty; the real listener path builds through
+    /// [`FilterPipeline::build_with_chains`], which threads the true context.
+    ///
+    /// [`FilterRegistry::create`]: crate::FilterRegistry::create
+    /// [`FilterPipeline::build_with_chains`]: crate::FilterPipeline::build_with_chains
+    #[cfg(feature = "iterative-request-router")]
+    pub(crate) fn with_standalone<R>(
+        registry: &crate::registry::FilterRegistry,
+        insecure: &praxis_core::config::InsecureOptions,
+        f: impl FnOnce(&ChainBindingContext<'_>) -> R,
+    ) -> R {
+        crate::context_build::PipelineBuildContext::with_standalone(registry, insecure, |ctx| {
+            f(&ChainBindingContext::new(ctx))
+        })
+    }
+
+    /// Resolve a chain reference into a prebuilt outbound
+    /// [`FilterPipeline`](crate::FilterPipeline).
+    ///
+    /// Named references resolve against the top-level `filter_chains`; inline
+    /// references embed their filters directly. Nested filters resolve through
+    /// the active registry, so application-registered filters are available.
+    /// Reference cycles and excessive nesting are rejected here, before the
+    /// pipeline is activated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError`] if the reference is unknown, forms a cycle,
+    /// exceeds the maximum nesting depth, or any nested filter fails to build.
+    #[cfg(feature = "chain-binding")]
+    pub fn bind_chain(&self, chain_ref: &praxis_core::config::ChainRef) -> Result<crate::FilterPipeline, FilterError> {
+        self.context.bind_chain(chain_ref)
+    }
+
+    /// Resolve a top-level cluster into a handle a callout can be staged at.
+    ///
+    /// The name must match a top-level `clusters:` declaration. Calling this
+    /// from a chain-binding factory makes an unknown name fail config load
+    /// (and hot reload) rather than a request. Within one pipeline build the
+    /// same name always yields the same handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError`] if no top-level cluster has this name, or its
+    /// TLS material or authority override cannot be prepared, or a literal
+    /// endpoint is a cloud metadata address.
+    #[cfg(feature = "chain-binding")]
+    pub fn cluster(&self, name: &str) -> Result<crate::ClusterRef, FilterError> {
+        self.context.cluster(name)
+    }
+
+    /// Build a nested step pipeline (an `iterative_request_router` step) as a
+    /// continuation of the containing build, reusing this context's registry,
+    /// named-chain table, cycle-detection stack, insecure posture, and shared
+    /// materialization/branch budgets.
+    ///
+    /// Unlike [`Self::bind_chain`], the caller supplies the step's own filter
+    /// entries rather than a [`ChainRef`]: an IRR step is not an outbound-chain
+    /// binding, so no cycle-detection name is pushed here and no
+    /// outbound-chain-only validation (terminal-filter rejection, HTTP-only
+    /// enforcement) applies — IRR runs the step through its own structural
+    /// checks. Threading the shared state is the point: a chain-binding filter
+    /// nested in a step resolves top-level named chains, and cycles, outbound
+    /// nesting limits, the global filter/branch budgets, and the
+    /// service-reference ledger carry across the IRR boundary rather than
+    /// resetting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError`] if any step filter fails to build, a nested chain
+    /// reference is unknown or forms a cycle, or a shared budget is exceeded.
+    ///
+    /// [`ChainRef`]: praxis_core::config::ChainRef
+    #[cfg(feature = "iterative-request-router")]
+    pub(crate) fn build_nested_step_pipeline(
+        &self,
+        entries: &mut [praxis_core::config::FilterEntry],
+    ) -> Result<crate::FilterPipeline, FilterError> {
+        self.context.build_nested_step_pipeline(entries)
+    }
+}
 
 // -----------------------------------------------------------------------------
 // ResolutionStack
@@ -89,19 +218,21 @@ pub(crate) struct ResolutionStack {
         feature = "bandwidth",
         any(feature = "chain-binding", feature = "iterative-request-router")
     ))]
-    subrequest_registry: std::cell::OnceCell<FilterRegistry>,
+    pub(crate) subrequest_registry: std::cell::OnceCell<crate::registry::FilterRegistry>,
 
     /// Cluster handles resolved so far in this build, by name.
     ///
     /// The stack is the one value shared by every binding context of a build,
     /// so it also carries this cache: every filter that names a cluster gets
     /// the same [`ClusterRef`], sharing its balancer state and retry budget.
+    ///
+    /// [`ClusterRef`]: crate::ClusterRef
     #[cfg(feature = "chain-binding")]
-    clusters: RefCell<HashMap<Arc<str>, ClusterRef>>,
+    pub(crate) clusters: RefCell<HashMap<Arc<str>, crate::ClusterRef>>,
 
     /// Warning and traversal limits shared by all inline outbound bindings in this build.
     #[cfg(feature = "chain-binding")]
-    inline_deprecations: RefCell<praxis_core::config::InlineChainDeprecations>,
+    pub(crate) inline_deprecations: RefCell<praxis_core::config::InlineChainDeprecations>,
 }
 
 impl ResolutionStack {
@@ -137,7 +268,7 @@ impl ResolutionStack {
 
     /// Every cluster handle resolved during the build, consuming the stack.
     #[cfg(all(feature = "chain-binding", feature = "slow-start"))]
-    pub(crate) fn into_clusters(self) -> Vec<ClusterRef> {
+    pub(crate) fn into_clusters(self) -> Vec<crate::ClusterRef> {
         self.clusters.into_inner().into_values().collect()
     }
 }
@@ -156,520 +287,6 @@ impl Drop for ResolutionGuard<'_> {
 }
 
 // -----------------------------------------------------------------------------
-// ChainBindingContext
-// -----------------------------------------------------------------------------
-
-/// Construction-time handle a chain-binding filter uses to resolve its
-/// configured outbound chain into a prebuilt [`FilterPipeline`].
-///
-/// The context is created by the pipeline builder and lives only for the
-/// duration of one filter's construction. It carries the active
-/// [`FilterRegistry`] (so nested filters resolve against the same registry,
-/// including application-registered filters), the top-level named-chain lookup
-/// table, the shared cycle-detection stack, and the current nesting depth.
-pub struct ChainBindingContext<'a> {
-    /// Active registry, used to instantiate nested filters.
-    registry: &'a FilterRegistry,
-
-    /// Top-level named-chain lookup table.
-    #[cfg_attr(
-        not(any(feature = "iterative-request-router", feature = "chain-binding")),
-        expect(
-            dead_code,
-            reason = "read only by the gated bind_chain / build_nested_step_pipeline paths"
-        )
-    )]
-    chains: &'a HashMap<&'a str, &'a [FilterEntry]>,
-
-    /// Shared cycle-detection stack.
-    #[cfg_attr(
-        not(any(feature = "iterative-request-router", feature = "chain-binding")),
-        expect(
-            dead_code,
-            reason = "read only by the gated bind_chain / build_nested_step_pipeline paths"
-        )
-    )]
-    stack: &'a ResolutionStack,
-
-    /// Current *outbound* nesting depth: how many outbound bindings deep this
-    /// context sits. Bounded by [`MAX_OUTBOUND_CHAIN_DEPTH`] and tracked
-    /// independently of branch nesting — a chain-binding filter reached at any
-    /// branch depth still binds at outbound depth zero.
-    #[cfg_attr(
-        not(any(feature = "iterative-request-router", feature = "chain-binding")),
-        expect(
-            dead_code,
-            reason = "read only by the gated bind_chain / build_nested_step_pipeline paths"
-        )
-    )]
-    outbound_depth: usize,
-
-    /// Operator's declared insecure posture, threaded so inline outbound
-    /// chains are gated by the same SSRF/TLS-verify rules as top-level chains.
-    #[cfg_attr(
-        not(any(feature = "iterative-request-router", feature = "chain-binding")),
-        expect(
-            dead_code,
-            reason = "read only by the gated bind_chain / build_nested_step_pipeline paths"
-        )
-    )]
-    insecure: &'a InsecureOptions,
-
-    /// Top-level cluster declarations, used to resolve cluster references in
-    /// inline outbound chains, which whole-config validation never sees.
-    #[cfg_attr(
-        not(any(feature = "iterative-request-router", feature = "chain-binding")),
-        expect(
-            dead_code,
-            reason = "read only by the gated bind_chain / build_nested_step_pipeline paths"
-        )
-    )]
-    top_level_clusters: &'a ClusterDeclarations<'a>,
-
-    /// Build-wide count of filter instances materialized so far, shared across
-    /// branch resolution and outbound binding alike. Binding an outbound chain
-    /// forwards this counter rather than resetting it, so a fan-out split across
-    /// binding boundaries is still bounded by one ceiling.
-    #[cfg_attr(
-        not(any(feature = "iterative-request-router", feature = "chain-binding")),
-        expect(
-            dead_code,
-            reason = "read only by the gated bind_chain / build_nested_step_pipeline paths"
-        )
-    )]
-    budget: &'a Cell<usize>,
-
-    /// Build-wide count of branch *definitions* seen so far, checked against the
-    /// core total-branch ceiling. Distinct from `budget` (materialized instances):
-    /// binding an *inline* outbound chain accumulates its branch definitions into
-    /// this counter rather than resetting it, so several inline bindings cannot
-    /// each stay under the ceiling while exceeding it collectively. The counter is
-    /// seeded configuration-wide — every named chain plus the listener's own
-    /// branches — so a named outbound chain the listener never references (which
-    /// still materializes when bound) is already in the baseline that inline
-    /// bindings accumulate on top of. Named outbound chains are top-level
-    /// `filter_chains` the whole-config pass already counted config-wide, so they
-    /// are validated but not re-accumulated here.
-    #[cfg_attr(
-        not(any(feature = "iterative-request-router", feature = "chain-binding")),
-        expect(
-            dead_code,
-            reason = "read only by the gated bind_chain / build_nested_step_pipeline paths"
-        )
-    )]
-    branch_budget: &'a Cell<usize>,
-}
-
-impl<'a> ChainBindingContext<'a> {
-    /// Create a context for resolving outbound chains at `outbound_depth`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "bundles the build-time resources outbound binding threads through"
-    )]
-    pub(crate) fn new(
-        registry: &'a FilterRegistry,
-        chains: &'a HashMap<&'a str, &'a [FilterEntry]>,
-        stack: &'a ResolutionStack,
-        outbound_depth: usize,
-        insecure: &'a InsecureOptions,
-        top_level_clusters: &'a ClusterDeclarations<'a>,
-        budget: &'a Cell<usize>,
-        branch_budget: &'a Cell<usize>,
-    ) -> Self {
-        Self {
-            registry,
-            chains,
-            stack,
-            outbound_depth,
-            insecure,
-            top_level_clusters,
-            budget,
-            branch_budget,
-        }
-    }
-
-    /// Run `f` with a standalone binding context: no top-level named chains, a
-    /// fresh cycle-detection stack, and fresh budgets, using the given registry
-    /// and insecure posture at outbound depth zero.
-    ///
-    /// This is the fallback for a registry factory that needs a
-    /// [`ChainBindingContext`] but is invoked outside a chain-aware build — e.g.
-    /// [`FilterRegistry::create`], or building an `iterative_request_router`
-    /// directly (its `from_config`/test entry points). With no containing build
-    /// to inherit from, named-chain resolution is unavailable and every shared
-    /// budget starts empty; the real listener path builds through
-    /// [`FilterPipeline::build_with_chains`], which threads the true context.
-    ///
-    /// [`FilterRegistry::create`]: crate::FilterRegistry
-    /// [`FilterPipeline::build_with_chains`]: crate::FilterPipeline::build_with_chains
-    #[cfg(feature = "iterative-request-router")]
-    pub(crate) fn with_standalone<R>(
-        registry: &FilterRegistry,
-        insecure: &InsecureOptions,
-        f: impl FnOnce(&ChainBindingContext<'_>) -> R,
-    ) -> R {
-        let chains: HashMap<&str, &[FilterEntry]> = HashMap::new();
-        let stack = ResolutionStack::new();
-        let budget = Cell::new(0);
-        let branch_budget = Cell::new(0);
-        let clusters = ClusterDeclarations::default();
-        let ctx = ChainBindingContext::new(
-            registry,
-            &chains,
-            &stack,
-            0,
-            insecure,
-            &clusters,
-            &budget,
-            &branch_budget,
-        );
-        f(&ctx)
-    }
-
-    /// Build a nested step pipeline (an `iterative_request_router` step) as a
-    /// continuation of the containing build, reusing this context's registry,
-    /// named-chain table, cycle-detection stack, insecure posture, and shared
-    /// materialization/branch budgets.
-    ///
-    /// Unlike [`bind_chain`], the caller supplies the step's own filter entries
-    /// rather than a [`ChainRef`]: an IRR step is not an outbound-chain binding,
-    /// so no cycle-detection name is pushed here and no outbound-chain-only
-    /// validation (terminal-filter rejection, HTTP-only enforcement) applies —
-    /// IRR runs the step through its own structural checks. Threading the shared
-    /// state is the point: a chain-binding filter nested in a step resolves
-    /// top-level named chains, and cycles, outbound nesting limits, and the
-    /// global filter/branch budgets carry across the IRR boundary rather than
-    /// resetting.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FilterError`] if any step filter fails to build, a nested chain
-    /// reference is unknown or forms a cycle, or a shared budget is exceeded.
-    ///
-    /// [`bind_chain`]: Self::bind_chain
-    /// [`ChainRef`]: praxis_core::config::ChainRef
-    #[cfg(feature = "iterative-request-router")]
-    pub(crate) fn build_nested_step_pipeline(
-        &self,
-        entries: &mut [FilterEntry],
-    ) -> Result<FilterPipeline, FilterError> {
-        // Each step is an independent pipeline executed on its own sub-request,
-        // so filter IDs and branch nesting restart at zero (as for an outbound
-        // binding). The *outbound* depth is forwarded unchanged — a step is a
-        // continuation, not another outbound level — as are the shared cycle
-        // stack and materialization/branch budgets, so crossing into a step
-        // cannot reset the containing build's limits.
-        let mut next_filter_id: usize = 0;
-        let filters = crate::pipeline::build_branch::resolve_chain_filters_with_stack(
-            entries,
-            self.subrequest_registry(),
-            self.chains,
-            0,
-            &mut next_filter_id,
-            self.insecure,
-            self.stack,
-            self.budget,
-            self.branch_budget,
-            self.outbound_depth,
-            self.top_level_clusters,
-        )?;
-        FilterPipeline::from_nested_filters(filters)
-    }
-
-    /// Resolve a top-level cluster into a handle a callout can be staged at.
-    ///
-    /// The name must match a top-level `clusters:` declaration. Calling this
-    /// from a chain-binding factory makes an unknown name fail config load
-    /// (and hot reload) rather than a request. Within one pipeline build the
-    /// same name always yields the same handle.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FilterError`] if no top-level cluster has this name, or its
-    /// TLS material or authority override cannot be prepared, or a literal
-    /// endpoint is a cloud metadata address.
-    #[cfg(feature = "chain-binding")]
-    pub fn cluster(&self, name: &str) -> Result<ClusterRef, FilterError> {
-        if let Some(cached) = self.stack.clusters.borrow().get(name) {
-            return Ok(cached.clone());
-        }
-        let declared = self
-            .top_level_clusters
-            .get(name)
-            .ok_or_else(|| -> FilterError { format!("chain binding: unknown cluster '{name}'").into() })?;
-        let resolved = ClusterRef::resolve(declared)?;
-        self.stack
-            .clusters
-            .borrow_mut()
-            .insert(Arc::clone(&declared.name), resolved.clone());
-        Ok(resolved)
-    }
-
-    /// The active registry, used by the builder to instantiate filters.
-    pub(crate) fn registry(&self) -> &'a FilterRegistry {
-        self.registry
-    }
-
-    /// A step or callout uses the executor's HTTP writer. Listener branches keep the listener's writer.
-    #[cfg(any(feature = "chain-binding", feature = "iterative-request-router"))]
-    fn subrequest_registry(&self) -> &FilterRegistry {
-        #[cfg(feature = "bandwidth")]
-        {
-            self.stack
-                .subrequest_registry
-                .get_or_init(|| self.registry.for_protocol(praxis_core::config::ProtocolKind::Http))
-        }
-        #[cfg(not(feature = "bandwidth"))]
-        self.registry
-    }
-
-    /// Resolve a chain reference into a prebuilt outbound [`FilterPipeline`].
-    ///
-    /// Named references resolve against the top-level `filter_chains`; inline
-    /// references embed their filters directly. Nested filters resolve through
-    /// the active registry, so application-registered filters are available.
-    /// Reference cycles and excessive nesting are rejected here, before the
-    /// pipeline is activated.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FilterError`] if the reference is unknown, forms a cycle,
-    /// exceeds the maximum nesting depth, or any nested filter fails to build.
-    #[cfg(feature = "chain-binding")]
-    pub fn bind_chain(&self, chain_ref: &ChainRef) -> Result<FilterPipeline, FilterError> {
-        if self.outbound_depth >= MAX_OUTBOUND_CHAIN_DEPTH {
-            return Err(format!("outbound chain nesting depth exceeds maximum ({MAX_OUTBOUND_CHAIN_DEPTH})").into());
-        }
-        let (name, mut entries) = self.resolve_ref(chain_ref)?;
-        // Inline references never appear in `Config::filter_chains`, so
-        // whole-config validation cannot resolve their cluster references;
-        // named references are top-level chains it already resolved.
-        if name.is_none() {
-            praxis_core::config::resolve_chain_entries_references("<inline>", &mut entries, self.top_level_clusters)
-                .map_err(|err| FilterError::from(err.to_string()))?;
-        }
-        // Named references participate in cycle detection; the guard pops the
-        // name when this resolution returns. Inline references carry no name to
-        // key on and are bounded by depth alone.
-        let _guard = name.map(|n| self.stack.enter(n)).transpose()?;
-        self.validate_bound_entries(name, &entries)?;
-        // The bound pipeline is independent, so filter IDs restart at zero and
-        // its branch nesting restarts at zero too — outbound binding is a fresh
-        // pipeline boundary, not a continuation of the parent's branch depth.
-        // Only the *outbound* depth advances (so runaway nested bindings are
-        // still bounded), and the materialization budget is the parent build's,
-        // forwarded so the whole build stays under one ceiling.
-        let mut next_filter_id: usize = 0;
-        let filters = crate::pipeline::build_branch::resolve_chain_filters_with_stack(
-            &mut entries,
-            self.subrequest_registry(),
-            self.chains,
-            0,
-            &mut next_filter_id,
-            self.insecure,
-            self.stack,
-            self.budget,
-            self.branch_budget,
-            self.outbound_depth + 1,
-            self.top_level_clusters,
-        )?;
-        let pipeline = FilterPipeline::from_nested_filters(filters)?;
-        Self::reject_non_http_filters(&pipeline, name)?;
-        Self::reject_terminal_filters(&pipeline, name)?;
-        // A bound outbound chain is a real pipeline, so hold it to the same
-        // structural ordering validation top-level chains face — a
-        // `load_balancer` with no cluster selector, a misplaced terminal filter,
-        // etc. would otherwise 502 at request time instead of failing the build.
-        self.enforce_bound_ordering(&pipeline, &entries, name.unwrap_or("<inline>"))?;
-        self.stack.inline_deprecations.borrow_mut().warn(chain_ref);
-        Ok(pipeline)
-    }
-
-    /// Instantiate an HTTP filter while reserving Core's common outbound key.
-    #[cfg(feature = "chain-binding")]
-    pub(crate) fn build_outbound_http(
-        &self,
-        name: &str,
-        config: &serde_yaml::Value,
-        outbound: &serde_yaml::Value,
-    ) -> Result<(crate::AnyFilter, crate::outbound_http::BoundOutboundHttp), FilterError> {
-        let mut config = config.clone();
-        if let Some(mapping) = config.as_mapping_mut() {
-            mapping.remove("outbound_chain");
-        }
-        let filter = self.registry.create_with_binding(name, &config, self)?;
-        let requirements = match &filter {
-            crate::AnyFilter::Http(http) => http.outbound_http_requirements(),
-            crate::AnyFilter::Tcp(_) => None,
-            #[cfg(feature = "udp-proxy")]
-            crate::AnyFilter::Udp(_) => None,
-        }
-        .ok_or_else(|| -> FilterError { format!("filter '{name}' does not support outbound_chain").into() })?;
-        let reference = serde_yaml::from_value(outbound.clone())
-            .map_err(|error| -> FilterError { format!("filter '{name}' outbound_chain: {error}").into() })?;
-        let pipeline = self.bind_chain(&reference)?;
-        pipeline.validate_outbound_http(requirements)?;
-        Ok((
-            filter,
-            crate::outbound_http::BoundOutboundHttp {
-                pipeline: Arc::new(pipeline),
-                requirements,
-            },
-        ))
-    }
-
-    /// Apply the config-level gates a bound chain's entries would otherwise
-    /// bypass by never appearing in `Config::filter_chains`.
-    ///
-    /// Runs the same per-chain filter cardinality cap, empty-predicate condition
-    /// validation, inline-cluster SSRF/TLS gating, and branch-chain constraint
-    /// checks (the re-entrant `max_iterations` ceiling, nesting depth, name
-    /// uniqueness, chain-reference resolution, and the total-branch ceiling) the
-    /// whole-config validation applies to top-level chains.
-    ///
-    /// Terminal-filter rejection happens after the pipeline is built, in
-    /// [`reject_terminal_filters`], so it can scan branch sub-chains too.
-    ///
-    /// [`reject_terminal_filters`]: Self::reject_terminal_filters
-    #[cfg(feature = "chain-binding")]
-    fn validate_bound_entries(&self, name: Option<&str>, entries: &[FilterEntry]) -> Result<(), FilterError> {
-        let label = name.unwrap_or("<inline>");
-        // A bound chain never appears in `Config::filter_chains`, so the
-        // per-chain filter cap and empty-`when`/`unless` predicate validation the
-        // whole-config walk applies never reach it — enforce both here.
-        validate_chain_entries_cardinality(label, entries).map_err(|e| FilterError::from(e.to_string()))?;
-        validate_chain_entries_conditions(label, entries).map_err(|e| FilterError::from(e.to_string()))?;
-        // Inline clusters reachable only through this outbound chain never appear
-        // in `Config::filter_chains`, so gate them with the operator's declared
-        // posture — the same SSRF/insecure-TLS rules top-level clusters face.
-        validate_chain_entries_inline_clusters(label, entries, self.insecure)
-            .map_err(|e| FilterError::from(e.to_string()))?;
-        // Enforce the core branch constraints here too. `Named` branch refs
-        // resolve against the same top-level chains the runtime builder sees.
-        //
-        // The total-branch ceiling bounds branch definitions across the whole
-        // build. Only *inline* outbound chains need to accumulate into the shared
-        // budget: they never appear in `Config::filter_chains`, so the whole-config
-        // `validate_branch_chains` pass never counts them, and several inline
-        // bindings could otherwise each stay under the ceiling while exceeding it
-        // collectively. A *named* outbound chain is a top-level `filter_chain`,
-        // so that pass already counted its branches once toward the config-wide
-        // ceiling; re-counting them per binding would falsely reject the
-        // documented shared/reused named-chain pattern. Named chains are therefore
-        // validated standalone (against a zero baseline, always satisfied since the
-        // config-wide total is already <= the ceiling) without touching the budget.
-        let known_chains: std::collections::HashSet<&str> = self.chains.keys().copied().collect();
-        if name.is_none() {
-            let prior = self.branch_budget.get();
-            let total = validate_chain_entries_branch_chains(label, entries, &known_chains, prior)
-                .map_err(|e| FilterError::from(e.to_string()))?;
-            self.branch_budget.set(total);
-        } else {
-            validate_chain_entries_branch_chains(label, entries, &known_chains, 0)
-                .map_err(|e| FilterError::from(e.to_string()))?;
-        }
-        Ok(())
-    }
-
-    /// Reject a bound pipeline that holds a filter below the HTTP layer.
-    ///
-    /// A filtered sub-request runs only the HTTP request phase, so a TCP-level
-    /// filter builds without error but the executor never invokes it — the
-    /// config silently behaves unlike what the operator wrote.
-    #[cfg(feature = "chain-binding")]
-    fn reject_non_http_filters(pipeline: &FilterPipeline, name: Option<&str>) -> Result<(), FilterError> {
-        let tcp_filters = pipeline.non_http_filters();
-        if !tcp_filters.is_empty() {
-            return Err(format!(
-                "outbound chain '{}' contains TCP-level filter(s) [{}] that an HTTP filtered \
-                 sub-request cannot run",
-                name.unwrap_or("<inline>"),
-                tcp_filters.join(", ")
-            )
-            .into());
-        }
-        Ok(())
-    }
-
-    /// Reject a bound pipeline that holds a terminal filter, at any depth.
-    ///
-    /// A terminal filter short-circuits the request phase with a response and no
-    /// upstream. The filtered sub-request executor forwards to a resolved
-    /// upstream and never surfaces such a response — it drops the terminal action
-    /// and then errors that no upstream resolved — so reject terminal filters
-    /// regardless of position (unlike a top-level chain, where a terminal filter
-    /// is valid as the last entry). Scans branch sub-chains too, so one buried in
-    /// a branch is caught at build time rather than activating at runtime.
-    #[cfg(feature = "chain-binding")]
-    fn reject_terminal_filters(pipeline: &FilterPipeline, name: Option<&str>) -> Result<(), FilterError> {
-        let terminal = pipeline.terminal_filters();
-        if !terminal.is_empty() {
-            return Err(format!(
-                "outbound chain '{}' contains terminal filter(s) [{}] that an HTTP filtered \
-                 sub-request cannot run (it forwards to a resolved upstream and cannot surface a \
-                 terminal response)",
-                name.unwrap_or("<inline>"),
-                terminal.join(", ")
-            )
-            .into());
-        }
-        Ok(())
-    }
-
-    /// Resolve a [`ChainRef`] into its optional cycle-detection name and an
-    /// owned copy of its filter entries.
-    ///
-    /// Named references are looked up in the top-level `filter_chains`; inline
-    /// references carry their filters directly and have no name to key cycle
-    /// detection on.
-    #[cfg(feature = "chain-binding")]
-    fn resolve_ref<'r>(&self, chain_ref: &'r ChainRef) -> Result<(Option<&'r str>, Vec<FilterEntry>), FilterError> {
-        match chain_ref {
-            ChainRef::Named(name) => {
-                let entries = self
-                    .chains
-                    .get(name.as_str())
-                    .ok_or_else(|| FilterError::from(format!("outbound chain references unknown chain '{name}'")))?
-                    .to_vec();
-                Ok((Some(name.as_str()), entries))
-            },
-            ChainRef::Inline { filters, .. } => Ok((None, filters.clone())),
-        }
-    }
-
-    /// Apply top-level structural ordering validation to a bound pipeline.
-    ///
-    /// Honors the operator's declared skip posture the same way the server's
-    /// `validate_pipeline` does: downgrade to warnings under
-    /// `skip_pipeline_validation`, otherwise reject the build.
-    #[cfg(feature = "chain-binding")]
-    fn enforce_bound_ordering(
-        &self,
-        pipeline: &FilterPipeline,
-        entries: &[FilterEntry],
-        chain_label: &str,
-    ) -> Result<(), FilterError> {
-        let errors = pipeline.ordering_errors(
-            entries,
-            self.insecure.allow_open_security_filters,
-            &self.insecure.skip_pipeline_checks,
-        );
-        if self.insecure.skip_pipeline_validation {
-            for msg in &errors {
-                tracing::warn!(outbound_chain = chain_label, "{msg}");
-            }
-        } else if !errors.is_empty() {
-            return Err(format!(
-                "outbound chain '{chain_label}' failed pipeline validation: {}",
-                errors.join("; ")
-            )
-            .into());
-        }
-        Ok(())
-    }
-}
-
-// -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------
 
@@ -684,16 +301,24 @@ impl<'a> ChainBindingContext<'a> {
     reason = "tests"
 )]
 mod tests {
-    use std::sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
+    use std::{
+        cell::Cell,
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
     };
 
     use async_trait::async_trait;
-    use praxis_core::config::{BranchChainConfig, FailureMode, MAX_BRANCH_DEPTH, SkipPipelineChecks};
+    use praxis_core::config::{
+        BranchChainConfig, ChainRef, ClusterDeclarations, FailureMode, FilterEntry, InsecureOptions, MAX_BRANCH_DEPTH,
+        SkipPipelineChecks,
+    };
 
     use super::*;
-    use crate::{FilterAction, FilterFactory, HttpFilterContext};
+    #[cfg(feature = "slow-start")]
+    use crate::ClusterRef;
+    use crate::{FilterAction, FilterFactory, FilterPipeline, FilterRegistry, HttpFilter, HttpFilterContext};
 
     // -------------------------------------------------------------------------
     // Test Utilities
@@ -1906,16 +1531,13 @@ mod tests {
         let mut registry = FilterRegistry::with_builtins();
         register_outbound_callout(&mut registry);
 
-        let stack = ResolutionStack::new();
-        let chains: HashMap<&str, &[FilterEntry]> = HashMap::new();
-        let insecure = InsecureOptions::default();
-        let (budget, branches, decls) = (Cell::new(0), Cell::new(0), ClusterDeclarations::default());
-        let ctx = ChainBindingContext::new(&registry, &chains, &stack, 0, &insecure, &decls, &budget, &branches);
-        let chain_ref = ChainRef::Inline {
-            name: "outbound".to_owned(),
-            filters: entries("- filter: request_id\n- filter: headers\n"),
-        };
-        let outbound = ctx.bind_chain(&chain_ref).expect("bind outbound chain");
+        let outbound = with_context(&registry, &[], |ctx| {
+            let chain_ref = ChainRef::Inline {
+                name: "outbound".to_owned(),
+                filters: entries("- filter: request_id\n- filter: headers\n"),
+            };
+            ctx.bind_chain(&chain_ref).expect("bind outbound chain")
+        });
         let mut callout = OutboundCallout {
             outbound: Arc::new(outbound),
         };
@@ -2058,19 +1680,42 @@ mod tests {
         serde_yaml::from_str(&format!("name: {name}\nendpoints: [\"127.0.0.1:9\"]\n")).expect("cluster yaml")
     }
 
-    // Run `f` with a binding context whose top-level clusters are `clusters`.
-    fn with_cluster_ctx<R>(
+    // Run `f` with a build context over `registry` whose top-level clusters
+    // are `clusters`, mirroring what a listener build assembles.
+    fn with_context<R>(
+        registry: &FilterRegistry,
         clusters: &[praxis_core::config::Cluster],
         f: impl FnOnce(&ChainBindingContext<'_>) -> R,
     ) -> R {
-        let registry = FilterRegistry::with_builtins();
         let stack = ResolutionStack::new();
         let chains: HashMap<&str, &[FilterEntry]> = HashMap::new();
         let insecure = InsecureOptions::default();
         let (budget, branches) = (Cell::new(0), Cell::new(0));
         let decls = ClusterDeclarations::new(clusters);
-        let ctx = ChainBindingContext::new(&registry, &chains, &stack, 0, &insecure, &decls, &budget, &branches);
-        f(&ctx)
+        let service_refs = RefCell::new(Vec::new());
+        let usage = RefCell::new(std::collections::BTreeSet::new());
+        let ctx = crate::context_build::PipelineBuildContext::new(
+            registry,
+            crate::context_build::ServiceBuildView::empty(),
+            &chains,
+            "",
+            &insecure,
+            &decls,
+            &stack,
+            &budget,
+            &branches,
+            &service_refs,
+            &usage,
+        );
+        f(&ChainBindingContext::new(&ctx))
+    }
+
+    // Run `f` with a binding context whose top-level clusters are `clusters`.
+    fn with_cluster_ctx<R>(
+        clusters: &[praxis_core::config::Cluster],
+        f: impl FnOnce(&ChainBindingContext<'_>) -> R,
+    ) -> R {
+        with_context(&FilterRegistry::with_builtins(), clusters, f)
     }
 
     #[test]
