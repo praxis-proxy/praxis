@@ -298,6 +298,10 @@ a breaker for a routed cluster in that position. A breaker for only the
 fallback cluster is allowed there with a warning: failed-over requests
 pass it without being counted.
 
+These order checks reject a filter that could run on the wrong side of the
+load balancer on any path. They assume that every `max_iterations` limit can
+run out, so they also reject an order that is safe only because it never does.
+
 When a request fails over:
 
 - The request or connection stays on the endpoint and cluster it failed over
