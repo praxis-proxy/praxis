@@ -68,12 +68,17 @@ fn proxy_config(proxy_port: u16, backend_port: u16, policy: &str) -> Config {
 
 /// Send one admitted HTTP/1 request and collect the complete response.
 fn request_response(addr: &str) -> (praxis_test_utils::H1Response, Vec<u8>) {
+    request_model_response(addr, REQUEST_BODY)
+}
+
+/// Send one admitted HTTP/1 inference request body and collect the complete response.
+fn request_model_response(addr: &str, request: &str) -> (praxis_test_utils::H1Response, Vec<u8>) {
     let token = bearer_token();
     let mut stream = TcpStream::connect(addr).expect("proxy connection");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("read timeout");
-    write!(stream, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{REQUEST_BODY}", REQUEST_BODY.len()).expect("send request");
+    write!(stream, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{request}", request.len()).expect("send request");
     let mut body = Vec::new();
     let response = read_h1_response(&mut BufReader::new(stream), false, 1_048_576, |part| {
         body.extend_from_slice(part);
@@ -201,6 +206,52 @@ fn declared_json_suffix_denies_unreadable_completion_on_the_wire() {
         body.as_slice(),
         opaque.as_slice(),
         "opaque response remains outside JSON inspection"
+    );
+    backend.join().expect("backend thread");
+}
+
+#[test]
+fn undeclared_ndjson_completion_is_withheld_only_for_models_with_output_checks() {
+    let (_dir, policy) = policy_file("authenticated: deny('withheld', 'output_withheld')");
+    let (listener, backend_port) = bind_unique_port();
+    let lines: [&[u8]; 2] = [
+        b"{\"message\":{\"role\":\"assistant\",\"content\":\"SENTINEL with enough room\"},\"done\":false}\n",
+        b"{\"message\":{\"role\":\"assistant\",\"content\":\" for a fitted denial envelope\"},\"done\":true}\n",
+    ];
+    let backend = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().expect("backend accept");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("backend timeout");
+            praxis_test_utils::read_http_request(&mut stream);
+            let mut response = b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+            for line in lines {
+                response.extend_from_slice(format!("{:X}\r\n", line.len()).as_bytes());
+                response.extend_from_slice(line);
+                response.extend_from_slice(b"\r\n");
+            }
+            response.extend_from_slice(b"0\r\n\r\n");
+            stream.write_all(&response).expect("NDJSON response");
+        }
+    });
+    let proxy = start_proxy(&proxy_config(free_port(), backend_port, &policy));
+
+    let (response, body) = request_response(proxy.addr());
+    assert_eq!(response.status, Some(200), "body denial keeps the committed status");
+    assert!(
+        !body.windows(8).any(|part| part == b"SENTINEL"),
+        "NDJSON must not skip the output check"
+    );
+    let denial: serde_json::Value = serde_json::from_slice(&body).expect("fitted denial JSON");
+    assert_eq!(denial["error"]["code"], "llm.response_unreadable");
+
+    let (response, body) = request_model_response(proxy.addr(), &REQUEST_BODY.replace("gpt-4o", "unprotected"));
+    assert_eq!(response.status, Some(200));
+    assert_eq!(
+        body,
+        lines.concat(),
+        "a model without output checks still streams NDJSON"
     );
     backend.join().expect("backend thread");
 }

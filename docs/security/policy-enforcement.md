@@ -156,6 +156,14 @@ output check that needs a complete response, `policy` returns HTTP 403
 with `llm.streaming_response_unsupported` before sending any event. This
 also applies under `read_only` and when the request omits `stream`.
 For models without such checks, events are forwarded as they arrive.
+Under `read_write`, a model with such a check also withholds any other
+nonempty successful body that is not a JSON object, such as multi-line
+NDJSON, with `llm.response_unreadable`. The replacement keeps the
+upstream status and `Content-Type` and fits the original body length, so
+a very short body gets a shorter envelope or `{}`. A content-encoded one
+gets HTTP 403 at the headers.
+Binary audio, image and video media types pass through, but not
+`image/svg+xml` or other `+xml` and `+json` types.
 
 To observe a stream at EOF, use native predicates on trusted response metadata
 or an output plugin that declares `metadata_only_response`. Calls to a policy

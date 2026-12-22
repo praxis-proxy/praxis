@@ -88,6 +88,10 @@ fn incompatible_field(listener: &Listener) -> Option<&'static str> {
         ("tls", listener.tls.is_some()),
         ("forward_proxy", listener.forward_proxy.is_some()),
         ("upgrade_policy", listener.upgrade_policy.is_some()),
+        #[cfg(feature = "path-normalization")]
+        ("path_normalization", listener.path_normalization.is_some()),
+        #[cfg(feature = "path-normalization")]
+        ("escaped_slashes", listener.escaped_slashes.is_some()),
         ("http1_only", listener.http1_only),
         ("job_queue", listener.job_queue.is_some()),
         (
@@ -245,6 +249,10 @@ filter_chains:
         for (extra, expected) in [
             ("tcp_session_timeout_ms: 100", "has no UDP semantics"),
             ("http1_only: true", "has no UDP semantics"),
+            #[cfg(feature = "path-normalization")]
+            ("path_normalization: none", "'path_normalization' has no UDP semantics"),
+            #[cfg(feature = "path-normalization")]
+            ("escaped_slashes: keep", "'escaped_slashes' has no UDP semantics"),
             ("udp: {idle_timeout_ms: 0}", "nonzero"),
             ("udp: {max_sessions: 0}", "nonzero"),
             ("udp: {max_datagram_bytes: 65528}", "max_datagram_bytes exceeds"),

@@ -9,6 +9,7 @@ publish = false
 
 [features]
 udp-proxy = ["praxis-test-utils/udp-proxy"]
+path-normalization = ["praxis/path-normalization", "praxis-test-utils/path-normalization"]
 # Matches the binary's default; see tests/integration/Cargo.toml.
 default = ["pingora", "policy-builtins"]
 pingora = ["praxis-test-utils/pingora", "praxis/pingora"]

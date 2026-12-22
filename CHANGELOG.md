@@ -24,13 +24,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   upstream request forwarding. Replacement keeps the original retry policy,
   budget and deadline, and carries its own transport and header changes.
 
+- Experimental `path-normalization` feature: HTTP listeners take
+  `path_normalization: none | canonical` (default `none`) and
+  `escaped_slashes: reject | keep` (default `reject`), refused on TCP and UDP
+  listeners. A `canonical` listener refuses, at load and on reload, a router,
+  `head_classifier` or `when`/`unless` rule path that is not already
+  canonical, and the error gives the spelling to use. Request paths are not
+  rewritten yet, and listeners that leave `path_normalization` unset are not
+  checked, so existing configs load unchanged. Startup and reload warn for
+  each `none` listener with path rules, since encoded and dot-segment
+  spellings can bypass them, and list the noncanonical router rules a
+  `canonical` listener skips behind a rewrite.
+
 - `praxis_core::path::canonicalize_path` and `is_canonical_path` give the
   canonical form of a request path: `/` runs merged, `.` segments dropped,
   escapes of unreserved characters decoded, other escapes in uppercase hex,
   and non-ASCII percent-encoded. A backslash, a malformed escape, a `..`
   segment, or an escaped slash under `EscapedSlashes::Reject` has no
-  canonical form. Nothing calls them yet, so request handling and config
-  loading are unchanged.
+  canonical form. Opted-in listeners check rule paths at load and on reload.
+  Request handling is unchanged.
 
 - MCP entity request policies can match the classified tool name, prompt name,
   or resource URI and the JSON-RPC request ID (#1273).
@@ -200,7 +212,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - The `policy` filter rejects an upstream server-sent event response before
   sending any event when inference output checks require a complete response.
   Responses that end at the headers are exempt. Models without those
-  checks can still stream (#1528).
+  checks can still stream (#1528). Under `read_write`, a model with those
+  checks also withholds any other nonempty successful body that is not a
+  JSON object, such as multi-line NDJSON, a Bedrock event stream or SSE
+  labeled `text/plain`, with `llm.response_unreadable`. The replacement
+  keeps the upstream status and fits the original body length, so a very
+  short body gets a shorter envelope or `{}`. Binary audio, image and video
+  media types pass through, except subtypes with a `+xml` or `+json`
+  suffix, such as `image/svg+xml`. Text formats such as transcriptions
+  returned as `text/plain` or `text/vtt` are withheld too, so scope output
+  checks away from those models.
 
 - The `policy` filter awaits its response-body hooks on the worker instead
   of blocking the worker thread on a separate `praxis-policy-dispatch`
@@ -246,6 +267,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   budget. (#1599)
 
 ### Fixed
+
+- `trace_context` reuses an inbound `x-request-id` only when the `request_id`
+  filter would accept it (at most 128 bytes of ASCII alphanumerics, `-`, `_`,
+  `.` and `:`), and generates a fresh one otherwise. Without a trace context,
+  access logs omit invalid inbound IDs and show `-` for the request ID.
+
+- Request spans record at most 2,048 bytes each of the HTTP method, `url.path`,
+  `server.address` and `user_agent.original`, so an oversized client value is
+  not repeated on every log event of the request.
+
+- `--dump` and `/api/pipelines` redact header values whose names contain
+  `pass`, `jwt` or `session`, such as `X-Passwd`, `X-JWT` and `X-Session`.
 
 - The `policy` filter finds an `oauth/introspection` resolver's credential
   under `identity.credential`. A query parameter credential there is refused
@@ -321,6 +354,46 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `DeadlineExceeded`. Output and download charges held by a timed-out pass are
   discarded, and so are those of a pass whose pull is dropped mid-hook; the
   next pull then cancels the body instead of resuming.
+
+### Security
+
+- A `policy` with entity routes refuses a classified MCP request whose body
+  repeats a JSON object key at any depth, including keys that differ only in
+  case, with HTTP 400, violation `mcp.duplicate_key` and a JSON-RPC `-32600`
+  error. A classifier or a case-folding or first-wins upstream could
+  otherwise act on a method, tool name or argument that policy never judged.
+  The check runs whether or not the policy has `llm:` routes.
+- `policy` tool response rules, scanners and `post_invocation` steps now read
+  embedded `resource` text in `tools/call` results as result data, and the
+  resource URI and MIME type and `resource_link` fields as message text. They
+  read only `text` blocks before, so data in an embedded resource shipped
+  unchecked. When a tool response hook exists, a result with an `image`,
+  `audio` or embedded `blob` block, an unknown block type, or a `content`
+  that is not a list is uninspectable and fails under `failure_mode`, as
+  uninspectable prompt and resource responses already do. Tools that return
+  media under a tool response rule need `failure_mode: open` or no response
+  rule.
+- A `policy` with `tool:`, `prompt:` or `resource:` routes under
+  `body_access: read_only` now holds the request body until admission
+  completes. It streamed chunks to the upstream while the entity decision
+  waited for the end of the body, relying on the protocol classifier to
+  buffer, so with no classifier on the request (such as
+  `require_protocol_metadata: false`, or a classifier scoped by `conditions`)
+  part of a denied request had already been sent. The hold is bounded by
+  `max_buffer_bytes`, or `llm.max_request_bytes` when the policy has `llm:`
+  routes; a larger body gets HTTP 413. The policy now decides in
+  the body pre-read, before any request-phase hook, so a custom classifier
+  must tag the request in its body phase, ahead of `policy`, as the bundled
+  ones do. Policies with only `global:` and `http:` rules still stream.
+- The `policy` filter read a request body as raw bytes whatever its
+  `Content-Encoding`, so with `llm.require_model: false` or
+  `require_protocol_metadata: false` a compressed body hid its model or tool
+  from policy while the upstream could decode it. On a policy with entity or
+  `llm:` routes, a request whose `Content-Encoding` is not `identity` now
+  receives HTTP 415 (`policy.unsupported_content_encoding`). Request header
+  values with bytes that are not visible ASCII were dropped from what policy
+  saw but still forwarded. They are now read as UTF-8, invalid bytes
+  replaced by U+FFFD, so every header line stays visible to rules.
 
 ## [0.9.0-beta] - 2026-12-14
 
