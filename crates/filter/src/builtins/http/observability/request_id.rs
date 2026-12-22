@@ -225,7 +225,7 @@ fn inbound_header_value(ctx: &HttpFilterContext<'_>, header_name: &str) -> Optio
 }
 
 /// Returns `true` if a client-supplied request ID is safe to propagate.
-fn is_valid_inbound_id(id: &str) -> bool {
+pub(crate) fn is_valid_inbound_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_INBOUND_ID_LEN
         && id

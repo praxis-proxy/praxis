@@ -194,7 +194,7 @@ check-features-pingora: ## check components and individual Pingora features
 	          cloud-events-filter upstream-binding iterative-request-router \
 	          router-json-aliases slow-start bound-upstream-request-body chain-binding spiffe \
 	          udp-proxy access-log-syslog hedged-requests tls-health-check local-http \
-	          forward-proxy overload-actions runtime-services composition-config; do \
+	          forward-proxy overload-actions runtime-services composition-config path-normalization; do \
 		echo "== cargo check -p praxis-proxy --no-default-features --features pingora,$$f --all-targets =="; \
 		cargo check -p praxis-proxy --no-default-features --features "pingora,$$f" --all-targets || exit 1; \
 	done
@@ -946,7 +946,7 @@ test-security-hyper: ## security suite on hyper
 
 test-resilience-hyper: ## resilience suite on hyper
 	$(call require-features,$(call hyper-suite-features,praxis-tests-resilience))
-	$(call build-test-binary,$(HYPER_CARGO_ARGS) --features udp-proxy) \
+	$(call build-test-binary,$(HYPER_CARGO_ARGS) --features udp-proxy$(_COMMA)path-normalization) \
 	cargo test --target-dir "$(HYPER_TARGET_DIR)" --no-default-features \
 		-p praxis-tests-resilience --features $(call hyper-suite-features,praxis-tests-resilience) $(HYPER_TEST_ARGS)
 

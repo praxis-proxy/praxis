@@ -12,7 +12,8 @@ use super::{Condition, ResponseCondition};
 // -----------------------------------------------------------------------------
 
 /// Substrings that mark a header name as credential-bearing (case-insensitive).
-const SENSITIVE_HEADER_SUBSTRINGS: &[&str] = &["token", "secret", "key", "auth", "password", "credential"];
+const SENSITIVE_HEADER_SUBSTRINGS: &[&str] =
+    &["token", "secret", "key", "auth", "pass", "credential", "jwt", "session"];
 
 /// Well-known headers with credential or sensitive session values.
 const CREDENTIAL_HEADER_NAMES: &[&str] = &[
@@ -115,6 +116,17 @@ mod tests {
             "non-credential request matcher should remain: {yaml}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn credential_header_names_cover_password_jwt_and_session_variants() {
+        for name in ["X-Passwd", "X-Password", "X-JWT", "X-Session", "X-Session-Id"] {
+            assert!(is_credential_header_name(name), "{name} should be redacted");
+        }
+        assert!(
+            !is_credential_header_name("x-tenant"),
+            "x-tenant should not be redacted"
+        );
     }
 
     #[test]
