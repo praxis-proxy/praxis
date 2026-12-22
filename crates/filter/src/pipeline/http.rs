@@ -746,6 +746,9 @@ impl FilterPipeline {
                 SelectedUpstreamBodyOutcome::Continue => {},
                 SelectedUpstreamBodyOutcome::Reject(rejection) => return Ok(FilterAction::Reject(rejection)),
             }
+            if let Some(refusal) = super::evaluate::refuse_moved_failover(ctx) {
+                return Ok(refusal);
+            }
         }
         Ok(FilterAction::Continue)
     }

@@ -286,7 +286,7 @@ fn branch_request_outcome(
 /// Refuse a failed-over request the last filter moved off its backup; see
 /// [`HttpFilterContext::hold_failover`].
 #[cfg(feature = "fallback-cluster")]
-pub(super) fn refuse_moved_failover(ctx: &mut HttpFilterContext<'_>) -> Option<FilterAction> {
+pub(crate) fn refuse_moved_failover(ctx: &mut HttpFilterContext<'_>) -> Option<FilterAction> {
     ctx.hold_failover().err().map(FilterAction::Reject)
 }
 

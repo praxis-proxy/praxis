@@ -836,6 +836,125 @@ async fn verify_early_observer_completion(pre_read: bool, path: &'static str) {
     assert_eq!(*statuses.lock().unwrap(), [0]);
 }
 
+/// Names another cluster from a body hook that runs after endpoint selection.
+#[cfg(feature = "fallback-cluster")]
+struct MoveInBody {
+    /// Use the selected-upstream hook instead of the ordinary body hook.
+    selected: bool,
+}
+
+#[cfg(feature = "fallback-cluster")]
+#[async_trait::async_trait]
+impl crate::HttpFilter for MoveInBody {
+    fn name(&self) -> &'static str {
+        "move_in_body"
+    }
+
+    async fn on_request(
+        &self,
+        _ctx: &mut crate::HttpFilterContext<'_>,
+    ) -> Result<crate::FilterAction, crate::FilterError> {
+        Ok(crate::FilterAction::Continue)
+    }
+
+    fn request_body_access(&self) -> crate::BodyAccess {
+        if self.selected {
+            crate::BodyAccess::None
+        } else {
+            crate::BodyAccess::ReadOnly(crate::BodyRequirement::Optional)
+        }
+    }
+
+    fn selected_upstream_request_body_access(&self) -> crate::BodyAccess {
+        if self.selected {
+            crate::BodyAccess::ReadOnly(crate::BodyRequirement::Optional)
+        } else {
+            crate::BodyAccess::None
+        }
+    }
+
+    fn request_body_mode(&self) -> crate::BodyMode {
+        if self.selected {
+            crate::BodyMode::StreamBuffer { max_bytes: Some(1024) }
+        } else {
+            crate::BodyMode::Stream
+        }
+    }
+
+    async fn on_request_body(
+        &self,
+        ctx: &mut crate::HttpFilterContext<'_>,
+        _body: &mut Option<bytes::Bytes>,
+        _end: bool,
+    ) -> Result<crate::FilterAction, crate::FilterError> {
+        ctx.cluster = Some("other".into());
+        Ok(crate::FilterAction::Continue)
+    }
+
+    async fn on_selected_upstream_request_body(
+        &self,
+        ctx: &mut crate::HttpFilterContext<'_>,
+        _body: &mut Option<bytes::Bytes>,
+    ) -> Result<crate::SelectedUpstreamBodyOutcome, crate::FilterError> {
+        ctx.cluster = Some("other".into());
+        Ok(crate::SelectedUpstreamBodyOutcome::Continue)
+    }
+}
+
+/// A chain that fails over from `web` to `spare` and then runs `MoveInBody`.
+#[cfg(feature = "fallback-cluster")]
+fn move_in_body_pipeline(selected: bool) -> std::sync::Arc<crate::FilterPipeline> {
+    let mut registry = crate::FilterRegistry::with_builtins();
+    registry
+        .register(
+            "move_in_body",
+            crate::FilterFactory::Http(std::sync::Arc::new(move |_| Ok(Box::new(MoveInBody { selected })))),
+        )
+        .unwrap();
+    let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str(
+        r#"
+- filter: router
+  routes: [{ path_prefix: "/", cluster: web }]
+- filter: load_balancer
+  clusters:
+    - { name: web, endpoints: ["127.0.0.1:1"], fallback_cluster: spare }
+    - { name: spare, endpoints: ["127.0.0.1:2"] }
+- filter: move_in_body
+"#,
+    )
+    .unwrap();
+    let mut pipeline = crate::FilterPipeline::build(&mut entries, &registry).unwrap();
+    pipeline.set_health_registry(crate::test_utils::multi_health_registry(&[
+        ("web", &["127.0.0.1:1"], &[0]),
+        ("spare", &["127.0.0.1:2"], &[]),
+    ]));
+    std::sync::Arc::new(pipeline)
+}
+
+#[cfg(feature = "fallback-cluster")]
+#[tokio::test]
+async fn a_body_hook_cannot_move_a_failed_over_callout() {
+    for selected in [false, true] {
+        let request = crate::SubRequest {
+            method: http::Method::POST,
+            uri: http::Uri::from_static("/"),
+            headers: HeaderMap::new(),
+            body: bytes::Bytes::from_static(b"hello"),
+        };
+        let response = Box::pin(buffered_executor(1024).run(
+            &move_in_body_pipeline(selected),
+            &request,
+            crate::RequestExtensions::default(),
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        ))
+        .await;
+        assert!(
+            matches!(&response, Ok(crate::CalloutResponse::Buffered(response)) if response.status == 503),
+            "selected-upstream hook {selected}: the callout must be refused before dialing"
+        );
+    }
+}
+
 /// A filter that runs a separate outbound chain within its own callout.
 struct NestedCompletionCallout(std::sync::Arc<crate::FilterPipeline>);
 
