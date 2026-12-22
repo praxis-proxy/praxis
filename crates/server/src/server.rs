@@ -12,9 +12,10 @@
 //! `run_server*` counterparts exit the process instead.
 
 use std::{
+    collections::BTreeSet,
     path::PathBuf,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -27,9 +28,9 @@ use praxis_core::{
     server::ShutdownFuture,
     subrequest::SubRequestClient,
 };
-use praxis_filter::FilterRegistry;
+use praxis_filter::{FilterRegistry, ServiceGeneration};
 use praxis_protocol::{
-    CertWatcherShutdowns, ListenerPipelines, Protocol as _,
+    CertWatcherShutdowns, ListenerPipelines, Protocol as _, ServingSnapshot,
     backend::{Http, Tcp},
 };
 use tokio_util::sync::CancellationToken;
@@ -46,7 +47,7 @@ use crate::startup_checks::warn_experimental_features;
 use crate::startup_checks::warn_policy_filter_without_feature;
 use crate::{
     composition::{PipelineComposition, RegistryContext, ServerComposition},
-    pipelines::resolve_pipeline_candidate,
+    pipelines::{ServiceRegistrySlot, activate_prepared, resolve_pipeline_candidate, serving_pipelines},
     startup_checks::{
         enforce_root_check, fips_blocker, warn_insecure_key_permissions, warn_insecure_log_file_permissions,
         warn_insecure_options, warn_insecure_sink_file_permissions, warn_overload_gauges_without_exporter,
@@ -344,13 +345,20 @@ fn try_run_server_with_composition_and_shutdown(
         let runtime_services = composition.take_runtime_services();
         (composition, runtime_services)
     };
+    // The single shutdown budget, in seconds, captured before `config` moves
+    // into the watcher below.
+    let shutdown_timeout = Duration::from_secs(config.shutdown_timeout_secs);
     let (mut state, registry) = build_server_state(&config, composition, log_level)?;
-    let tasks = state
+    // Held across the serving loop: without the config-reload feature or a
+    // config file, `state` is dropped below before `run_*`, and the serving
+    // snapshot plus the service registry must outlive it so shutdown can
+    // release pipeline leases and retire services.
+    let pipelines = Arc::clone(&state.pipelines);
+    let service_registry = Arc::clone(&state.service_registry);
+    let mut tasks = state
         .tasks
         .take()
         .ok_or_else(|| std::io::Error::other("server task owner missing"))?;
-    #[cfg(feature = "config-reload")]
-    let mut tasks = tasks;
 
     info!(backend = praxis_core::backend::NAME, "initializing server");
     let mut server = Runtime::from_config(&config);
@@ -379,22 +387,88 @@ fn try_run_server_with_composition_and_shutdown(
     info!("starting server");
     #[cfg(any(feature = "runtime-services", feature = "udp-proxy"))]
     let lifecycle = server.lifecycle();
+    // The shutdown budget starts when the caller's signal fires — recorded by
+    // the wrapper below — or, for a signal-less run, when the server returns.
+    let shutdown_started = Arc::new(OnceLock::new());
+    let shutdown = shutdown.map(|mut signal| {
+        let started = Arc::clone(&shutdown_started);
+        let wrapped: ShutdownFuture = Box::pin(async move {
+            signal.as_mut().await;
+            if started.set(Instant::now()).is_err() {
+                debug!("shutdown start instant already recorded");
+            }
+        });
+        wrapped
+    });
     match shutdown {
         Some(signal) => server.run_with_shutdown(signal),
         None => server.run_until_shutdown(),
     }
     info!("server stopped");
     cert_shutdowns.shutdown();
+
+    let shutdown_deadline = shutdown_started
+        .get()
+        .copied()
+        .unwrap_or_else(Instant::now)
+        .checked_add(shutdown_timeout)
+        .unwrap_or_else(Instant::now);
+
+    // 1) Fence reload publication and cancel the watcher: an in-flight reload's `prepare` is interrupted and its
+    //    candidate rolls back, and a racing publication can no longer overwrite the empty snapshot stored next.
+    if let Some(watcher) = tasks.watcher.as_ref() {
+        watcher.fence();
+    }
+
+    // 2) Release every listener pipeline lease immediately, before joining the watcher thread, so draining cannot wait
+    //    on a slow watcher.
+    let next_generation = pipelines.snapshot_full().generation_id.saturating_add(1);
+    drop(pipelines.store_snapshot(ServingSnapshot::empty(next_generation)));
+
+    // 3) Join the watcher bounded by the shutdown deadline (detaching on timeout), then the remaining server-owned
+    //    background tasks, all inside the same clamped budget.
+    tasks.stop_until(shutdown_deadline);
     drop(tasks);
+
+    // 4) Retire the serving service generation inside the same monotonic budget, so a hung drain or stop hook cannot
+    //    wedge process exit.
+    if let Some(services) = service_registry.get() {
+        let remaining = shutdown_deadline.saturating_duration_since(Instant::now());
+        if let Err(error) = block_on_services(services.shutdown(remaining)) {
+            warn!(%error, "service shutdown could not complete; retiring continues in the background");
+        }
+    }
+
     // Request handling has stopped; give direct access-log sinks a brief,
     // bounded window to flush records still queued for their writer threads
-    // before the process exits.
-    praxis_filter::shutdown_access_log_sinks(ACCESS_LOG_SINK_DRAIN_TIMEOUT);
+    // before the process exits — clamped to whatever budget remains.
+    praxis_filter::shutdown_access_log_sinks(
+        ACCESS_LOG_SINK_DRAIN_TIMEOUT.min(shutdown_deadline.saturating_duration_since(Instant::now())),
+    );
     #[cfg(any(feature = "runtime-services", feature = "udp-proxy"))]
     if let praxis_core::server::RuntimeServicesStatus::StartupFailed(name) = lifecycle.runtime_services_status() {
         return Err(format!("required runtime service '{name}' failed before startup completed").into());
     }
     Ok(())
+}
+
+/// Drive a synchronous-context service-registry future on a throwaway
+/// single-thread runtime.
+///
+/// Startup and shutdown run on threads with no ambient Tokio runtime; the
+/// registry's own futures poll under its dedicated runtime handle, so this
+/// runtime only drives the outer future.
+///
+/// # Errors
+///
+/// Returns the io error of building the temporary runtime, or the future's
+/// own error.
+fn block_on_services<F>(future: F) -> Result<F::Output, StartupError>
+where
+    F: Future,
+{
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    Ok(runtime.block_on(future))
 }
 
 /// Bounded time [`try_run_server_with_composition`] waits for access-log sink
@@ -575,11 +649,18 @@ struct ServerBackgroundTasks {
     job_runtime: Option<crate::jobs::JobRuntime>,
 }
 
-impl Drop for ServerBackgroundTasks {
-    fn drop(&mut self) {
+impl ServerBackgroundTasks {
+    /// Cancel and join every owned task, bounded by `deadline`.
+    ///
+    /// The fixed [`BACKGROUND_DRAIN_TIMEOUT`] window, never extended past the
+    /// caller's deadline: the shutdown sequence passes its monotonic exit
+    /// budget so a stalled background join cannot outlive it, while `Drop`
+    /// passes the fixed window itself.
+    fn stop_until(&mut self, deadline: Instant) {
         let deadline = Instant::now()
             .checked_add(BACKGROUND_DRAIN_TIMEOUT)
-            .unwrap_or_else(Instant::now);
+            .unwrap_or_else(Instant::now)
+            .min(deadline);
         self.health.root.cancel();
         if let Some((shutdown, _handle)) = self.housekeeping.as_ref() {
             shutdown.cancel();
@@ -596,6 +677,15 @@ impl Drop for ServerBackgroundTasks {
             runtime.stop(deadline);
         }
         self.health.stop_until(deadline);
+    }
+}
+
+impl Drop for ServerBackgroundTasks {
+    fn drop(&mut self) {
+        let deadline = Instant::now()
+            .checked_add(BACKGROUND_DRAIN_TIMEOUT)
+            .unwrap_or_else(Instant::now);
+        self.stop_until(deadline);
     }
 }
 
@@ -664,6 +754,10 @@ struct ServerState {
 
     /// Startup task owner, moved out before the backend runtime runs.
     tasks: Option<ServerBackgroundTasks>,
+
+    /// The server's service registry, constructed lazily so a config with no
+    /// `services:` section never spawns the dedicated runtime thread.
+    service_registry: Arc<ServiceRegistrySlot>,
 
     /// Runtime log-level overlay state for admin API and reload.
     log_level: Option<Arc<LogLevelState>>,
@@ -801,10 +895,55 @@ fn build_server_state(
         #[cfg(not(feature = "jobs-config"))]
         None,
     )?;
+
+    // Steps 2–3: provision the first service generation (startup migrations
+    // run exactly once, before any instance starts), prepare it, and
+    // activate every prepared pipeline against the candidate generation. A
+    // config that references no services skips the dedicated service runtime
+    // thread entirely and serves an empty service generation.
+    let service_registry = Arc::new(ServiceRegistrySlot::new(
+        pipeline_composition.shared_service_factories(),
+        config.services.runtime_threads,
+    ));
+    let direct_refs: BTreeSet<String> = candidate.usage.keys().cloned().collect();
+    let topological_refs = candidate.validated.topological_closure(&direct_refs);
+    let mut startup_services = None;
+    let service_generation = if topological_refs.is_empty() {
+        Arc::new(ServiceGeneration::empty(0))
+    } else {
+        let services = service_registry.ensure()?;
+        let prepared = block_on_services(async {
+            services
+                .provision_startup(&candidate.validated, &topological_refs)
+                .await?;
+            services
+                .prepare(
+                    candidate.validated,
+                    &topological_refs,
+                    &BTreeSet::new(),
+                    &CancellationToken::new(),
+                )
+                .await
+        })??;
+        let generation = Arc::clone(&prepared.candidate);
+        startup_services = Some((services, prepared));
+        generation
+    };
+    let pipelines = Arc::new(serving_pipelines(
+        config,
+        activate_prepared(candidate.pipelines, config, &service_generation, |_| false)?,
+        candidate.usage,
+        Arc::clone(&service_generation),
+    ));
     // First installed generation. A reload publishes its own only after the
     // last fallible step, immediately before the pipeline swap.
     slow_start_generation.commit();
-    let pipelines = Arc::new(candidate.pipelines);
+    // Step 5: commit the first service generation and retire anything it
+    // replaced — nothing at startup, but the candidate only becomes the
+    // registry's committed generation here, after the snapshot store above.
+    if let Some((services, prepared)) = startup_services {
+        services.commit_and_retire(prepared);
+    }
 
     let listener_meta = praxis_protocol::http::health::new_listener_meta_store(
         praxis_protocol::http::health::listener_meta_from_config(config),
@@ -851,6 +990,7 @@ fn build_server_state(
         #[cfg(feature = "admin-api")]
         health_registry: candidate.health_registry,
         tasks: Some(tasks),
+        service_registry,
         log_level,
         pipeline_composition,
     };
@@ -1005,11 +1145,21 @@ impl Drop for ConfigWatcher {
 }
 
 impl ConfigWatcher {
-    /// Revoke publication before sharing the server owner's cleanup deadline.
-    fn stop_until(&mut self, deadline: Instant) {
+    /// Fence reload publication and stop accepting reload events.
+    ///
+    /// Cancels the watcher's shutdown token — interrupting debounce or an
+    /// in-flight reload's service `prepare` immediately — and revokes the
+    /// reload target, so a racing publication cannot overwrite the empty
+    /// serving snapshot stored at process exit.
+    fn fence(&self) {
         self.shutdown.cancel();
         #[cfg(feature = "config-reload")]
         self.pipelines.stop();
+    }
+
+    /// Revoke publication before sharing the server owner's cleanup deadline.
+    fn stop_until(&mut self, deadline: Instant) {
+        self.fence();
         if let Some(thread) = self.thread.take() {
             join_background_thread(thread, deadline, "config watcher");
         }
@@ -1058,6 +1208,7 @@ fn watcher_params(
         referenced_files,
         registry: Arc::new(registry),
         shutdown: CancellationToken::new(),
+        service_registry: state.service_registry,
         subrequest_client: state.subrequest_client,
         #[cfg(feature = "jobs-config")]
         job_handle: state.job_handle,
@@ -1676,6 +1827,12 @@ pub fn report_fatal(err: &dyn std::fmt::Display, log_output: LogOutput) -> std::
     reason = "tests"
 )]
 mod tests {
+    #[cfg(feature = "config-reload")]
+    use praxis_filter::{ConfigChange as ServiceConfigChange, ServiceHandle};
+    use praxis_filter::{
+        PipelineExtension, RequestExtensions, ServiceRef, TestEvent, TestService, TestServiceControl,
+        TestServiceFactory,
+    };
     use tracing_subscriber::Layer as _;
 
     use super::*;
@@ -2898,6 +3055,761 @@ runtime:
     // -------------------------------------------------------------------------
     // Test Utilities
     // -------------------------------------------------------------------------
+
+    // -------------------------------------------------------------------------
+    // Service registry lifecycle (S4-2)
+    // -------------------------------------------------------------------------
+
+    /// An extension holding one late-bound service reference, as a downstream
+    /// pipeline extension would.
+    struct ServiceHoldingExtension {
+        /// Reference declared through `ExtensionContext::reference`.
+        service: ServiceRef<TestService>,
+    }
+
+    impl PipelineExtension for ServiceHoldingExtension {
+        fn prepare(&self, _extensions: &mut RequestExtensions) {
+            // The reference resolves at request time; the extension only
+            // holds it (and, once activated, its lease).
+            let _active = self.service.get();
+        }
+    }
+
+    /// An extension that does nothing, for listeners that reference no
+    /// service.
+    #[cfg(feature = "config-reload")]
+    struct NoopExtension;
+
+    #[cfg(feature = "config-reload")]
+    impl PipelineExtension for NoopExtension {
+        fn prepare(&self, _extensions: &mut RequestExtensions) {}
+    }
+
+    /// A pipeline-extension factory referencing `svc:main` from the `web`
+    /// listener only, so usage is per-listener observable.
+    #[cfg(feature = "config-reload")]
+    fn web_service_reference_extension(
+        ctx: &crate::ExtensionContext<'_>,
+    ) -> Result<Box<dyn PipelineExtension>, crate::CompositionError> {
+        if ctx.listener().name != "web" {
+            return Ok(Box::new(NoopExtension));
+        }
+        let service = ctx.reference::<TestService>("svc:main")?;
+        Ok(Box::new(ServiceHoldingExtension { service }))
+    }
+
+    /// A pipeline-extension factory referencing every named service from
+    /// every listener.
+    fn all_service_reference_extension(
+        names: &'static [&'static str],
+    ) -> impl Fn(&crate::ExtensionContext<'_>) -> Result<Box<dyn PipelineExtension>, crate::CompositionError>
+    + Send
+    + Sync
+    + 'static {
+        move |ctx: &crate::ExtensionContext<'_>| {
+            let mut holders = Vec::with_capacity(names.len());
+            for name in names {
+                let service = ctx.reference::<TestService>(name)?;
+                holders.push(ServiceHoldingExtension { service });
+            }
+            Ok(Box::new(ServiceHolderList(holders)))
+        }
+    }
+
+    /// An extension holding several service references at once.
+    struct ServiceHolderList(Vec<ServiceHoldingExtension>);
+
+    impl PipelineExtension for ServiceHolderList {
+        fn prepare(&self, _extensions: &mut RequestExtensions) {
+            for holder in &self.0 {
+                let _active = holder.service.get();
+            }
+        }
+    }
+
+    /// A composition whose `test_service` factory reports into `control`,
+    /// with the `web` listener referencing `svc:main`.
+    #[cfg(feature = "config-reload")]
+    fn service_composition(control: &TestServiceControl) -> ServerComposition {
+        ServerComposition::standard()
+            .add_service_factory("test_service", TestServiceFactory::new(control.clone()))
+            .add_pipeline_extension_factory(web_service_reference_extension)
+    }
+
+    /// An extension that captures a clone of its activated service handle,
+    /// the way a pipeline-supervised task holding a `ServiceHandle<T>` would.
+    #[cfg(feature = "config-reload")]
+    struct HandleCapturingExtension {
+        /// Reference declared through `ExtensionContext::reference`.
+        service: ServiceRef<TestService>,
+        /// Where the activated handle is cloned for the test to hold.
+        captured: Arc<Mutex<Option<ServiceHandle<TestService>>>>,
+    }
+
+    #[cfg(feature = "config-reload")]
+    impl PipelineExtension for HandleCapturingExtension {
+        fn prepare(&self, _extensions: &mut RequestExtensions) {
+            if let Ok(handle) = self.service.get() {
+                let mut slot = self.captured.lock().unwrap();
+                if slot.is_none() {
+                    *slot = Some(handle.clone());
+                }
+            }
+        }
+    }
+
+    /// A composition whose `web` extension captures its activated handle into
+    /// `captured`, so the test can hold a cloned `ServiceHandle` across
+    /// reloads and shutdown drain.
+    #[cfg(feature = "config-reload")]
+    fn capturing_service_composition(
+        control: &TestServiceControl,
+        captured: Arc<Mutex<Option<ServiceHandle<TestService>>>>,
+    ) -> ServerComposition {
+        ServerComposition::standard()
+            .add_service_factory("test_service", TestServiceFactory::new(control.clone()))
+            .add_pipeline_extension_factory(move |ctx| {
+                if ctx.listener().name != "web" {
+                    return Ok(Box::new(NoopExtension));
+                }
+                let service = ctx.reference::<TestService>("svc:main")?;
+                Ok(Box::new(HandleCapturingExtension {
+                    service,
+                    captured: Arc::clone(&captured),
+                }))
+            })
+    }
+
+    /// Single-listener config declaring `svc:main` (epoch-selectable) and a
+    /// `web` listener whose status code distinguishes filter-only reloads.
+    #[cfg(feature = "config-reload")]
+    fn service_config(status: u16, epoch: u32) -> Config {
+        Config::from_yaml(&format!(
+            r#"
+services:
+  instances:
+    svc:main:
+      type: test_service
+      label: main
+      epoch: {epoch}
+listeners:
+  - name: web
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: static_response
+        status: {status}
+"#
+        ))
+        .expect("service config parses")
+    }
+
+    /// Build the startup server state on a dedicated thread: its internal
+    /// service provisioning blocks on a temporary runtime, which no ambient
+    /// Tokio context may exist for.
+    #[cfg(feature = "config-reload")]
+    fn build_service_state(config: Config, control: &TestServiceControl) -> (ServerState, FilterRegistry) {
+        let control = control.clone();
+        build_service_state_with(config, move || service_composition(&control))
+    }
+
+    /// [`build_service_state`] with a composition built inside the spawned
+    /// thread: `ServerComposition` owns a non-`Send` registry factory, so it
+    /// cannot cross the thread boundary.
+    #[cfg(feature = "config-reload")]
+    fn build_service_state_with(
+        config: Config,
+        composition: impl FnOnce() -> ServerComposition + Send + 'static,
+    ) -> (ServerState, FilterRegistry) {
+        std::thread::spawn(move || build_server_state(&config, composition(), None).expect("startup state builds"))
+            .join()
+            .expect("startup state thread must not panic")
+    }
+
+    /// Run one reload against the built startup state's live pipelines,
+    /// awaiting the async reload directly with empty runtime resources.
+    #[cfg(feature = "config-reload")]
+    async fn reload_service_state(
+        state: &ServerState,
+        composition: &PipelineComposition,
+        new_config: &Config,
+        old_config: &Config,
+        registry: &FilterRegistry,
+    ) -> Result<(), StartupError> {
+        crate::reload::reload_pipelines(
+            new_config,
+            old_config,
+            registry,
+            &state.pipelines,
+            &state.listener_meta,
+            &state.cluster_meta,
+            &state.health_shutdown,
+            None,
+            &praxis_core::kv::KvStoreRegistry::new(),
+            &Arc::new(praxis_filter::SessionStoreRegistry::new()),
+            &Arc::new(praxis_filter::SlowStartRegistry::new()),
+            &SubRequestClient::new(crate::test_support::connector(8)),
+            None,
+            composition,
+            None,
+            &state.service_registry,
+            &CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// A config with no `services:` section creates no `ServiceRuntime` OS
+    /// thread and behaves identically to today.
+    #[test]
+    fn empty_services_config_spawns_no_service_runtime_thread() {
+        praxis_tls::provider::install();
+        let (state, _registry) =
+            build_server_state(&minimal_config("static_response"), ServerComposition::standard(), None)
+                .expect("state should build");
+        assert!(
+            state.service_registry.get().is_none(),
+            "no dedicated service runtime may exist without a services: section"
+        );
+        let snapshot = state.pipelines.snapshot_full();
+        assert!(
+            snapshot.services.is_empty(),
+            "the startup snapshot serves an empty service generation"
+        );
+        assert!(
+            state.pipelines.get("web").is_some(),
+            "pipelines resolve exactly as before"
+        );
+    }
+
+    /// `TestService` provisions and starts at boot, preserves the same
+    /// instance (`Arc::ptr_eq` semantics) across an unrelated filter reload,
+    /// and on a restart waits for the old pipeline (the stand-in for an
+    /// in-flight request) to drop before running `on_stop`.
+    #[cfg(feature = "config-reload")]
+    #[tokio::test]
+    async fn startup_and_reload_preserve_unchanged_service_and_drain_on_restart() {
+        praxis_tls::provider::install();
+        let control = TestServiceControl::new();
+        let captured: Arc<Mutex<Option<ServiceHandle<TestService>>>> = Arc::default();
+        let startup_config = service_config(200, 0);
+        let state_control = control.clone();
+        let state_captured = Arc::clone(&captured);
+        let (state, registry) = build_service_state_with(startup_config.clone(), move || {
+            capturing_service_composition(&state_control, state_captured)
+        });
+        let composition = capturing_service_composition(&control, Arc::clone(&captured))
+            .into_parts()
+            .1;
+
+        let first = {
+            let snapshot = state.pipelines.snapshot_full();
+            snapshot
+                .services
+                .get("svc:main")
+                .expect("the service provisions at boot")
+                .clone()
+        };
+        assert!(
+            control.events().contains(&TestEvent::Created("main".to_owned())),
+            "the startup sequence created the instance: {:?}",
+            control.events()
+        );
+        // Capture a cloned handle — the `01042` task-handle lease — by
+        // running one request's worth of extension preparation, then hold
+        // the bound pipeline as a stand-in for an in-flight request.
+        let mut request_extensions = RequestExtensions::new();
+        state
+            .pipelines
+            .get("web")
+            .expect("web bound")
+            .load()
+            .prepare_extensions(&mut request_extensions);
+        let held_handle = captured.lock().unwrap().take().expect("the handle was captured");
+        let in_flight = state.pipelines.get("web").expect("web bound").load_full();
+
+        // An unrelated filter change (status code) reloads every pipeline
+        // while the service config stays identical.
+        let edited = service_config(204, 0);
+        reload_service_state(&state, &composition, &edited, &startup_config, &registry)
+            .await
+            .expect("the filter-only reload succeeds");
+        {
+            let after = state.pipelines.snapshot_full();
+            assert!(
+                first.same_instance(after.services.get("svc:main").expect("the service keeps serving")),
+                "an unchanged service is reused as the same instance across a filter reload"
+            );
+        }
+        assert!(
+            !control
+                .events()
+                .iter()
+                .any(|event| matches!(event, TestEvent::StopStarted(_))),
+            "a reused service never stops: {:?}",
+            control.events()
+        );
+        drop(in_flight);
+
+        // An epoch change restarts the service: the old instance drains only
+        // once every old-generation lease drops.
+        let in_flight_restart = state.pipelines.get("web").expect("web bound").load_full();
+        let restarted = service_config(200, 1);
+        reload_service_state(&state, &composition, &restarted, &edited, &registry)
+            .await
+            .expect("the restart reload succeeds");
+        {
+            let after = state.pipelines.snapshot_full();
+            assert!(
+                !first.same_instance(after.services.get("svc:main").expect("the restarted service serves")),
+                "an epoch change rebuilds the instance"
+            );
+        }
+        // Give the retirement a moment to prove it is drain-gated, not slow.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !control
+                .events()
+                .iter()
+                .any(|event| matches!(event, TestEvent::StopStarted(_))),
+            "on_stop must wait for the old pipeline's lease: {:?}",
+            control.events()
+        );
+        drop(in_flight_restart);
+        // The cloned handle keeps the old instance leased: on_stop still
+        // waits, exactly as it would for a pipeline-supervised task.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !control
+                .events()
+                .iter()
+                .any(|event| matches!(event, TestEvent::StopStarted(_))),
+            "on_stop must also wait for the cloned handle's lease: {:?}",
+            control.events()
+        );
+        drop(held_handle);
+        assert!(
+            control.wait_for(&TestEvent::StopOk("main".to_owned())).await,
+            "the old instance stops once the last handle drops: {:?}",
+            control.events()
+        );
+        let services = state.service_registry.get().expect("the registry exists");
+        for _ in 0..1_000 {
+            if services.overlap_counts("svc:main") == (0, 0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            services.overlap_counts("svc:main"),
+            (0, 0),
+            "the drained restart leaves no retiring instances: {:?}",
+            control.events()
+        );
+    }
+
+    /// Two-listener config whose `web` references `svc:main` and whose `api`
+    /// references nothing.
+    #[cfg(feature = "config-reload")]
+    fn retained_service_config(include_web: bool, epoch: u32) -> Config {
+        let web = if include_web {
+            "  - name: web\n    address: \"127.0.0.1:8080\"\n    filter_chains: [web_chain]\n"
+        } else {
+            ""
+        };
+        let web_chain = if include_web {
+            "  - name: web_chain\n    filters:\n      - filter: static_response\n        status: 200\n"
+        } else {
+            ""
+        };
+        Config::from_yaml(&format!(
+            "services:\n  instances:\n    svc:main:\n      type: test_service\n      label: main\n      epoch: {epoch}\nlisteners:\n{web}  - name: api\n    address: \"127.0.0.1:9090\"\n    filter_chains: [api_chain]\nfilter_chains:\n{web_chain}  - name: api_chain\n    filters:\n      - filter: static_response\n        status: 201\n"
+        ))
+        .expect("retention config parses")
+    }
+
+    /// Removing a bound HTTP listener while keeping its service declared
+    /// keeps the service in `ServingSnapshot.services` (`draining_instances
+    /// == 0`); removing or restarting that service while the listener is
+    /// retained rejects the reload with `RestartRequired` and leaves the
+    /// serving snapshot untouched.
+    #[cfg(feature = "config-reload")]
+    #[tokio::test]
+    async fn retained_listener_keeps_service_live_and_rejects_service_removal_or_restart() {
+        praxis_tls::provider::install();
+        let control = TestServiceControl::new();
+        let startup_config = retained_service_config(true, 0);
+        let (state, registry) = build_service_state(startup_config.clone(), &control);
+        let composition = service_composition(&control).into_parts().1;
+
+        // Reload 1: drop the `web` listener, keep the service declared.
+        let without_web = retained_service_config(false, 0);
+        reload_service_state(&state, &composition, &without_web, &startup_config, &registry)
+            .await
+            .expect("removing the listener while keeping its service is accepted");
+        let (removal_services, removal_generation, retained_entry) = {
+            let after_removal = state.pipelines.snapshot_full();
+            let retained_entry = after_removal
+                .services
+                .get("svc:main")
+                .expect("the retained listener keeps its service in the serving generation")
+                .clone();
+            (
+                Arc::clone(&after_removal.services),
+                after_removal.generation_id,
+                retained_entry,
+            )
+        };
+        assert_eq!(
+            state
+                .service_registry
+                .get()
+                .expect("the registry exists")
+                .overlap_counts("svc:main"),
+            (0, 0),
+            "a service held only by a retained listener is serving, not draining"
+        );
+
+        // Reload 2: remove the service while the retained listener still
+        // references it.
+        let without_service = Config::from_yaml(
+            r#"
+listeners:
+  - name: api
+    address: "127.0.0.1:9090"
+    filter_chains: [api_chain]
+filter_chains:
+  - name: api_chain
+    filters:
+      - filter: static_response
+        status: 201
+"#,
+        )
+        .expect("service removal config parses");
+        let error = reload_service_state(&state, &composition, &without_service, &without_web, &registry)
+            .await
+            .expect_err("removing a retained listener's service must be rejected");
+        assert!(
+            error.to_string().contains("restart required"),
+            "the rejection names the reason: {error}"
+        );
+        {
+            let after_rejection = state.pipelines.snapshot_full();
+            assert!(
+                Arc::ptr_eq(&after_rejection.services, &removal_services),
+                "a rejected reload leaves the serving generation untouched"
+            );
+            assert!(
+                retained_entry.same_instance(
+                    after_rejection
+                        .services
+                        .get("svc:main")
+                        .expect("the service keeps serving")
+                ),
+                "a rejected reload leaves the retained service live"
+            );
+            assert_eq!(
+                after_rejection.generation_id, removal_generation,
+                "a rejected reload must not publish a new generation"
+            );
+        }
+
+        // Reload 3: restart the service (epoch change) while the listener is
+        // retained.
+        let restart = retained_service_config(false, 1);
+        let restart_error = reload_service_state(&state, &composition, &restart, &without_web, &registry)
+            .await
+            .expect_err("restarting a retained listener's service must be rejected");
+        assert!(
+            restart_error.to_string().contains("restart required"),
+            "the restart rejection names the retained closure: {restart_error}"
+        );
+        {
+            let after_restart_rejection = state.pipelines.snapshot_full();
+            assert!(
+                Arc::ptr_eq(&after_restart_rejection.services, &removal_services),
+                "the restart rejection leaves the serving generation untouched"
+            );
+            assert_eq!(
+                after_restart_rejection.generation_id, removal_generation,
+                "no rejected reload may publish a new generation"
+            );
+        }
+        assert!(
+            !control
+                .events()
+                .iter()
+                .any(|event| matches!(event, TestEvent::StopStarted(_))),
+            "the rejected reloads never stopped the retained service: {:?}",
+            control.events()
+        );
+    }
+
+    /// Config for the shutdown slice: `svc:a` depends on `svc:b` (both stop
+    /// cleanly) and `svc:hang` never stops, with every service referenced by
+    /// the `web` listener.
+    fn shutdown_services_yaml(port: u16) -> String {
+        format!(
+            r#"
+shutdown_timeout_secs: 3
+services:
+  instances:
+    svc:b:
+      type: test_service
+      label: b
+    svc:a:
+      type: test_service
+      label: a
+      depends_on: svc:b
+    svc:hang:
+      type: test_service
+      label: hang
+      stop: hang
+listeners:
+  - name: web
+    address: "127.0.0.1:{port}"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: static_response
+        status: 200
+"#
+        )
+    }
+
+    /// Poll until a TCP connection to `address` succeeds, proving the server
+    /// is serving.
+    #[expect(clippy::disallowed_methods, reason = "test thread polls a background server")]
+    fn await_listening(address: std::net::SocketAddr) {
+        let deadline = Instant::now()
+            .checked_add(Duration::from_secs(10))
+            .unwrap_or_else(Instant::now);
+        loop {
+            if std::net::TcpStream::connect(address).is_ok() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "server did not start listening");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A free localhost port, picked by binding and dropping a listener.
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("ephemeral listener")
+            .local_addr()
+            .expect("bound address")
+            .port()
+    }
+
+    /// A pipeline-extension factory referencing `svc:main` from the bound
+    /// `web` listener, plus `svc:hung` whenever the config declares it, so an
+    /// edit that adds the instance reaches `prepare` for it through a bound
+    /// listener.
+    #[cfg(feature = "config-reload")]
+    fn blocked_reload_reference_extension(
+        ctx: &crate::ExtensionContext<'_>,
+    ) -> Result<Box<dyn PipelineExtension>, crate::CompositionError> {
+        if ctx.listener().name != "web" {
+            return Ok(Box::new(NoopExtension));
+        }
+        let mut holders = vec![ServiceHoldingExtension {
+            service: ctx.reference::<TestService>("svc:main")?,
+        }];
+        if ctx.config().services.instances.contains_key("svc:hung") {
+            holders.push(ServiceHoldingExtension {
+                service: ctx.reference::<TestService>("svc:hung")?,
+            });
+        }
+        Ok(Box::new(ServiceHolderList(holders)))
+    }
+
+    /// A factory whose `create` never completes, for blocking a reload inside
+    /// `prepare`.
+    #[cfg(feature = "config-reload")]
+    struct HangingServiceFactory {
+        /// Signals that `create` was entered.
+        entered: std::sync::mpsc::Sender<()>,
+    }
+
+    /// Configuration of [`HangingServiceFactory`].
+    #[cfg(feature = "config-reload")]
+    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    struct HangingConfig {
+        /// Unused field keeping the config a mapping.
+        #[serde(default)]
+        label: String,
+    }
+
+    #[cfg(feature = "config-reload")]
+    impl praxis_filter::ServiceFactory for HangingServiceFactory {
+        type Config = HangingConfig;
+        type Service = TestService;
+
+        fn create<'factory>(
+            &'factory self,
+            _cfg: &'factory HangingConfig,
+            _ctx: &'factory praxis_filter::ServiceCtx,
+        ) -> impl Future<Output = Result<praxis_filter::Service<TestService>, praxis_filter::ServiceError>> + Send + 'factory
+        {
+            let entered = self.entered.clone();
+            async move {
+                let _sent = entered.send(());
+                std::future::pending::<()>().await;
+                Err(praxis_filter::ServiceError::Cancelled)
+            }
+        }
+
+        fn redact_config(&self, cfg: &HangingConfig) -> HangingConfig {
+            cfg.clone()
+        }
+
+        fn classify_change(&self, _old: &HangingConfig, _new: &HangingConfig) -> ServiceConfigChange {
+            ServiceConfigChange::Restart
+        }
+    }
+
+    /// On shutdown — on a never-reloaded server with `config_file: None` —
+    /// `ServingSnapshot::empty` releases the pipeline leases immediately,
+    /// `on_stop` runs to completion for `A -> B` (the hung third service
+    /// notwithstanding), and the whole exit stays inside the single
+    /// `shutdown_timeout_secs` budget.
+    #[test]
+    fn shutdown_fences_reload_swaps_empty_snapshot_and_stops_services_within_budget() {
+        praxis_tls::provider::install();
+        let port = free_port();
+        let address = format!("127.0.0.1:{port}").parse().expect("socket address");
+        let config = Config::from_yaml(&shutdown_services_yaml(port)).expect("shutdown config parses");
+        let control = TestServiceControl::new();
+        let shutdown = CancellationToken::new();
+        let signal = shutdown.clone();
+        let factory_control = control.clone();
+        let server = std::thread::spawn(move || {
+            let composition = ServerComposition::standard()
+                .add_service_factory("test_service", TestServiceFactory::new(factory_control))
+                .add_pipeline_extension_factory(all_service_reference_extension(&["svc:a", "svc:hang"]));
+            try_run_server_with_composition_and_shutdown(
+                config,
+                composition,
+                None,
+                None,
+                Some(Box::pin(async move { signal.cancelled().await })),
+            )
+            .expect("the server must return cleanly");
+        });
+        await_listening(address);
+        let started = Instant::now();
+        shutdown.cancel();
+        server.join().expect("server thread must not panic");
+
+        let events = control.events();
+        let position = |event: &TestEvent| events.iter().position(|recorded| recorded == event);
+        let stop_ok_a = position(&TestEvent::StopOk("a".to_owned()));
+        assert!(stop_ok_a.is_some(), "'a' must stop cleanly: {events:?}");
+        let b_start = position(&TestEvent::StopStarted("b".to_owned()));
+        assert!(b_start.is_some(), "'b' must start stopping: {events:?}");
+        assert!(
+            stop_ok_a < b_start,
+            "the dependent stops before its dependency begins stopping: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| *event == TestEvent::StopStarted("hang".to_owned())),
+            "the hung service's stop is attempted inside the budget: {events:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3) + Duration::from_secs(2),
+            "exit must stay inside the single shutdown budget plus measurement slop, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A reload blocked inside `prepare` (`create`) is cancelled by process
+    /// exit, rolls back, and the server still stops its live services and
+    /// returns inside the shutdown budget.
+    #[cfg(feature = "config-reload")]
+    #[test]
+    fn shutdown_cancels_a_reload_blocked_in_prepare_and_still_stops_services() {
+        praxis_tls::provider::install();
+        let dir = tempfile::tempdir().expect("config directory");
+        let path = dir.path().join("praxis.yaml");
+        let port = free_port();
+        let address = format!("127.0.0.1:{port}").parse().expect("socket address");
+        let startup_yaml = r#"
+shutdown_timeout_secs: 3
+services:
+  instances:
+    svc:main:
+      type: test_service
+      label: main
+listeners:
+  - name: web
+    address: "127.0.0.1:PORT"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: static_response
+        status: 200
+"#
+        .replace("PORT", &port.to_string());
+        std::fs::write(&path, &startup_yaml).expect("write startup config");
+        let file = ConfigFile::read(&path).expect("read startup config");
+        let config = Config::from_config_file(&file).expect("startup config parses");
+
+        let control = TestServiceControl::new();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let shutdown = CancellationToken::new();
+        let signal = shutdown.clone();
+        let factory_control = control.clone();
+        let server = std::thread::spawn(move || {
+            let composition = ServerComposition::standard()
+                .add_service_factory("test_service", TestServiceFactory::new(factory_control))
+                .add_service_factory("hanging_service", HangingServiceFactory { entered: entered_tx })
+                .add_pipeline_extension_factory(blocked_reload_reference_extension);
+            try_run_server_with_composition_and_shutdown(
+                config,
+                composition,
+                Some(file),
+                None,
+                Some(Box::pin(async move { signal.cancelled().await })),
+            )
+            .expect("the server must return cleanly");
+        });
+        await_listening(address);
+
+        // Declare a service whose `create` never completes and that the
+        // bound `web` listener now references: the reload blocks inside
+        // `prepare` for it.
+        let blocked_yaml = startup_yaml.replace(
+            "      label: main\n",
+            "      label: main\n    svc:hung:\n      type: hanging_service\n      label: hung\n",
+        );
+        std::fs::write(&path, &blocked_yaml).expect("write blocking config");
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the reload must reach the hanging create");
+
+        let started = Instant::now();
+        shutdown.cancel();
+        server.join().expect("server thread must not panic");
+        assert!(
+            started.elapsed() < Duration::from_secs(3) + Duration::from_secs(2),
+            "exit must interrupt the blocked reload inside the budget, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            control
+                .events()
+                .iter()
+                .any(|event| *event == TestEvent::StopOk("main".to_owned())),
+            "the live service stops at exit despite the blocked reload: {:?}",
+            control.events()
+        );
+    }
 
     /// Wrap a housekeeping runtime in the same task owner used by serving calls.
     fn background_owner(

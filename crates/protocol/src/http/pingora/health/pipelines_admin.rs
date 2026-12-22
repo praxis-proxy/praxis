@@ -375,6 +375,7 @@ mod tests {
 
         let retired = pipelines.store_snapshot(pipelines.build_snapshot(
             2,
+            Arc::new(praxis_filter::ServiceGeneration::empty(2)),
             HashMap::from([("api".to_owned(), built()), ("web".to_owned(), built())]),
             meta("127.0.0.1:2000"),
             BTreeMap::new(),

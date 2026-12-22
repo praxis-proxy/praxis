@@ -371,6 +371,14 @@ impl PipelineComposition {
         &self.service_factories
     }
 
+    /// The same factories as a shared handle, for constructing the server's
+    /// [`ServiceRegistry`](praxis_filter::ServiceRegistry) over the same
+    /// factory instances this composition validates the `services:` section
+    /// against.
+    pub(crate) fn shared_service_factories(&self) -> Arc<ServiceFactoryRegistry> {
+        Arc::clone(&self.service_factories)
+    }
+
     /// The first service-factory registration error, if any occurred.
     pub(crate) fn service_factory_error(&self) -> Option<&str> {
         self.service_factory_error.as_deref()
