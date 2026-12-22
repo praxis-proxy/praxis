@@ -240,7 +240,7 @@ impl JsonFieldScan {
                 name,
             } => Self::step_in_key(byte, escaped, overflowed, name),
             Phase::AfterKey { name, overflowed } => self.step_after_key(byte, name, overflowed),
-            Phase::BeforeValue { name, overflowed } => self.step_before_value(byte, &name, overflowed),
+            Phase::BeforeValue { name, overflowed } => self.step_before_value(byte, name, overflowed),
             Phase::InValue { scan, capture } => self.step_in_value(byte, scan, capture),
             Phase::AfterValue => Self::after_value(byte),
             // `feed` returns before stepping a terminal phase, so this never
@@ -338,17 +338,14 @@ impl JsonFieldScan {
     }
 
     /// Advance from [`Phase::BeforeValue`].
-    fn step_before_value(&self, byte: u8, name: &Bytes, overflowed: bool) -> Phase {
+    fn step_before_value(&self, byte: u8, name: Bytes, overflowed: bool) -> Phase {
         if is_json_whitespace(byte) {
-            return Phase::BeforeValue {
-                name: name.clone(),
-                overflowed,
-            };
+            return Phase::BeforeValue { name, overflowed };
         }
         let Some(scan) = ValueScan::start(byte) else {
             return Phase::Failed;
         };
-        let capture = self.match_candidate(name, overflowed).map(|key| {
+        let capture = self.match_candidate(&name, overflowed).map(|key| {
             let mut buf = BytesMut::new();
             buf.extend_from_slice(&[byte]);
             (key, buf)
@@ -634,6 +631,24 @@ mod tests {
         scan.finish()
     }
 
+    /// `depth` opening brackets followed by as many closing ones.
+    fn nested_arrays(depth: u32) -> String {
+        let mut out = String::new();
+        for _ in 0..depth {
+            out.push('[');
+        }
+        for _ in 0..depth {
+            out.push(']');
+        }
+        out
+    }
+
+    /// Leak a single-candidate list naming `MAX_KEY_BYTES` repetitions of `a`.
+    fn key_cap_candidate() -> (&'static str, &'static [&'static str]) {
+        let candidate: &'static str = Box::leak("a".repeat(MAX_KEY_BYTES).into_boxed_str());
+        (candidate, Box::leak(vec![candidate].into_boxed_slice()))
+    }
+
     #[test]
     fn single_chunk_extracts_nested_object() {
         let resolved = scan_whole(USAGE, br#"{"usage":{"total_tokens":42}}"#);
@@ -738,8 +753,7 @@ mod tests {
 
     #[test]
     fn a_key_longer_than_the_key_cap_never_matches_a_candidate_of_exactly_the_cap() {
-        let candidate: &'static str = Box::leak("a".repeat(MAX_KEY_BYTES).into_boxed_str());
-        let candidates: &'static [&'static str] = Box::leak(vec![candidate].into_boxed_slice());
+        let (candidate, candidates) = key_cap_candidate();
         let key = "a".repeat(MAX_KEY_BYTES + 1);
         let body = format!(r#"{{"{key}":1}}"#);
         let resolved = scan_whole(candidates, body.as_bytes());
@@ -751,8 +765,7 @@ mod tests {
 
     #[test]
     fn a_key_of_exactly_the_key_cap_still_matches() {
-        let candidate: &'static str = Box::leak("a".repeat(MAX_KEY_BYTES).into_boxed_str());
-        let candidates: &'static [&'static str] = Box::leak(vec![candidate].into_boxed_slice());
+        let (candidate, candidates) = key_cap_candidate();
         let body = format!(r#"{{"{candidate}":1}}"#);
         let resolved = scan_whole(candidates, body.as_bytes());
         assert_eq!(
@@ -878,6 +891,189 @@ mod tests {
         assert!(scan_whole(USAGE, br#""usage""#).is_empty());
     }
 
+    #[test]
+    fn insignificant_whitespace_between_every_token_is_skipped() {
+        let body = b" \r\n\t{ \"usage\" :\n { \"a\" : 1 } ,\n \"marker\" : 7 \n} ";
+        let resolved = scan_whole(USAGE_AND_MARKER, body);
+        assert_eq!(
+            resolved.get("usage").map(AsRef::as_ref),
+            Some(br#"{ "a" : 1 }"#.as_slice()),
+            "whitespace around keys, colons and commas must be skipped; inside a value it is captured"
+        );
+        assert_eq!(
+            resolved.get("marker").map(AsRef::as_ref),
+            Some(b"7".as_slice()),
+            "a bare scalar followed by whitespace must resolve without the whitespace"
+        );
+        assert_eq!(
+            scan_chunked(USAGE_AND_MARKER, body, 1),
+            resolved,
+            "one-byte chunks must resolve identically when whitespace separates tokens"
+        );
+    }
+
+    #[test]
+    fn form_feed_is_not_json_whitespace() {
+        assert!(
+            scan_whole(USAGE, b"\x0c{\"usage\":1}").is_empty(),
+            "form feed is not JSON whitespace, so a leading one must fail the scan"
+        );
+    }
+
+    #[test]
+    fn a_nested_key_named_like_a_candidate_never_matches() {
+        let resolved = scan_whole(USAGE, br#"{"choices":[{"usage":5}],"x":{"usage":6}}"#);
+        assert!(
+            resolved.is_empty(),
+            "only root-level keys are candidates; a nested `usage` must not resolve"
+        );
+    }
+
+    #[test]
+    fn a_key_that_is_a_prefix_or_extension_of_a_candidate_never_matches() {
+        assert!(
+            scan_whole(USAGE, br#"{"usag":1,"usages":2,"":3}"#).is_empty(),
+            "keys must match a candidate exactly, byte for byte"
+        );
+    }
+
+    #[test]
+    fn structural_bytes_inside_strings_do_not_end_a_value() {
+        let body = br#"{"junk":"}],{[","usage":{"k":"}]"},"marker":1}"#;
+        let resolved = scan_whole(USAGE_AND_MARKER, body);
+        assert_eq!(
+            resolved.get("usage").map(AsRef::as_ref),
+            Some(br#"{"k":"}]"}"#.as_slice()),
+            "a closing brace or bracket inside a nested string must not close the container"
+        );
+        assert_eq!(
+            resolved.get("marker").map(AsRef::as_ref),
+            Some(b"1".as_slice()),
+            "structural bytes inside an unwatched string must not desynchronize the root scan"
+        );
+    }
+
+    #[test]
+    fn an_escaped_backslash_does_not_escape_the_closing_quote() {
+        let body = br#"{"k\\":1,"usage":"a\\","marker":{"x":"b\\"}}"#;
+        let resolved = scan_whole(USAGE_AND_MARKER, body);
+        assert_eq!(
+            resolved.get("usage").map(AsRef::as_ref),
+            Some(br#""a\\""#.as_slice()),
+            "`\\\\` is a complete escape, so the following quote must close the string"
+        );
+        assert_eq!(
+            resolved.get("marker").map(AsRef::as_ref),
+            Some(br#"{"x":"b\\"}"#.as_slice()),
+            "the same must hold for a string nested inside a captured container"
+        );
+    }
+
+    #[test]
+    fn an_escaped_quote_inside_a_key_does_not_end_the_key() {
+        let resolved = scan_whole(USAGE, br#"{"us\"age":1,"usage":2}"#);
+        assert_eq!(
+            resolved.get("usage").map(AsRef::as_ref),
+            Some(b"2".as_slice()),
+            "an escaped quote must stay inside the key so the scan reaches the real `usage`"
+        );
+    }
+
+    #[test]
+    fn bare_scalars_end_at_a_comma_or_whitespace() {
+        let resolved = scan_whole(USAGE_AND_MARKER, b"{\"usage\":true,\"marker\":-1.5e3 }");
+        assert_eq!(
+            resolved.get("usage").map(AsRef::as_ref),
+            Some(b"true".as_slice()),
+            "a literal must end at the comma that follows it"
+        );
+        assert_eq!(
+            resolved.get("marker").map(AsRef::as_ref),
+            Some(b"-1.5e3".as_slice()),
+            "a number must end at the whitespace that follows it"
+        );
+    }
+
+    #[test]
+    fn an_oversized_bare_scalar_is_dropped_but_scanning_continues() {
+        let digits = "1".repeat(MAX_CAPTURE_BYTES + 1);
+        let body = format!(r#"{{"usage":{digits},"marker":1}}"#);
+        let resolved = scan_whole(USAGE_AND_MARKER, body.as_bytes());
+        assert!(
+            !resolved.contains_key("usage"),
+            "a bare scalar past the capture cap must not resolve"
+        );
+        assert_eq!(
+            resolved.get("marker").map(AsRef::as_ref),
+            Some(b"1".as_slice()),
+            "a field after the oversized scalar must still resolve"
+        );
+    }
+
+    #[test]
+    fn a_value_of_exactly_the_depth_cap_resolves() {
+        let arrays = nested_arrays(MAX_DEPTH);
+        let body = format!(r#"{{"usage":{arrays}}}"#);
+        let resolved = scan_whole(USAGE, body.as_bytes());
+        assert_eq!(
+            resolved.get("usage").map(AsRef::as_ref),
+            Some(arrays.as_bytes()),
+            "a value nested exactly to the depth cap must resolve"
+        );
+    }
+
+    #[test]
+    fn a_value_one_level_over_the_depth_cap_is_dropped() {
+        let body = format!(r#"{{"usage":{}}}"#, nested_arrays(MAX_DEPTH + 1));
+        assert!(
+            scan_whole(USAGE, body.as_bytes()).is_empty(),
+            "a value nested one level past the depth cap must not resolve"
+        );
+    }
+
+    #[test]
+    fn input_after_the_root_object_closes_is_ignored() {
+        let mut scan = JsonFieldScan::new(USAGE);
+        scan.feed(br#"{"usage":1}"#);
+        scan.feed(br#"{"usage":2}"#);
+        assert_eq!(
+            scan.finish().get("usage").map(AsRef::as_ref),
+            Some(b"1".as_slice()),
+            "once the root closes, later chunks must not change the result"
+        );
+    }
+
+    #[test]
+    fn a_grammar_failure_keeps_earlier_fields_and_ignores_later_chunks() {
+        let mut scan = JsonFieldScan::new(USAGE_AND_MARKER);
+        scan.feed(br#"{"usage":1,"x" 2"#);
+        scan.feed(br#","marker":3}"#);
+        let resolved = scan.finish();
+        assert_eq!(
+            resolved.get("usage").map(AsRef::as_ref),
+            Some(b"1".as_slice()),
+            "a field resolved before the grammar broke must be kept"
+        );
+        assert!(
+            !resolved.contains_key("marker"),
+            "a failed scan must ignore every later chunk"
+        );
+    }
+
+    #[test]
+    fn an_overlong_key_does_not_clobber_an_earlier_match() {
+        let (candidate, candidates) = key_cap_candidate();
+        let overlong = "a".repeat(MAX_KEY_BYTES + 1);
+        let body = format!(r#"{{"{candidate}":1,"{overlong}" : 2}}"#);
+        assert_eq!(
+            scan_whole(candidates, body.as_bytes())
+                .get(candidate)
+                .map(AsRef::as_ref),
+            Some(b"1".as_slice()),
+            "an overlong key is not a duplicate of the candidate, so it must not drop the earlier value"
+        );
+    }
+
     proptest! {
         #[test]
         fn chunk_split_never_changes_the_result(
@@ -898,6 +1094,33 @@ mod tests {
                 whole.get("usage").map(AsRef::as_ref),
                 Some(expected.as_bytes()),
                 "a single-shot scan must resolve the expected usage value"
+            );
+            prop_assert_eq!(whole, chunked, "a chunked feed must resolve identically to a single-shot feed");
+        }
+
+        #[test]
+        fn chunk_split_and_whitespace_never_change_the_result(
+            ws in prop::array::uniform14(prop::sample::select(vec!["", " ", "\n", "\t", "\r\n  "])),
+            value in prop_oneof![
+                any::<i64>().prop_map(|n| n.to_string()),
+                Just("true".to_owned()),
+                Just("null".to_owned()),
+                "[a-z{}\\[\\],: ]{0,12}".prop_map(|s| format!(r#""{s}""#)),
+                any::<u32>().prop_map(|n| format!(r#"{{"total_tokens":{n},"note":"}}]\\"}}"#)),
+            ],
+            chunk_len in 1_usize..17,
+        ) {
+            let [w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13] = ws;
+            let body = format!(
+                "{w0}{{{w1}\"prefix\"{w2}:{w3}\"x\"{w4},{w5}\"usage\"{w6}:{w7}{value}{w8},\
+                 {w9}\"suffix\"{w10}:{w11}[1]{w12}}}{w13}"
+            );
+            let whole = scan_whole(USAGE, body.as_bytes());
+            let chunked = scan_chunked(USAGE, body.as_bytes(), chunk_len);
+            prop_assert_eq!(
+                whole.get("usage").map(AsRef::as_ref),
+                Some(value.as_bytes()),
+                "the usage value must resolve verbatim whatever its type and surrounding whitespace"
             );
             prop_assert_eq!(whole, chunked, "a chunked feed must resolve identically to a single-shot feed");
         }
