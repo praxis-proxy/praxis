@@ -5,6 +5,8 @@
 
 use std::borrow::Cow;
 
+use serde::{Deserialize, Serialize};
+
 // -----------------------------------------------------------------------------
 // Types
 // -----------------------------------------------------------------------------
@@ -14,9 +16,12 @@ use std::borrow::Cow;
 /// ```
 /// use praxis_core::path::EscapedSlashes;
 ///
+/// let mode: EscapedSlashes = serde_yaml::from_str("keep").unwrap();
+/// assert_eq!(mode, EscapedSlashes::Keep);
 /// assert_eq!(EscapedSlashes::default(), EscapedSlashes::Reject);
 /// ```
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum EscapedSlashes {
     /// Refuse a path containing `%2F` or `%5C`.
     #[default]

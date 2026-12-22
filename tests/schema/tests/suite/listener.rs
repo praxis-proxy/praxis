@@ -233,3 +233,65 @@ fn accept_max_listeners() {
 
     Config::from_yaml(&yaml).unwrap();
 }
+
+/// Configure the HTTP listener in a minimal valid pipeline.
+fn path_settings_yaml(settings: &str) -> String {
+    super::test_utils::minimal_valid_yaml().replace(
+        "    filter_chains: [main]",
+        &format!("    filter_chains: [main]\n    {settings}"),
+    )
+}
+
+#[cfg(not(feature = "path-normalization"))]
+#[test]
+fn path_settings_are_unknown_without_the_feature() {
+    for setting in ["path_normalization: none", "escaped_slashes: reject"] {
+        let error = Config::from_yaml(&path_settings_yaml(setting)).unwrap_err();
+        let (name, _) = setting.split_once(':').unwrap();
+        let message = error.to_string();
+        assert!(message.contains("unknown field") && message.contains(name), "{message}");
+    }
+}
+
+#[cfg(feature = "path-normalization")]
+#[test]
+fn path_settings_defaults_and_explicit_values() {
+    use praxis_core::{config::PathNormalization, path::EscapedSlashes};
+
+    for (settings, mode, slashes) in [
+        ("", PathNormalization::None, EscapedSlashes::Reject),
+        (
+            "path_normalization: canonical\n    escaped_slashes: keep",
+            PathNormalization::Canonical,
+            EscapedSlashes::Keep,
+        ),
+    ] {
+        let config = Config::from_yaml(&path_settings_yaml(settings)).unwrap();
+        assert_eq!(config.listeners[0].path_normalization(), mode);
+        assert_eq!(config.listeners[0].escaped_slashes(), slashes);
+    }
+}
+
+#[cfg(feature = "path-normalization")]
+#[test]
+fn path_settings_are_http_only() {
+    for (protocol, reason) in [
+        ("tcp", "only applies to protocol: http"),
+        #[cfg(feature = "udp-proxy")]
+        ("udp", "has no UDP semantics"),
+    ] {
+        for setting in ["path_normalization: none", "escaped_slashes: reject"] {
+            let yaml = format!(
+                "listeners:
+  - name: dns
+    protocol: {protocol}
+    address: '127.0.0.1:1053'
+    upstream: '8.8.8.8:53'
+    {setting}"
+            );
+            let error = Config::from_yaml(&yaml).unwrap_err();
+            let (name, _) = setting.split_once(':').unwrap();
+            assert!(error.to_string().contains(&format!("'{name}' {reason}")), "{error}");
+        }
+    }
+}

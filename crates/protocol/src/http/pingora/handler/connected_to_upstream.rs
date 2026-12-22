@@ -120,6 +120,7 @@ pub(in crate::http) fn close_attempt(ctx: &mut PingoraRequestCtx) {
 
 /// Create the HTTP client span for one proxy attempt.
 fn make_client_span(parent: &Span, method: &str, address: &str, port: u16) -> Span {
+    let method = super::span_util::bounded_span_field(method);
     tracing::info_span!(
         parent: parent,
         "http_client_request",

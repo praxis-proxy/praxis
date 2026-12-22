@@ -172,6 +172,35 @@ ceiling, set `body_limits.max_request_bytes`
 On a streaming request, a body-limit rejection can arrive after the headers
 or part of the body has already reached the upstream.
 
+### Background jobs
+
+With the experimental `jobs-config` feature, a listener that opts in through
+`job_queue` exposes `ctx.job_handle` to HTTP filters. See the
+[example config](../../examples/configs/operations/background-jobs.yaml).
+
+Use `handle.submit(spec)?` for fire-and-forget work. To observe the result,
+keep the receipt from `handle.submit_tracked(spec)?`. The receipt can outlive
+the request and a configuration reload. For example, pass it to a consumer
+that runs after the response has been sent.
+
+```rust
+let receipt = handle.submit_tracked(spec)?;
+let id = receipt.id();
+// In the consumer
+let (completed_id, outcome) = receipt.wait().await;
+assert_eq!(id, completed_id);
+```
+
+The receipt delivers one `JobOutcome` for that ID. A job that returns
+`Ok(())` reports `Succeeded`. An error yields `Failed`. The execution timeout
+starts when a worker takes the job and yields `TimedOut` if it expires.
+A worker panic yields `Panicked` in builds that unwind. A process abort
+cannot deliver a result. Shutdown cancels queued jobs immediately and gives
+running jobs until the cleanup deadline. Unfinished jobs report `Cancelled`.
+
+Dropping the receipt discards the result and lets the job run. The runtime
+keeps no history. Bound the receipts your consumer holds.
+
 ### TCP Filter
 
 TCP filters implement `TcpFilter` and register with the `tcp` keyword
@@ -699,3 +728,7 @@ not update `praxis_upstream_retries_total` or the health-transition metrics,
 which the main proxy path records. A `ClusterRef` keeps its own balancer
 state, separate from any `load_balancer` filter that declares the same
 cluster.
+
+For bidirectional gRPC callouts from external filters, use the experimental
+[cluster gRPC library API](cluster-grpc.md); its supported policies differ
+from the HTTP callout executor above.

@@ -1648,6 +1648,58 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn uncontacted_cluster_stays_available_for_cleanup_but_off_the_request_span() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let mut entries: Vec<praxis_filter::FilterEntry> = serde_yaml::from_str(
+            r#"
+- filter: router
+  routes: [{path_prefix: "/", cluster: app}]
+- filter: load_balancer
+  clusters: [{name: app, endpoints: ["127.0.0.1:8080"]}]
+"#,
+        )
+        .unwrap();
+        let mut pipeline =
+            FilterPipeline::build(&mut entries, &praxis_filter::FilterRegistry::with_builtins()).unwrap();
+        pipeline.set_route_templates(Arc::new(praxis_core::config::RouteTemplates::compile(
+            &["/".to_owned()],
+        )));
+        let mut ctx = PingoraRequestCtx::default();
+        ctx.extensions.insert(praxis_filter::ClusterNotContacted);
+        let request = praxis_filter::Request {
+            method: http::Method::CONNECT,
+            uri: http::Uri::from_static("localhost:443"),
+            headers: http::HeaderMap::new(),
+        };
+        drop(
+            request_filter::pipeline::run_pipeline(&pipeline, request, &mut ctx)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(ctx.cluster.as_deref(), Some("app"));
+        assert!(ctx.upstream.is_some());
+        assert!(ctx.metrics_cluster_shared.is_none());
+        assert!(ctx.metrics_cluster.is_none());
+        assert!(ctx.metrics_route.is_none());
+
+        let capture = RecordCapture::default();
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+        ctx.request_span = tracing::info_span!(
+            "test_span",
+            "http.response.status_code" = tracing::field::Empty,
+            "http.route" = tracing::field::Empty,
+            "upstream.address" = tracing::field::Empty,
+            "upstream.cluster" = tracing::field::Empty,
+        );
+        span_util::record_response_span_fields(Some(http::StatusCode::OK), "CONNECT", None, &ctx);
+        assert_eq!(
+            capture.0.lock().unwrap().as_slice(),
+            [("http.response.status_code".to_owned(), "200".to_owned())]
+        );
+    }
+
     #[test]
     fn record_response_span_attributes_records_exchange_span_fields() {
         let mut ctx = PingoraRequestCtx::default();

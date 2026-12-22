@@ -1,0 +1,36 @@
+# Cluster-backed gRPC Callout
+#
+# An embedded filter calls a named gRPC service with bidirectional streaming.
+#
+# Usage:
+#   cargo test -p praxis-tests-integration --no-default-features --features pingora,cluster-grpc --test suite cluster_grpc_example
+#
+# The test registers grpc_bridge; it is not a stock proxy filter. This local
+# example uses h2c. For deployment configure tls.ca, tls.sni and tls.client_cert
+# on processor; see docs/developing/cluster-grpc.md for supported policies.
+
+listeners:
+  - name: web
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+
+clusters:
+  - name: processor
+    endpoints: ["127.0.0.1:3000"]
+    http:
+      version: h2
+    max_connections: 16
+    connection_timeout_ms: 1000
+    total_connection_timeout_ms: 3000
+    idle_timeout_ms: 30000
+    retry_policy:
+      max_retries: 0
+
+filter_chains:
+  - name: main
+    filters:
+      - filter: grpc_bridge
+        cluster: processor
+
+insecure_options:
+  allow_private_endpoints: true

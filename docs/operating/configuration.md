@@ -388,6 +388,67 @@ See [max-connections.yaml] for an example.
 
 [max-connections.yaml]: ../../examples/configs/operations/max-connections.yaml
 
+### Request Path Normalization
+
+Build with `--features path-normalization` (experimental). Without the
+feature, both keys below are unknown and the config fails to load.
+
+| Key | Values | Default |
+| --- | --- | --- |
+| `path_normalization` | `none`, `canonical` | `none` |
+| `escaped_slashes` | `reject`, `keep` | `reject` |
+
+Both keys apply only to `protocol: http` listeners and are refused on TCP and
+UDP listeners. `escaped_slashes` has no effect under `path_normalization:
+none`. With `keep`, escaped separators retain the spelling `%2F` or `%5C`. Use
+this option only for upstreams that carry an escaped slash inside one segment,
+such as GitLab project IDs, npm scoped packages or the `RabbitMQ` `%2F` vhost.
+
+Request paths are not rewritten yet. A `canonical` listener only checks its
+rule paths: router `path` and `path_prefix`, `head_classifier` rule
+`path_prefix`, and `when`/`unless` `path` and `path_prefix` in every chain the
+listener reaches, including branch chains and iterative-router steps. A rule
+path fails when it is not already in the canonical form of
+`praxis_core::path::canonicalize_path` under the listener's `escaped_slashes`
+setting, when it contains `?`, or when it holds a byte no request path carries
+unescaped: a control byte, space, `#`, `<`, `>` or `` ` ``. The error names the
+listener, chain, key and path, and gives the spelling to use. A `path_prefix` whose canonical form
+would match more requests gets no single suggestion: `/assets//` matches only
+`/assets/` and `/assets//...`, so the error offers `path: '/assets/'` and
+`path_prefix: '/assets'` instead.
+
+If any reachable chain contains `path_rewrite` or `url_rewrite`, validation
+skips all router paths on that listener. A router can match the rewritten
+path, which need not be canonical. Check router paths manually when the
+rewrite runs later, has a condition or can leave the path unchanged. In
+those cases the router can still receive the canonical request path. At
+startup and on reload, Praxis logs a warning listing each skipped router path
+that is not canonical. Only `path_rewrite` and `url_rewrite` count as
+rewrites; a custom filter that rewrites the path does not.
+
+Other path selectors are not checked: `path_rewrite` and `url_rewrite` match
+patterns, access log `paths`, and the `http:` route paths in a `policy`
+filter's policy file. Write them in canonical form by hand.
+
+```yaml
+listeners:
+  - name: gitlab
+    address: "0.0.0.0:8080"
+    filter_chains: [main]
+    path_normalization: canonical
+    escaped_slashes: keep   # rule paths may hold %2F: /api/v4/projects/group%2Fproject
+```
+
+At startup, Praxis logs a warning for each `canonical` listener set to
+`escaped_slashes: keep`, and for each `none` listener whose chains match
+request paths with a router, `head_classifier`, condition, rewrite or `policy`
+filter. A catch-all `/` prefix does not count. Reloads repeat the `none`
+warning, and warn for each listener they add or switch to `canonical` with
+`keep`. A config that fails the check fails to load. A reload that fails it is refused and the
+old config keeps serving. A reload that moves a listener from `canonical` to
+`none`, or from `reject` to `keep` while it stays `canonical`, logs a warning
+naming the listener and still applies.
+
 ## Filter Chains
 
 Filter chains are defined at the top level, each with a `name` and an ordered
@@ -527,10 +588,11 @@ the last chunk can cross it; downstream read timeouts still apply. HTTP/2 uses
 its native stream cleanup, and overload admission failures still close
 promptly. Clients should stop uploading after a rejection.
 
-Rejected uploads keep their listener and runtime connection permits until
-cleanup finishes, so stalled rejected uploads can hold `max_connections`
-slots for up to 30 seconds; size for that. A configured
-`downstream_read_timeout_ms` can end a stalled read sooner.
+During cleanup, the proxy checks the listener and runtime `max_connections`
+limits every 250 ms. If either has no free slots, the proxy stops discarding
+the upload and closes the connection. The request holds its slots until the
+connection closes. A configured `downstream_read_timeout_ms` can also end a
+stalled read sooner.
 
 ## Metrics
 

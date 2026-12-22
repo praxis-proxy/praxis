@@ -1,0 +1,38 @@
+# MCP Entity Request Attributes
+#
+# Applies APL predicates to the classified tool name, prompt name, or
+# resource URI and the JSON-RPC request ID.
+#
+# In praxis-ai, place the MCP classifier before policy and set config_path
+# to your policy file. The test below supplies a classifier and loads
+# tests/integration/fixtures/mcp-request-policy.yaml.
+#
+# Usage:
+#   cargo test -p praxis-tests-integration --test suite mcp_request_attributes_drive_apl_predicates
+
+listeners:
+  - name: default
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+
+filter_chains:
+  - name: main
+    filters:
+      # Place the protocol classifier here.
+      - filter: policy
+        # Point this at the policy file you deploy alongside the proxy.
+        config_path: /etc/praxis/mcp-request-policy.yaml
+
+      - filter: router
+        routes:
+          - path_prefix: "/"
+            cluster: backend
+
+      - filter: load_balancer
+        clusters:
+          - name: backend
+            endpoints:
+              - "127.0.0.1:3000"
+
+insecure_options:
+  allow_private_endpoints: true # example proxies to local backends

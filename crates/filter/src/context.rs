@@ -554,6 +554,8 @@ pub struct HttpFilterContext<'a> {
     /// The upstream response headers, available during `on_response`.
     /// `None` during the request phase.
     pub response_header: Option<&'a mut Response>,
+    /// The upstream ended the response stream on the final headers.
+    pub upstream_head_ended_stream: bool,
 
     /// Optional hint that a filter modified the response headers during
     /// `on_response`, used by the protocol layer to skip unnecessary work.
@@ -669,6 +671,14 @@ impl StreamDeadlineCap {
 }
 
 impl HttpFilterContext<'_> {
+    /// Preserve the nested response's original headers when the listener
+    /// resumes its stream. A later independent response captures a fresh head.
+    pub fn resume_nested_response(&mut self) {
+        if let Some(head) = self.extensions.get_mut::<crate::extensions::InferenceResponseHead>() {
+            head.handoff = true;
+        }
+    }
+
     /// Get an owned client for this invocation's configured outbound chain.
     /// An unconfigured invocation can continue using its direct transport.
     #[cfg(feature = "chain-binding")]
@@ -720,6 +730,18 @@ impl HttpFilterContext<'_> {
     /// Upstream peer address, if selected.
     pub fn upstream_addr(&self) -> Option<&str> {
         self.upstream.as_ref().map(|u| &*u.address)
+    }
+
+    /// Cluster to credit for this request, excluding a route the adapter bypasses.
+    pub(crate) fn attributed_cluster_name(&self) -> Option<&str> {
+        self.cluster_name()
+            .filter(|_| self.extensions.get::<crate::ClusterNotContacted>().is_none())
+    }
+
+    /// Endpoint to report, excluding a peer selected only for cleanup.
+    pub(crate) fn attributed_upstream_addr(&self) -> Option<&str> {
+        self.upstream_addr()
+            .filter(|_| self.extensions.get::<crate::ClusterNotContacted>().is_none())
     }
 
     /// Cap the live streaming body's next per-chunk read at `timeout`.
@@ -1107,14 +1129,18 @@ impl HttpFilterContext<'_> {
         self.grpc_completion.as_ref()
     }
 
-    /// Request-scoped [`TraceContext`] id, else inbound `x-request-id`.
+    /// Request-scoped [`TraceContext`] ID, else a valid inbound `x-request-id`.
     ///
     /// [`TraceContext`]: crate::trace_context::TraceContext
     pub fn request_id(&self) -> Option<&str> {
         if let Some(tc) = self.extensions.get::<crate::trace_context::TraceContext>() {
             return Some(tc.request_id());
         }
-        self.request.headers.get("x-request-id").and_then(|v| v.to_str().ok())
+        self.request
+            .headers
+            .get("x-request-id")
+            .and_then(|value| value.to_str().ok())
+            .filter(|id| crate::builtins::http::is_valid_inbound_id(id))
     }
 
     /// Inject hop `x-request-id` and `traceparent` when [`TraceContext`] is present.
@@ -2204,6 +2230,16 @@ mod tests {
             Some("abc-123"),
             "request ID should return header value"
         );
+    }
+
+    #[test]
+    fn request_id_ignores_invalid_inbound_header_without_trace_context() {
+        let mut req = crate::test_utils::make_request(Method::GET, "/");
+        for value in ["has space".to_owned(), "a".repeat(129)] {
+            req.headers.insert("x-request-id", value.parse().unwrap());
+            let ctx = crate::test_utils::make_filter_context(&req);
+            assert_eq!(ctx.request_id(), None);
+        }
     }
 
     #[test]

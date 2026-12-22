@@ -184,6 +184,9 @@ check-features: check-features-pingora check-features-policy ## check each optio
 check-features-pingora: ## check components and individual Pingora features
 	cargo check -p xtask --no-default-features --features filter-docs --all-targets
 	cargo check -p praxis-proxy-filter --no-default-features --features bandwidth --all-targets
+	cargo check -p praxis-proxy-core --no-default-features --features duplex-egress --all-targets
+	cargo check -p praxis-proxy-filter --no-default-features --features cluster-grpc --all-targets
+	cargo check -p praxis-tests-integration --no-default-features --features pingora,cluster-grpc --test suite
 	cargo check -p praxis-proxy-filter --no-default-features --features managed-websocket --all-targets
 	cargo check -p praxis-proxy-protocol --no-default-features --features managed-websocket --all-targets
 	cargo check -p praxis-tests-integration --no-default-features --features managed-websocket --test suite
@@ -191,7 +194,7 @@ check-features-pingora: ## check components and individual Pingora features
 	@for f in policy-builtins config-reload admin-api otel basic-auth-filter bandwidth \
 	          cloud-events-filter upstream-binding iterative-request-router \
 	          router-json-aliases slow-start bound-upstream-request-body chain-binding spiffe \
-	          udp-proxy access-log-syslog hedged-requests tls-health-check forward-proxy overload-actions runtime-services composition-config; do \
+	          udp-proxy access-log-syslog hedged-requests tls-health-check forward-proxy overload-actions runtime-services composition-config path-normalization; do \
 		echo "== cargo check -p praxis-proxy --no-default-features --features pingora,$$f --all-targets =="; \
 		cargo check -p praxis-proxy --no-default-features --features "pingora,$$f" --all-targets || exit 1; \
 	done
@@ -944,7 +947,7 @@ test-security-hyper: ## security suite on hyper
 
 test-resilience-hyper: ## resilience suite on hyper
 	$(call require-features,$(call hyper-suite-features,praxis-tests-resilience))
-	$(call build-test-binary,$(HYPER_CARGO_ARGS) --features udp-proxy) \
+	$(call build-test-binary,$(HYPER_CARGO_ARGS) --features udp-proxy$(_COMMA)path-normalization) \
 	cargo test --target-dir "$(HYPER_TARGET_DIR)" --no-default-features \
 		-p praxis-tests-resilience --features $(call hyper-suite-features,praxis-tests-resilience) $(HYPER_TEST_ARGS)
 

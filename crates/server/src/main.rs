@@ -40,6 +40,8 @@ use tracing::info;
         env!("PRAXIS_NETWORK_BACKEND"),
         "\nudp proxy: ",
         env!("PRAXIS_UDP_PROXY"),
+        "\npath normalization: ",
+        env!("PRAXIS_PATH_NORMALIZATION"),
         "\npolicy features: ",
         env!("PRAXIS_POLICY_FEATURES")
     )

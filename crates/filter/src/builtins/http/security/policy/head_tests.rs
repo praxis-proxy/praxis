@@ -199,7 +199,6 @@ async fn an_additive_route_keeps_authentication_at_the_head() {
     let yaml = ROUTE_REPLACES_GLOBAL.replace("      replace_inherited: true\n", "");
     let (_dir, path, calls) = recorded_policy("test/head-route-adds", &yaml);
     let filter = filter(path);
-    assert!(matches!(filter.request_body_mode(), BodyMode::Stream));
     let req = request(Some("alice"));
     let mut ctx = context(&req, 1);
     assert!(matches!(head(&filter, &mut ctx).await, FilterAction::Continue));
@@ -213,7 +212,7 @@ async fn an_additive_route_keeps_authentication_at_the_head() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_policy_without_authentication_neither_defers_nor_buffers() {
+async fn a_policy_without_authentication_still_holds_the_entity_body() {
     let yaml = "routes:
   - tool: echo
     authorization:
@@ -223,7 +222,7 @@ async fn a_policy_without_authentication_neither_defers_nor_buffers() {
     let (_dir, path, _calls) = recorded_policy("test/head-no-auth", yaml);
     let filter = filter(path);
     assert!(filter.runs_request_head());
-    assert!(matches!(filter.request_body_mode(), BodyMode::Stream));
+    assert!(matches!(filter.request_body_mode(), BodyMode::StreamBuffer { .. }));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -251,10 +250,10 @@ async fn a_deferred_identity_buffers_the_body_until_the_route_decides() {
         filter(path).request_body_mode(),
         BodyMode::StreamBuffer { max_bytes: Some(_) }
     ));
-    let (_dir, path, _calls) = recorded_policy("test/head-gated-stream", TOOL_SUBJECT_LIMIT);
+    let (_dir, path, _calls) = recorded_policy("test/head-gated-buffer", TOOL_SUBJECT_LIMIT);
     assert!(
-        matches!(filter(path).request_body_mode(), BodyMode::Stream),
-        "a policy gated at the head keeps streaming"
+        matches!(filter(path).request_body_mode(), BodyMode::StreamBuffer { .. }),
+        "a policy gated at the head still holds the body for the entity decision"
     );
 }
 

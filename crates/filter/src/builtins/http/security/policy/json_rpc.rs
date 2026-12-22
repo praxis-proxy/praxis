@@ -17,6 +17,8 @@ use ppe::praxis_policy_core::cmf::{
     ToolResult,
 };
 
+use super::llm::{DuplicateKey, parse_unique_keys};
+
 // -----------------------------------------------------------------------------
 // JSON-RPC id extraction
 // -----------------------------------------------------------------------------
@@ -37,10 +39,21 @@ impl ParsedEnvelope {
         Self::try_parse(body).unwrap_or(Self(serde_json::Value::Null))
     }
 
+    /// Parse `body` with [`parse_unique_keys`], refusing a key repeated at any
+    /// depth, case variants included; malformed or empty input yields `Null`.
+    pub(super) fn parse_unique(body: &Bytes) -> Result<Self, DuplicateKey> {
+        parse_unique_keys(body).map(Self)
+    }
+
     /// The raw `id` value (`Null` when absent), preserving the original
     /// shape so error envelopes echo exactly what the client sent.
     pub(super) fn id_value(&self) -> serde_json::Value {
         self.0.get("id").cloned().unwrap_or(serde_json::Value::Null)
+    }
+
+    /// Whether this envelope supplies a string or numeric message ID.
+    pub(super) fn has_message_id(&self) -> bool {
+        self.field("id").is_some_and(|id| id.is_string() || id.is_number())
     }
 
     /// The `id` rendered for correlation strings.
@@ -236,14 +249,17 @@ pub(super) fn reserialize_json_rpc_body(envelope: serde_json::Value, method: &st
 
 /// Build CMF content for `tools/call`, `resources/read`, or `prompts/get` responses.
 ///
-/// Tool results expose `structuredContent` when present, plus each text block
-/// as a `Text` part for whole-message scanners. Otherwise, a single JSON text
-/// block becomes the result value; raw or multiple text blocks become
-/// `{ "text": "<raw>" }`, with multiple blocks joined by newlines.
+/// A tool result's data text is each text block and each embedded resource's
+/// `text`. The result exposes `structuredContent` when present, plus each data
+/// text as a `Text` part for whole-message scanners. Otherwise, a single JSON
+/// data text becomes the result value; raw or multiple data texts become
+/// `{ "text": "<raw>" }`, joined by newlines. Embedded resource URIs and MIME
+/// types and resource link fields are added as `Text` parts.
 ///
 /// Supported resource and prompt results yield one typed part, including
 /// empty results. Missing results, unsupported methods, and uninspectable
-/// results yield no parts. See [`PolicyFilter`] for supported response shapes.
+/// results, including a tool block with no text form, yield no parts. See
+/// [`PolicyFilter`] for supported response shapes.
 ///
 /// [`PolicyFilter`]: super::PolicyFilter
 #[expect(
@@ -270,17 +286,9 @@ pub(super) fn build_response_content_for_method(
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
 
-    let texts: Vec<&str> = result
-        .get("content")
-        .and_then(serde_json::Value::as_array)
-        .map(|blocks| {
-            blocks
-                .iter()
-                .filter(|block| block.get("type").and_then(serde_json::Value::as_str) == Some("text"))
-                .filter_map(|block| block.get("text").and_then(serde_json::Value::as_str))
-                .collect()
-        })
-        .unwrap_or_default();
+    let Some(ToolResultText { data: texts, context }) = tool_result_text(result) else {
+        return Vec::new();
+    };
     let structured = result.get("structuredContent");
     let content_value = if let Some(structured) = structured {
         structured.clone()
@@ -305,14 +313,79 @@ pub(super) fn build_response_content_for_method(
             is_error,
         },
     }];
-    if structured.is_some() {
-        parts.extend(
-            texts
-                .into_iter()
-                .map(|text| ContentPart::Text { text: text.to_owned() }),
-        );
-    }
+    let scanned_texts = if structured.is_some() { texts } else { Vec::new() };
+    parts.extend(
+        scanned_texts
+            .into_iter()
+            .chain(context)
+            .map(|text| ContentPart::Text { text: text.to_owned() }),
+    );
     parts
+}
+
+/// The text of a tool result's `content` blocks.
+#[derive(Default)]
+struct ToolResultText<'a> {
+    /// Text blocks and embedded resource text.
+    data: Vec<&'a str>,
+    /// Embedded resource URIs and MIME types, and resource link fields.
+    context: Vec<&'a str>,
+}
+
+/// Fields of a `resource_link` block that policy reads as text.
+const RESOURCE_LINK_TEXT_FIELDS: [&str; 5] = ["uri", "name", "title", "description", "mimeType"];
+
+impl<'a> ToolResultText<'a> {
+    /// Add an embedded `resource` block with text; `None` for any other shape.
+    fn push_resource(&mut self, block: &'a serde_json::Value) -> Option<()> {
+        let resource = block
+            .get("resource")
+            .filter(|entry| is_inspectable_resource_entry(entry))?;
+        self.data.push(string_field(resource, "text")?);
+        self.context.extend(
+            ["uri", "mimeType"]
+                .into_iter()
+                .filter_map(|key| string_field(resource, key)),
+        );
+        Some(())
+    }
+
+    /// Add a `resource_link` block with a string `uri` and string text fields;
+    /// `None` for any other shape.
+    fn push_link(&mut self, block: &'a serde_json::Value) -> Option<()> {
+        let strings = RESOURCE_LINK_TEXT_FIELDS
+            .iter()
+            .all(|key| block.get(*key).is_none_or(serde_json::Value::is_string));
+        string_field(block, "uri").filter(|_| strings)?;
+        self.context.extend(
+            RESOURCE_LINK_TEXT_FIELDS
+                .into_iter()
+                .filter_map(|key| string_field(block, key)),
+        );
+        Some(())
+    }
+}
+
+/// Collect the text of a tool result's `content` blocks.
+///
+/// Return `None` when `content` is not a list, or a block is not a `text`
+/// block with a string `text`, an embedded `resource` with text (see
+/// [`is_inspectable_resource_entry`]), or a `resource_link` with a string
+/// `uri`. Image, audio and `blob` data cannot be inspected as text.
+fn tool_result_text(result: &serde_json::Value) -> Option<ToolResultText<'_>> {
+    let mut text = ToolResultText::default();
+    let Some(content) = result.get("content") else {
+        return Some(text);
+    };
+    for block in content.as_array()? {
+        match string_field(block, "type")? {
+            "text" => text.data.push(string_field(block, "text")?),
+            "resource" => text.push_resource(block)?,
+            "resource_link" => text.push_link(block)?,
+            _ => return None,
+        }
+    }
+    Some(text)
 }
 
 /// Build one `ContentPart::Resource` from a `resources/read` result.
@@ -364,6 +437,7 @@ pub(super) fn uninspectable_reason(method: &str, envelope: &ParsedEnvelope) -> &
         return "no result";
     };
     let (items, many) = match method {
+        "tools/call" => return "a `content` block it cannot inspect as text",
         "resources/read" => (result.get("contents"), "more than one `contents` entry"),
         "prompts/get" => (result.get("messages"), "more than one message"),
         _ => return "no recognized result",
