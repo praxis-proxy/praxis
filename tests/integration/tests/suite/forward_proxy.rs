@@ -39,9 +39,13 @@ use std::{
 use praxis_core::{config::Config, server::LifecycleHandle};
 use praxis_protocol::http::{HttpHandlerOptions, load_http_handler, load_http_handler_with_options};
 use praxis_test_utils::{
-    BackendGuard, ProxyGuard, RequestLog, free_port, http_get, start_full_proxy, start_recording_backend,
-    start_stateful_backend, start_tcp_echo_backend, wait_for_tcp,
+    BackendGuard, ProxyGuard, free_port, http_get, start_full_proxy, start_recording_backend, start_stateful_backend,
+    start_tcp_echo_backend, wait_for_tcp,
 };
+
+mod fixtures;
+
+use fixtures::{ok_response, read_records, recorded, send_connect_head, wait_for_records};
 
 // -----------------------------------------------------------------------------
 // Tests: mixed listener with a catch-all route and a circuit breaker
@@ -721,28 +725,6 @@ fn tunnel_to_resetting_destination(proxy: &str, port: u16) {
     let _ended = stream.read_to_end(&mut rest);
 }
 
-/// Poll the access log until it holds `count` records.
-fn wait_for_records(log: &Path, count: usize) -> Vec<serde_json::Value> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let records = read_records(log).unwrap_or_default();
-        if records.len() >= count || Instant::now() > deadline {
-            return records;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-}
-
-/// The access records written so far, `None` before the file exists.
-fn read_records(log: &Path) -> Option<Vec<serde_json::Value>> {
-    let text = std::fs::read_to_string(log).ok()?;
-    Some(
-        text.lines()
-            .filter_map(|line| serde_json::from_str(line).ok())
-            .collect(),
-    )
-}
-
 /// Consecutive backend failures that open the circuit.
 const CONSECUTIVE_FAILURES: usize = 2;
 
@@ -827,24 +809,10 @@ fn tunnel_round_trip_on(proxy: &str, echo_port: u16, finish: impl FnOnce(&mut Tc
     finish(&mut stream);
 }
 
-/// Send `CONNECT target` and read the response head, one byte at a time so
-/// no tunnel bytes are consumed. Returns the stream and the status code.
+/// Return the stream and the status of a CONNECT request.
 fn send_connect(proxy: &str, target: &str) -> (TcpStream, u16) {
-    let mut stream = TcpStream::connect(proxy).expect("connect to proxy");
-    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    write!(stream, "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").unwrap();
-    let mut head = Vec::new();
-    let mut byte = [0_u8; 1];
-    while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
-        head.push(byte[0]);
-    }
-    let head = String::from_utf8_lossy(&head);
-    let status = head
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse().ok())
-        .unwrap_or_else(|| panic!("malformed CONNECT response head: {head:?}"));
-    (stream, status)
+    let (stream, head) = send_connect_head(proxy, target);
+    (stream, head.status.expect("CONNECT response status"))
 }
 
 /// Start a forward-proxy listener that allows `localhost:port`, with the
@@ -1003,16 +971,6 @@ insecure_options:
     let proxy = start_full_proxy(&config);
     wait_for_tcp(proxy.addr());
     proxy
-}
-
-/// A complete `200 OK` from a recording backend.
-fn ok_response() -> Vec<u8> {
-    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
-}
-
-/// The complete requests a recording backend has received so far.
-fn recorded(log: &RequestLog) -> Vec<praxis_test_utils::RecordedRequest> {
-    log.lock().unwrap().clone()
 }
 
 /// Send a raw request and return the response status and the full response.

@@ -35,9 +35,14 @@
 //! semantics all need to line up). The two `entity_for_protocol_method*`
 //! functions are the closed switch — anything not listed falls
 //! through to the identity-only path.
-use ppe::praxis_policy_core::cmf::constants::{
-    ENTITY_PROMPT, ENTITY_RESOURCE, ENTITY_TOOL, HOOK_CMF_PROMPT_POST_INVOKE, HOOK_CMF_PROMPT_PRE_INVOKE,
-    HOOK_CMF_RESOURCE_POST_FETCH, HOOK_CMF_RESOURCE_PRE_FETCH, HOOK_CMF_TOOL_POST_INVOKE, HOOK_CMF_TOOL_PRE_INVOKE,
+use std::sync::Arc;
+
+use ppe::praxis_policy_core::{
+    cmf::constants::{
+        ENTITY_PROMPT, ENTITY_RESOURCE, ENTITY_TOOL, HOOK_CMF_PROMPT_POST_INVOKE, HOOK_CMF_PROMPT_PRE_INVOKE,
+        HOOK_CMF_RESOURCE_POST_FETCH, HOOK_CMF_RESOURCE_PRE_FETCH, HOOK_CMF_TOOL_POST_INVOKE, HOOK_CMF_TOOL_PRE_INVOKE,
+    },
+    extensions::{MCPExtension, PromptMetadata, ResourceMetadata, ToolMetadata},
 };
 
 // -----------------------------------------------------------------------------
@@ -55,6 +60,34 @@ pub(super) fn entity_for_protocol_method(method: &str) -> Option<(&'static str, 
         "resources/read" => Some((ENTITY_RESOURCE, HOOK_CMF_RESOURCE_PRE_FETCH)),
         _ => None,
     }
+}
+
+/// Project the classifier's route coordinates into the matching MCP slot.
+/// Catalog fields require discovery data associated with the upstream server.
+pub(super) fn mcp_entity_extension(entity_type: &str, entity_name: &str) -> Option<Arc<MCPExtension>> {
+    let mut mcp = MCPExtension::default();
+    match entity_type {
+        ENTITY_TOOL => {
+            mcp.tool = Some(ToolMetadata {
+                name: entity_name.to_owned(),
+                ..Default::default()
+            });
+        },
+        ENTITY_PROMPT => {
+            mcp.prompt = Some(PromptMetadata {
+                name: entity_name.to_owned(),
+                ..Default::default()
+            });
+        },
+        ENTITY_RESOURCE => {
+            mcp.resource = Some(ResourceMetadata {
+                uri: entity_name.to_owned(),
+                ..Default::default()
+            });
+        },
+        _ => return None,
+    }
+    Some(Arc::new(mcp))
 }
 
 // -----------------------------------------------------------------------------

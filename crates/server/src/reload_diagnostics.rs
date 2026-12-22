@@ -479,6 +479,35 @@ pub(crate) fn warn_weakened_path_handling(old: &Config, new: &Config) {
     }
 }
 
+/// Text a reload appends to the path warnings, since the reloaded config
+/// applies only if publication succeeds.
+#[cfg(feature = "path-normalization")]
+const RELOAD_NOTE: &str = " (proposed reload; applies if publication succeeds)";
+
+/// Repeat the startup path-rule warnings for a reloaded config, and warn for
+/// each listener the reload adds or switches to `canonical` with
+/// `escaped_slashes: keep`.
+#[cfg(feature = "path-normalization")]
+pub(crate) fn warn_reload_path_rules(old: &Config, new: &Config) {
+    let old_by_name = listeners_by_name(old);
+    let newly_kept = new.listeners.iter().filter(|listener| {
+        canonical_keep(listener)
+            && !old_by_name
+                .get(listener.name.as_str())
+                .is_some_and(|old_l| canonical_keep(old_l))
+    });
+    for listener in newly_kept {
+        crate::startup_checks::warn_kept_escaped_slash_listener(&listener.name, RELOAD_NOTE);
+    }
+    crate::startup_checks::warn_unchecked_path_rules(new, RELOAD_NOTE);
+}
+
+/// Whether `listener` is `canonical` with `escaped_slashes: keep`.
+#[cfg(feature = "path-normalization")]
+fn canonical_keep(listener: &praxis_core::config::Listener) -> bool {
+    listener.path_normalization() == PathNormalization::Canonical && listener.escaped_slashes() == EscapedSlashes::Keep
+}
+
 // -----------------------------------------------------------------------------
 // Stateful Filter Warnings
 // -----------------------------------------------------------------------------
@@ -791,22 +820,6 @@ mod tests {
 
     #[cfg(feature = "path-normalization")]
     #[test]
-    fn reload_keeping_path_parameters_warns_naming_the_listener() {
-        let old = config_with_listener_line("    path_normalization: canonical\n");
-        let new = config_with_listener_line("    path_normalization: canonical\n    path_parameters: keep\n");
-        let warnings = capture_warnings(|| warn_weakened_path_handling(&old, &new));
-        assert_eq!(warnings.len(), 1, "one weakened listener, one warning: {warnings:?}");
-        assert!(
-            warnings[0].contains("listener 'web'") && warnings[0].contains("path_parameters: reject -> keep"),
-            "the warning names the listener and the setting: {:?}",
-            warnings[0]
-        );
-        let restored = capture_warnings(|| warn_weakened_path_handling(&new, &old));
-        assert!(restored.is_empty(), "restoring reject does not warn: {restored:?}");
-    }
-
-    #[cfg(feature = "path-normalization")]
-    #[test]
     fn reload_restoring_or_keeping_path_handling_does_not_warn() {
         const CANONICAL_KEEP: &str = "    path_normalization: canonical\n    escaped_slashes: keep\n";
         for (old_line, new_line) in [
@@ -832,6 +845,38 @@ mod tests {
                 "{old_line:?} -> {new_line:?} should not warn: {warnings:?}"
             );
         }
+    }
+
+    #[cfg(feature = "path-normalization")]
+    #[test]
+    fn reload_adding_a_kept_canonical_listener_warns() {
+        const CANONICAL_KEEP: &str = "    path_normalization: canonical\n    escaped_slashes: keep\n";
+        let old = config_with_listener_line(CANONICAL_KEEP);
+        let added = Config::from_yaml(&format!(
+            "listeners:\n  - name: web\n    address: \"127.0.0.1:8080\"\n{CANONICAL_KEEP}    filter_chains: [main]\n  \
+             - name: extra\n    address: \"127.0.0.1:8081\"\n{CANONICAL_KEEP}    filter_chains: [main]\n\
+             filter_chains:\n  - name: main\n    filters:\n      - filter: static_response\n        status: 200\n"
+        ))
+        .unwrap();
+        let warnings = capture_warnings(|| warn_reload_path_rules(&old, &added));
+        assert_eq!(warnings.len(), 1, "only the added listener warns: {warnings:?}");
+        assert!(
+            warnings[0].contains("listener 'extra' sets escaped_slashes: keep")
+                && warnings[0].contains("proposed reload; applies if publication succeeds"),
+            "the warning names the added listener and says the reload may not apply: {warnings:?}"
+        );
+        let unchanged = capture_warnings(|| warn_reload_path_rules(&old, &old));
+        assert!(
+            unchanged.is_empty(),
+            "an unchanged kept listener does not warn again: {unchanged:?}"
+        );
+        let switched = capture_warnings(|| {
+            warn_reload_path_rules(&config_with_listener_line("    path_normalization: none\n"), &old);
+        });
+        assert!(
+            switched.len() == 1 && switched[0].contains("listener 'web' sets escaped_slashes: keep"),
+            "an existing listener switched to canonical with keep warns: {switched:?}"
+        );
     }
 
     #[test]

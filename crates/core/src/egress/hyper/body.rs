@@ -165,6 +165,8 @@ impl BodyFrame {
 /// [`RequestBodyAborted`]: RequestBodyAborted
 #[derive(Debug)]
 pub(super) enum RequestBody {
+    /// A library caller's body, polled directly without an intermediate queue.
+    Streaming(http_body_util::combinators::UnsyncBoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>),
     /// A body known when the request is sent; `None` once yielded or empty.
     Full(Option<Bytes>),
 
@@ -200,21 +202,23 @@ impl RequestBody {
 
 impl Body for RequestBody {
     type Data = Bytes;
-    type Error = RequestBodyAborted;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
 
     fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         match self.get_mut() {
+            Self::Streaming(body) => Pin::new(body).poll_frame(cx),
             Self::Full(chunk) => Poll::Ready(chunk.take().map(|chunk| Ok(Frame::data(chunk)))),
             Self::Channel { ended: true, .. } => Poll::Ready(None),
             Self::Channel { ended, frames } => {
                 let frame = ready!(frames.poll_recv(cx));
-                Poll::Ready(next_frame(frame, ended))
+                Poll::Ready(next_frame(frame, ended).map(|result| result.map_err(Into::into)))
             },
         }
     }
 
     fn is_end_stream(&self) -> bool {
         match self {
+            Self::Streaming(body) => body.is_end_stream(),
             Self::Full(chunk) => chunk.is_none(),
             Self::Channel { ended, .. } => *ended,
         }
@@ -222,6 +226,7 @@ impl Body for RequestBody {
 
     fn size_hint(&self) -> SizeHint {
         match self {
+            Self::Streaming(body) => body.size_hint(),
             Self::Full(chunk) => {
                 let length = chunk.as_ref().map_or(0, Bytes::len);
                 SizeHint::with_exact(u64::try_from(length).unwrap_or(u64::MAX))
@@ -372,7 +377,7 @@ mod tests {
         let delivered = body.frame().await.unwrap().unwrap().into_data().unwrap();
         assert_eq!(delivered, "partial", "frames sent before the drop are still delivered");
         assert!(
-            matches!(body.frame().await, Some(Err(RequestBodyAborted))),
+            matches!(body.frame().await, Some(Err(error)) if error.is::<RequestBodyAborted>()),
             "a body that never ended must fail rather than look complete"
         );
         assert!(body.frame().await.is_none(), "an aborted body yields nothing more");
@@ -412,7 +417,7 @@ mod tests {
         let (frame, ticket, acknowledged) = BodyFrame::controlled(Bytes::from_static(b"unsent"), false);
         sender.send(frame).await.unwrap();
         ticket.cancel();
-        assert!(matches!(body.frame().await, Some(Err(RequestBodyAborted))));
+        assert!(matches!(body.frame().await, Some(Err(error)) if error.is::<RequestBodyAborted>()));
         assert!(acknowledged.await.is_err());
         assert_eq!(ticket.accepted_bytes(), 0);
     }

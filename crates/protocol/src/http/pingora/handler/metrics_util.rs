@@ -14,6 +14,21 @@ use pingora_proxy::Session;
 use super::metrics;
 use crate::http::pingora::context::PingoraRequestCtx;
 
+/// Count an attempt once the peer is ready, before connecting or reusing
+/// a connection. A retry decision alone can still end during peer selection.
+pub(in crate::http) fn start_upstream_attempt(ctx: &mut PingoraRequestCtx) {
+    // Pingora calls upstream_peer again for each address fallback without
+    // authorizing another retry. Hyper selects only one address per attempt.
+    #[cfg(feature = "pingora")]
+    if ctx.started_attempts > ctx.retried_attempts {
+        return;
+    }
+
+    let retry = ctx.started_attempts > 0;
+    ctx.started_attempts = ctx.started_attempts.saturating_add(1);
+    metrics::record_upstream_attempt(ctx.metrics_cluster_shared.as_ref(), retry);
+}
+
 /// Emit Prometheus metrics for a completed HTTP request.
 ///
 /// No-op when the Prometheus recorder has not been installed.
@@ -51,6 +66,9 @@ pub(in crate::http) fn emit_request_metrics_for(status_code: u16, request_method
     };
 
     emit_upstream_request_metric(ctx, &cluster);
+    if ctx.started_attempts > 1 {
+        metrics::record_retried_request(cluster.clone(), status_class);
+    }
 
     if let Some(error_type) = ctx.error_type {
         metrics::record_error(error_type);
@@ -124,8 +142,67 @@ mod tests {
 
     use praxis_core::connectivity::{ConnectionOptions, Upstream};
 
-    use super::{FORWARD_PROXY_ENDPOINT, endpoint_label};
-    use crate::http::pingora::context::PingoraRequestCtx;
+    use super::{FORWARD_PROXY_ENDPOINT, emit_request_metrics_for, endpoint_label, start_upstream_attempt};
+    use crate::http::pingora::{context::PingoraRequestCtx, metrics};
+
+    #[test]
+    fn a_scheduled_retry_without_a_peer_adds_no_attempt_or_outcome() {
+        let recorder = metrics::install_prometheus_recorder();
+        let mut ctx = PingoraRequestCtx {
+            metrics_cluster_shared: Some("scheduled_retry".into()),
+            ..PingoraRequestCtx::default()
+        };
+        start_upstream_attempt(&mut ctx);
+        ctx.retries = 1;
+        #[cfg(feature = "pingora")]
+        {
+            ctx.retried_attempts = 1;
+        }
+        emit_request_metrics_for(502, "GET", &ctx);
+        drop(ctx);
+
+        let scrape = recorder.render();
+        assert!(scrape.contains(r#"praxis_upstream_attempts_total{cluster="scheduled_retry",attempt="initial"} 1"#));
+        assert!(!scrape.contains(r#"praxis_upstream_attempts_total{cluster="scheduled_retry",attempt="retry"}"#));
+        assert!(!scrape.contains(r#"praxis_http_retried_requests_total{cluster="scheduled_retry""#));
+    }
+
+    #[test]
+    fn retry_outcomes_use_the_written_status_including_no_response() {
+        let recorder = metrics::install_prometheus_recorder();
+        for (cluster, written, class) in [("unwritten_retry", 0, "unknown"), ("rewritten_retry", 429, "4xx")] {
+            let ctx = PingoraRequestCtx {
+                metrics_cluster_shared: Some(cluster.into()),
+                started_attempts: 2,
+                upstream_response_status: Some(503),
+                ..PingoraRequestCtx::default()
+            };
+            emit_request_metrics_for(written, "GET", &ctx);
+            drop(ctx);
+
+            let outcome =
+                format!(r#"praxis_http_retried_requests_total{{cluster="{cluster}",status_class="{class}"}} 1"#);
+            assert!(
+                recorder.render().lines().any(|line| line == outcome),
+                "expected {outcome}"
+            );
+        }
+    }
+
+    #[cfg(feature = "pingora")]
+    #[test]
+    fn address_fallback_does_not_start_another_attempt() {
+        let mut ctx = PingoraRequestCtx::default();
+        start_upstream_attempt(&mut ctx);
+        start_upstream_attempt(&mut ctx);
+        assert_eq!(ctx.started_attempts, 1, "both dials belong to the first attempt");
+
+        ctx.retried_attempts = 1;
+        start_upstream_attempt(&mut ctx);
+        start_upstream_attempt(&mut ctx);
+        assert_eq!(ctx.started_attempts, 2, "only a new retry starts another attempt");
+        drop(ctx);
+    }
 
     /// An upstream dialing `address`.
     fn upstream(address: &str) -> Upstream {

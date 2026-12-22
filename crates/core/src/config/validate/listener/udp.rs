@@ -251,6 +251,10 @@ filter_chains:
         for (extra, expected) in [
             ("tcp_session_timeout_ms: 100", "has no UDP semantics"),
             ("http1_only: true", "has no UDP semantics"),
+            #[cfg(feature = "path-normalization")]
+            ("path_normalization: none", "'path_normalization' has no UDP semantics"),
+            #[cfg(feature = "path-normalization")]
+            ("escaped_slashes: keep", "'escaped_slashes' has no UDP semantics"),
             ("udp: {idle_timeout_ms: 0}", "nonzero"),
             ("udp: {max_sessions: 0}", "nonzero"),
             ("udp: {max_datagram_bytes: 65528}", "max_datagram_bytes exceeds"),

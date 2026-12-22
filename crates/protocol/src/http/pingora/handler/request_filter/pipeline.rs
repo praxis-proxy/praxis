@@ -440,6 +440,9 @@ pub(in crate::http) async fn run_pipeline(
     mut request: Request,
     ctx: &mut PingoraRequestCtx,
 ) -> Result<PipelineResult, FilterError> {
+    // A streaming child can keep the listener extensions until its body
+    // finishes. Attribution belongs to the outer request throughout the loan.
+    let cluster_not_contacted = ctx.extensions.get::<praxis_filter::ClusterNotContacted>().is_some();
     let baseline_request_body_mode = ctx.request_body_mode;
     let baseline_response_body_mode = ctx.response_body_mode;
     let (
@@ -620,13 +623,20 @@ pub(in crate::http) async fn run_pipeline(
     // routing authority from a previous request phase.
     ctx.pre_read_mutations = Vec::new();
     ctx.structured_metadata = structured_metadata;
-    ctx.metrics_cluster_shared = cluster.as_ref().map(|c| ::metrics::SharedString::from(Arc::clone(c)));
-    ctx.metrics_cluster.clone_from(&cluster);
 
-    // Templating runs here, at the single point where the route label is
-    // set, so the OTel `http.route` attribute read from the same field
-    // later cannot disagree with the metric.
-    ctx.metrics_route = templated_route(pipeline, ctx, metrics_route);
+    // A CONNECT dials its own destination. Keep the selected peer for
+    // cleanup below, but omit the route and cluster from metrics and spans.
+    if cluster_not_contacted {
+        ctx.extensions.insert(praxis_filter::ClusterNotContacted);
+        ctx.metrics_cluster_shared = None;
+        ctx.metrics_cluster = None;
+        ctx.metrics_route = None;
+    } else {
+        ctx.metrics_cluster_shared = cluster.as_ref().map(|c| ::metrics::SharedString::from(Arc::clone(c)));
+        ctx.metrics_cluster.clone_from(&cluster);
+        ctx.metrics_route = templated_route(pipeline, ctx, metrics_route);
+    }
+
     ctx.response_body_mode =
         clamp_body_mode_to_ceiling(response_body_mode, baseline_response_body_mode, pipeline.buffer_cap());
 
@@ -755,6 +765,38 @@ mod tests {
             result.extra_headers.is_empty(),
             "empty pipeline should produce no extra headers"
         );
+    }
+
+    #[tokio::test]
+    async fn connect_attribution_survives_a_streaming_child_extension_loan() {
+        let mut registry = FilterRegistry::with_builtins();
+        registry
+            .register(
+                "loan_extensions",
+                praxis_filter::FilterFactory::Http(Arc::new(|_| Ok(Box::new(LoanExtensions)))),
+            )
+            .unwrap();
+        let mut entries: Vec<praxis_filter::FilterEntry> = serde_yaml::from_str(
+            r#"
+- filter: router
+  routes: [{path_prefix: "/", cluster: app}]
+- filter: load_balancer
+  clusters: [{name: app, endpoints: ["127.0.0.1:8080"]}]
+- filter: loan_extensions
+"#,
+        )
+        .unwrap();
+        let pipeline = FilterPipeline::build(&mut entries, &registry).unwrap();
+        let mut ctx = make_ctx();
+        ctx.extensions.insert(praxis_filter::ClusterNotContacted);
+        let mut request = make_request();
+        request.method = Method::CONNECT;
+        request.uri = Uri::from_static("localhost:443");
+        drop(run_pipeline(&pipeline, request, &mut ctx).await.unwrap());
+        assert_eq!(ctx.cluster.as_deref(), Some("app"));
+        assert!(ctx.metrics_cluster_shared.is_none() && ctx.metrics_cluster.is_none());
+        assert!(ctx.metrics_route.is_none());
+        assert!(ctx.extensions.get::<praxis_filter::ClusterNotContacted>().is_some());
     }
 
     #[tokio::test]
@@ -1916,6 +1958,29 @@ mod tests {
             "phase is gated on a selected upstream"
         );
     }
+
+    /// Leave the listener without its extensions at request writeback,
+    /// as a streamed iterative-router response does while it holds the loan.
+    struct LoanExtensions;
+
+    #[async_trait::async_trait]
+    impl praxis_filter::HttpFilter for LoanExtensions {
+        fn name(&self) -> &'static str {
+            "loan_extensions"
+        }
+
+        async fn on_request(
+            &self,
+            ctx: &mut praxis_filter::HttpFilterContext<'_>,
+        ) -> Result<FilterAction, FilterError> {
+            let loan = std::mem::take(&mut ctx.extensions);
+            assert!(loan.get::<praxis_filter::ClusterNotContacted>().is_some());
+            Ok(FilterAction::TerminalResponse(Box::new(
+                praxis_filter::TerminalResponse::new(403),
+            )))
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Cancelled Phases and the Admission Lease
     // -------------------------------------------------------------------------

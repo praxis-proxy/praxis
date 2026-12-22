@@ -207,17 +207,20 @@ fn authority(request: &Request) -> Option<String> {
 
 /// Lowercased header map with duplicate field lines comma-joined (RFC 9110
 /// section 5.3), so a spoofed extra line cannot outrank the proxy's value.
-/// Values that are not text are skipped.
+///
+/// Every field line counts, as the upstream receives it. A value is read as
+/// UTF-8, and a byte sequence that is not UTF-8 becomes U+FFFD, so a header
+/// policy cannot read exactly is still present to it.
 pub(super) fn snapshot_headers(headers: &HeaderMap) -> HashMap<String, String> {
     let mut map: HashMap<String, String> = HashMap::new();
     for (name, value) in headers {
-        let Ok(text) = value.to_str() else { continue };
+        let text = String::from_utf8_lossy(value.as_bytes());
         map.entry(name.as_str().to_ascii_lowercase())
             .and_modify(|acc| {
                 acc.push_str(", ");
-                acc.push_str(text);
+                acc.push_str(&text);
             })
-            .or_insert_with(|| text.to_owned());
+            .or_insert_with(|| text.into_owned());
     }
     map
 }
@@ -296,6 +299,40 @@ mod tests {
             headers.get("x-praxis-tenant").map(String::as_str),
             Some("acme"),
             "a header a trusted filter set later is visible"
+        );
+    }
+
+    #[test]
+    fn header_values_that_are_not_visible_ascii_stay_visible() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "x-impersonate",
+            http::HeaderValue::from_bytes(b"\xffadmin").expect("obs-text value"),
+        );
+        headers.append("x-tenant", http::HeaderValue::from_static("a"));
+        headers.append(
+            "x-tenant",
+            http::HeaderValue::from_bytes(b"\x80b").expect("obs-text value"),
+        );
+        headers.insert(
+            "x-name",
+            http::HeaderValue::from_bytes("José".as_bytes()).expect("UTF-8 value"),
+        );
+        let snapshot = super::snapshot_headers(&headers);
+        assert_eq!(
+            snapshot.get("x-impersonate").map(String::as_str),
+            Some("\u{fffd}admin"),
+            "an undecodable value is present, its bad bytes replaced"
+        );
+        assert_eq!(
+            snapshot.get("x-tenant").map(String::as_str),
+            Some("a, \u{fffd}b"),
+            "every field line counts, readable or not"
+        );
+        assert_eq!(
+            snapshot.get("x-name").map(String::as_str),
+            Some("José"),
+            "a UTF-8 value reads as the text the upstream receives"
         );
     }
 

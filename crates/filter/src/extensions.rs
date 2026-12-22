@@ -46,6 +46,164 @@ pub struct ClientResponseHeadersCommitted;
 #[derive(Clone, Copy, Debug)]
 pub struct ResponseTrailersPending;
 
+/// Media type and framing of the original response head, before response filters can edit it.
+#[derive(Default)]
+pub(crate) struct InferenceResponseHead {
+    /// The media class the upstream declared. No value until the response phase runs.
+    #[cfg(feature = "policy-engine")]
+    media: Option<HeadMedia>,
+    /// Whether the upstream response was already complete before header edits.
+    #[cfg(feature = "policy-engine")]
+    ended: bool,
+    /// The listener is resuming the same nested stream, not a new response.
+    pub(crate) handoff: bool,
+}
+
+/// Media class of an original response head.
+#[cfg(feature = "policy-engine")]
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum HeadMedia {
+    /// Server-sent events.
+    EventStream,
+    /// Every Content-Type is binary audio, image or video.
+    Opaque,
+    /// Anything else, including no Content-Type.
+    Other,
+}
+
+#[cfg(feature = "policy-engine")]
+impl InferenceResponseHead {
+    /// Capture the original response when an inference filter requested it.
+    pub(crate) fn capture(ctx: &mut crate::HttpFilterContext<'_>) {
+        let Some(head) = ctx.extensions.get_mut::<Self>() else {
+            return;
+        };
+        if std::mem::take(&mut head.handoff) && head.media.is_some() {
+            return;
+        }
+        let ended = Self::original_ends_at_headers(ctx);
+        let media = ctx
+            .response_header
+            .as_ref()
+            .map(|response| Self::classify_media(&response.headers));
+        if let Some(original) = ctx.extensions.get_mut::<Self>() {
+            original.ended = ended;
+            original.media = media;
+        }
+    }
+
+    /// Use original framing when the pipeline has captured the response.
+    pub(crate) fn ends_at_headers(ctx: &crate::HttpFilterContext<'_>) -> bool {
+        ctx.extensions
+            .get::<Self>()
+            .filter(|head| head.media.is_some())
+            .map_or_else(|| Self::original_ends_at_headers(ctx), |head| head.ended)
+    }
+
+    /// Whether the final response is complete when its headers are delivered.
+    fn original_ends_at_headers(ctx: &crate::HttpFilterContext<'_>) -> bool {
+        let Some(response) = ctx.response_header.as_ref() else {
+            return false;
+        };
+        if response.status.is_informational() {
+            return false;
+        }
+        if ctx.upstream_head_ended_stream || crate::bodyless_response(response.status, &ctx.request.method) {
+            return true;
+        }
+        if response.headers.contains_key(http::header::TRANSFER_ENCODING) {
+            return false;
+        }
+        let mut values = response.headers.get_all(http::header::CONTENT_LENGTH).iter();
+        let Some(first) = values.next() else {
+            return false;
+        };
+        std::iter::once(first).chain(values).all(|value| {
+            value
+                .to_str()
+                .ok()
+                .is_some_and(|value| value.split(',').all(|part| part.trim() == "0"))
+        })
+    }
+
+    /// Use the original media type, or the current one when invoked directly.
+    pub(crate) fn is_event_stream(ctx: &crate::HttpFilterContext<'_>) -> bool {
+        Self::media(ctx) == HeadMedia::EventStream
+    }
+
+    /// Whether the original head declares only binary audio, image or video.
+    pub(crate) fn is_opaque_media(ctx: &crate::HttpFilterContext<'_>) -> bool {
+        Self::media(ctx) == HeadMedia::Opaque
+    }
+
+    /// The captured media class, or the current head's when invoked directly.
+    fn media(ctx: &crate::HttpFilterContext<'_>) -> HeadMedia {
+        ctx.extensions
+            .get::<Self>()
+            .and_then(|head| head.media)
+            .unwrap_or_else(|| {
+                ctx.response_header
+                    .as_ref()
+                    .map_or(HeadMedia::Other, |response| Self::classify_media(&response.headers))
+            })
+    }
+
+    /// Classify the declared media types of a response head.
+    fn classify_media(headers: &http::HeaderMap) -> HeadMedia {
+        if Self::headers_are_event_stream(headers) {
+            HeadMedia::EventStream
+        } else if Self::headers_are_opaque_media(headers) {
+            HeadMedia::Opaque
+        } else {
+            HeadMedia::Other
+        }
+    }
+
+    /// Whether every Content-Type is a well-formed audio, image or video type.
+    ///
+    /// XML and JSON structured suffixes, such as `image/svg+xml`, carry text
+    /// and are not opaque.
+    fn headers_are_opaque_media(headers: &http::HeaderMap) -> bool {
+        let token = |part: &str| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&byte))
+        };
+        let mut values = headers.get_all(http::header::CONTENT_TYPE).iter().peekable();
+        values.peek().is_some()
+            && values.all(|value| {
+                let Some((type_name, subtype)) = value
+                    .to_str()
+                    .ok()
+                    .and_then(|value| value.split(';').next())
+                    .and_then(|essence| essence.trim().split_once('/'))
+                else {
+                    return false;
+                };
+                let subtype = subtype.to_ascii_lowercase();
+                token(type_name)
+                    && token(&subtype)
+                    && ["audio", "image", "video"]
+                        .iter()
+                        .any(|opaque| type_name.eq_ignore_ascii_case(opaque))
+                    && !subtype.ends_with("+xml")
+                    && !subtype.ends_with("+json")
+            })
+    }
+
+    /// Whether the received headers declare the event stream media type.
+    fn headers_are_event_stream(headers: &http::HeaderMap) -> bool {
+        headers.get_all(http::header::CONTENT_TYPE).iter().any(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|value| value.split(';').next())
+                .is_some_and(|essence| essence.trim().eq_ignore_ascii_case("text/event-stream"))
+        })
+    }
+}
+
 /// Endpoint whose connected upstream exchange reached request forwarding.
 ///
 /// Published by an HTTP adapter after a successful connection and request-head
