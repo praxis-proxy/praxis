@@ -986,9 +986,26 @@ impl HttpFilterContext<'_> {
     /// [`cluster`]: Self::cluster
     #[cfg(feature = "fallback-cluster")]
     pub(crate) fn hold_failover(&mut self) -> Result<(), crate::Rejection> {
-        let Some(upstream) = &self.upstream else {
+        if self.upstream.is_none() {
             return Ok(());
-        };
+        }
+        self.hold_failover_in_body()
+    }
+
+    /// Keep a failed-over request on its backup after a request-body hook.
+    ///
+    /// Unlike [`hold_failover`], this also holds the cluster name once the
+    /// transport has taken [`upstream`] to dial it. The address is settled by
+    /// then, and a retry may have moved it to another of the backup's endpoints.
+    ///
+    /// # Errors
+    ///
+    /// Returns a 503 when the request was moved to another cluster or address.
+    ///
+    /// [`hold_failover`]: Self::hold_failover
+    /// [`upstream`]: Self::upstream
+    #[cfg(feature = "fallback-cluster")]
+    pub(crate) fn hold_failover_in_body(&mut self) -> Result<(), crate::Rejection> {
         let Some((origin, address)) = self
             .extensions
             .get::<crate::extensions::FailoverOrigin>()
@@ -996,7 +1013,10 @@ impl HttpFilterContext<'_> {
         else {
             return Ok(());
         };
-        let same_address = upstream.address == *address;
+        let same_address = self
+            .upstream
+            .as_ref()
+            .is_none_or(|upstream| upstream.address == *address);
         let cluster = self.cluster.as_deref();
         if same_address && cluster == Some(&origin.fallback) {
             return Ok(());

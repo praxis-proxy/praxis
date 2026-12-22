@@ -1268,13 +1268,6 @@ impl FilteredSubrequestExecutor {
                 if let FilterAction::Reject(rejection) = action {
                     return Ok(RawResponse::Rejected(rejection));
                 }
-                // Here the body hooks run after selection but before the dial.
-                #[cfg(feature = "fallback-cluster")]
-                if let Some(FilterAction::Reject(rejection)) =
-                    crate::pipeline::evaluate::refuse_moved_failover(&mut filter_ctx)
-                {
-                    return Ok(RawResponse::Rejected(rejection));
-                }
                 if self.accounting.exceeds_limit(&filter_ctx.extensions) {
                     return Ok(RawResponse::Rejected(Rejection::status(413)));
                 }

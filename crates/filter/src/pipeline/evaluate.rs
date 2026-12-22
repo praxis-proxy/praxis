@@ -286,13 +286,26 @@ fn branch_request_outcome(
 /// Refuse a failed-over request the last filter moved off its backup; see
 /// [`HttpFilterContext::hold_failover`].
 #[cfg(feature = "fallback-cluster")]
-pub(crate) fn refuse_moved_failover(ctx: &mut HttpFilterContext<'_>) -> Option<FilterAction> {
+pub(super) fn refuse_moved_failover(ctx: &mut HttpFilterContext<'_>) -> Option<FilterAction> {
     ctx.hold_failover().err().map(FilterAction::Reject)
 }
 
 /// Nothing to refuse: requests cannot fail over in this build.
 #[cfg(not(feature = "fallback-cluster"))]
 pub(super) const fn refuse_moved_failover(_ctx: &HttpFilterContext<'_>) -> Option<FilterAction> {
+    None
+}
+
+/// Refuse a failed-over request a body hook moved off its backup; see
+/// [`HttpFilterContext::hold_failover_in_body`].
+#[cfg(feature = "fallback-cluster")]
+pub(super) fn refuse_failover_moved_in_body(ctx: &mut HttpFilterContext<'_>) -> Option<FilterAction> {
+    ctx.hold_failover_in_body().err().map(FilterAction::Reject)
+}
+
+/// Nothing to refuse: requests cannot fail over in this build.
+#[cfg(not(feature = "fallback-cluster"))]
+pub(super) const fn refuse_failover_moved_in_body(_ctx: &HttpFilterContext<'_>) -> Option<FilterAction> {
     None
 }
 

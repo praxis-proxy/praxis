@@ -638,6 +638,9 @@ impl FilterPipeline {
                 },
                 BodyFilterOutcome::Rejected(r) => return Ok(FilterAction::Reject(r)),
             }
+            if let Some(refusal) = super::evaluate::refuse_failover_moved_in_body(ctx) {
+                return Ok(refusal);
+            }
         }
         if !request_phase_tracked {
             self.ensure_matching_trace_context(ctx);

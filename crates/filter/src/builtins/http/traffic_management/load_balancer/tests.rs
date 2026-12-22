@@ -855,6 +855,37 @@ async fn failover_reentering_the_same_route_keeps_the_backup_base_path() {
     }
 }
 
+#[cfg(feature = "fallback-cluster")]
+#[tokio::test]
+async fn a_later_balancer_does_not_replace_the_backup_settings_after_failover() {
+    let backup = |base_path: &str, provider: &str| {
+        let mut cluster = cluster_with_application("spare", &["127.0.0.1:9090"], None, Some(provider));
+        cluster.http.base_path = Some(Arc::from(base_path));
+        cluster
+    };
+    let mut first = LoadBalancerFilter::new(&[test_cluster("web", &["127.0.0.1:8080"]), backup("/first", "one")]);
+    first.clusters.get_mut("web").unwrap().fallback_cluster = Some(Arc::from("spare"));
+    let later = LoadBalancerFilter::new(&[backup("/later", "two")]);
+    let registry = health_registry("web", &["127.0.0.1:8080"], &[0]);
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    for (routed, base_path, provider) in [("web", "/first", "one"), ("spare", "/later", "two")] {
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.cluster = Some(Arc::from(routed));
+        ctx.health_registry = Some(&registry);
+        for lb in [&first, &later] {
+            assert!(matches!(lb.on_request(&mut ctx).await.unwrap(), FilterAction::Continue));
+        }
+        assert_eq!(
+            ctx.selected_application_provider(),
+            Some(provider),
+            "routed to {routed}"
+        );
+        let upstream = ctx.upstream.as_ref().unwrap();
+        assert_eq!(upstream.address.as_ref(), "127.0.0.1:9090");
+        assert_eq!(upstream.base_path.as_deref(), Some(base_path), "routed to {routed}");
+    }
+}
+
 #[tokio::test]
 async fn failover_rechecks_health_on_each_request() {
     let mut lb = LoadBalancerFilter::new(&[

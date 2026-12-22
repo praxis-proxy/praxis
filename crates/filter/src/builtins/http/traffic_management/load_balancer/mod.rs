@@ -300,9 +300,15 @@ impl LoadBalancerFilter {
     /// admitted against its `max_connections` ceiling like any other
     /// request to it. When no routed cluster of this filter's answers for
     /// the request there is no ceiling to charge and no metadata to
-    /// publish, and it passes through untouched.
+    /// publish, and it passes through untouched. So does a request an earlier
+    /// balancer failed over: that balancer applied the backup's settings, and
+    /// this one may declare others under the same name.
     fn preset_upstream(&self, ctx: &mut HttpFilterContext<'_>) -> FilterAction {
         debug!("upstream already set, skipping LB selection");
+        #[cfg(feature = "fallback-cluster")]
+        if serves_failover(ctx) {
+            return FilterAction::Continue;
+        }
         let Some((cluster, entry)) = ctx
             .cluster
             .as_deref()
@@ -429,6 +435,17 @@ fn admit_preset(cluster: &Arc<str>, entry: &ClusterEntry, ctx: &mut HttpFilterCo
         .insert("lb.admitted", "true")
         .unwrap_or_else(FilterMetadata::log_loss);
     None
+}
+
+/// Whether the request's upstream is the backup endpoint a load balancer
+/// selected when it failed the request over.
+#[cfg(feature = "fallback-cluster")]
+fn serves_failover(ctx: &HttpFilterContext<'_>) -> bool {
+    let chosen = ctx
+        .extensions
+        .get::<FailoverOrigin>()
+        .and_then(|origin| origin.address.as_ref());
+    chosen.is_some() && chosen == ctx.upstream.as_ref().map(|upstream| &upstream.address)
 }
 
 /// Bindings for clusters that configure a strategy which consumes the ramp.
