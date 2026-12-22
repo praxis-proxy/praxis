@@ -2992,14 +2992,24 @@ impl PolicyFilter {
     /// whatever usage the response carried. Does nothing unless a report is
     /// owed.
     ///
-    /// Under `read_only`, usage comes from the scan armed in
-    /// [`Self::arm_llm_output_report`], fed from every chunk this filter saw
-    /// (see [`Self::feed_usage_scan`]); no `ParsedLlmResponse` exists, since
-    /// the body is never buffered, so this always returns `None` on that
-    /// path. Under `read_write`, only a body still in `StreamBuffer` mode is
-    /// the whole response: once any filter released the buffer, the body is
-    /// just the last chunk and its usage would be a guess, so the report
-    /// goes without tokens and nothing is parsed. Returns the parse so
+    /// The decision keys on the live `ctx.response_body_mode`, not
+    /// `body_access`: a neighbor filter can force `StreamBuffer` for the
+    /// whole response direction even when this filter only declared
+    /// `Stream` for `read_only` (see `compute_body_capabilities`), and at
+    /// that point `body` is the complete document, not an increment.
+    ///
+    /// A `Stream` body at end of stream reads usage from the scan armed in
+    /// [`Self::arm_llm_output_report`] and fed from every chunk this filter
+    /// saw (see [`Self::feed_usage_scan`]); no `ParsedLlmResponse` exists on
+    /// that path, so this always returns `None`. A `StreamBuffer` body is
+    /// the whole response, whether from this filter's own `read_write` or a
+    /// neighbor forcing it under `read_only`: `body` is parsed whole and any
+    /// armed scan is left unconsumed, since it would otherwise double-count
+    /// bytes already seen by the scan path. A body released mid-stream back
+    /// to `Stream` falls to the scan path with whatever it already
+    /// accumulated; under `read_write` that scan never existed, so the
+    /// report goes without tokens, matching the pre-release guess it would
+    /// otherwise have to make from just the last chunk. Returns the parse so
     /// response policy reads the same one.
     ///
     /// Boxed here so `on_response_body`, already near the stack-frame limit,
@@ -3013,7 +3023,7 @@ impl PolicyFilter {
             if !state(ctx).is_some_and(|state| state.limits.llm_output.is_due()) {
                 return None;
             }
-            if matches!(self.cfg.body_access, BodyAccessMode::ReadOnly) {
+            if matches!(ctx.response_body_mode, BodyMode::Stream) {
                 let tokens = Self::take_usage_scan_tokens(ctx);
                 let completion = tokens.map(|tokens| CompletionExtension {
                     tokens: Some(tokens),
@@ -3022,8 +3032,7 @@ impl PolicyFilter {
                 self.report_llm_output(ctx, completion).await;
                 return None;
             }
-            let parsed = matches!(ctx.response_body_mode, BodyMode::StreamBuffer { .. })
-                .then(|| ParsedLlmResponse::parse(&body.cloned().unwrap_or_default()));
+            let parsed = Some(ParsedLlmResponse::parse(&body.cloned().unwrap_or_default()));
             self.report_llm_output(ctx, parsed.as_ref().map(ParsedLlmResponse::completion))
                 .await;
             parsed
@@ -3033,6 +3042,11 @@ impl PolicyFilter {
     /// Feed one response-body chunk to the armed `ratelimit.llm_output`
     /// usage scan, under `read_only`. A no-op when no report is owed, since
     /// [`Self::arm_llm_output_report`] only arms the scan then.
+    ///
+    /// Callers must skip the call whose `body` is the whole buffered
+    /// document rather than an increment — see
+    /// [`Self::report_llm_output_at_end_of_stream`] — or the scan sees the
+    /// same bytes twice.
     fn feed_usage_scan(ctx: &mut HttpFilterContext<'_>, body: Option<&Bytes>) {
         let Some(scan) = state_mut(ctx).limits.llm_output_usage_scan.as_mut() else {
             return;
@@ -4590,9 +4604,14 @@ impl HttpFilter for PolicyFilter {
         {
             return Ok(FilterAction::Release);
         }
-        // `read_write` parses the buffered body in one pass at end of stream
-        // instead; under `read_only`, this is a no-op unless a report is owed.
-        if matches!(self.cfg.body_access, BodyAccessMode::ReadOnly) {
+        // A no-op unless a report is owed and armed the scan. Skip only the
+        // end-of-stream call while still in `StreamBuffer`: that `body` is
+        // the whole accumulated document, already covered by the full parse
+        // in `report_llm_output_at_end_of_stream`, not a new increment. Any
+        // earlier call, buffering or not, carries just its own chunk (see
+        // `accumulate_stream_buffer`), so it is always safe to feed.
+        let still_buffering_at_eos = end_of_stream && matches!(ctx.response_body_mode, BodyMode::StreamBuffer { .. });
+        if !still_buffering_at_eos {
             Self::feed_usage_scan(ctx, body.as_ref());
         }
         if !end_of_stream {
