@@ -213,7 +213,7 @@ impl JsonFieldScan {
             Phase::BeforeRoot => Self::step_before_root(byte),
             Phase::BeforeKey => Self::step_before_key(byte),
             Phase::InKey { escaped, name } => Self::step_in_key(byte, escaped, name),
-            Phase::AfterKey { name } => Self::step_after_key(byte, name),
+            Phase::AfterKey { name } => self.step_after_key(byte, name),
             Phase::BeforeValue { name } => self.step_before_value(byte, &name),
             Phase::InValue { scan, capture } => self.step_in_value(byte, scan, capture),
             Phase::AfterValue => Self::after_value(byte),
@@ -276,10 +276,19 @@ impl JsonFieldScan {
     }
 
     /// Advance from [`Phase::AfterKey`].
-    fn step_after_key(byte: u8, name: Bytes) -> Phase {
+    fn step_after_key(&mut self, byte: u8, name: Bytes) -> Phase {
         if is_json_whitespace(byte) {
             Phase::AfterKey { name }
         } else if byte == b':' {
+            // A later occurrence of a watched key always decides the
+            // outcome: drop whatever an earlier occurrence resolved the
+            // moment the colon is accepted -- before the replacement value
+            // is attempted at all -- so a malformed, oversized, or
+            // truncated later value ends up unresolved rather than quietly
+            // falling back to the earlier one.
+            if let Some(key) = self.match_candidate(&name) {
+                self.resolved.remove(key);
+            }
             Phase::BeforeValue { name }
         } else {
             Phase::Failed
@@ -287,22 +296,18 @@ impl JsonFieldScan {
     }
 
     /// Advance from [`Phase::BeforeValue`].
-    fn step_before_value(&mut self, byte: u8, name: &Bytes) -> Phase {
+    fn step_before_value(&self, byte: u8, name: &Bytes) -> Phase {
         if is_json_whitespace(byte) {
             return Phase::BeforeValue { name: name.clone() };
         }
         let Some(scan) = ValueScan::start(byte) else {
             return Phase::Failed;
         };
-        let mut capture = self.match_candidate(name).map(|key| (key, BytesMut::new()));
-        if let Some((key, buf)) = capture.as_mut() {
-            // A later occurrence of a watched key always decides the
-            // outcome: drop whatever an earlier occurrence resolved now, so
-            // a malformed or oversized later value ends up unresolved
-            // rather than quietly falling back to the earlier one.
-            self.resolved.remove(key);
+        let capture = self.match_candidate(name).map(|key| {
+            let mut buf = BytesMut::new();
             buf.extend_from_slice(&[byte]);
-        }
+            (key, buf)
+        });
         Phase::InValue { scan, capture }
     }
 
@@ -652,6 +657,26 @@ mod tests {
         assert!(
             !resolved.contains_key("usage"),
             "the last occurrence decides the outcome, even when it fails to resolve"
+        );
+    }
+
+    #[test]
+    fn duplicate_key_whose_last_occurrence_is_malformed_does_not_fall_back_to_the_earlier_value() {
+        let resolved = scan_whole(USAGE, br#"{"usage":{"a":1},"usage":,}"#);
+        assert!(
+            !resolved.contains_key("usage"),
+            "a malformed later occurrence must leave the key unresolved, not fall back to the \
+             earlier value"
+        );
+    }
+
+    #[test]
+    fn duplicate_key_whose_last_occurrence_is_truncated_does_not_fall_back_to_the_earlier_value() {
+        let resolved = scan_whole(USAGE, br#"{"usage":{"a":1},"usage":"#);
+        assert!(
+            !resolved.contains_key("usage"),
+            "a later occurrence truncated before its value must leave the key unresolved, not \
+             fall back to the earlier value"
         );
     }
 
