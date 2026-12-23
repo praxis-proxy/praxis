@@ -94,6 +94,8 @@ mod json_body_field;
 mod json_rpc;
 mod kv_admin;
 mod metric_labels;
+#[cfg(feature = "path-normalization")]
+mod path_normalization;
 mod path_rewrite;
 mod payload_processing;
 mod payload_transport;

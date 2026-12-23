@@ -141,14 +141,16 @@ mod managed {
             .insert(0, serde_yaml::from_str("filter: managed_echo")?);
         let proxy = start_proxy_with_registry(&config, &registry_with("managed_echo", || Box::new(Echo)));
 
-        let (mut socket, _) = connect_async(format!("ws://{}//%65cho", proxy.addr())).await?;
-        socket.send(Message::text("hello")).await?;
-        assert_eq!(
-            socket.next().await.ok_or("the socket closed before echoing")??,
-            Message::text("hello"),
-            "//%65cho reaches the claimant reserving /echo"
-        );
-        socket.close(None).await?;
+        for spelling in ["//echo", "/%65cho", "/./%65ch%6F", "//%65cho"] {
+            let (mut socket, _) = connect_async(format!("ws://{}{spelling}", proxy.addr())).await?;
+            socket.send(Message::text("hello")).await?;
+            assert_eq!(
+                socket.next().await.ok_or("the socket closed before echoing")??,
+                Message::text("hello"),
+                "{spelling} reaches the claimant reserving /echo"
+            );
+            socket.close(None).await?;
+        }
         Ok(())
     }
 
