@@ -45,7 +45,7 @@ RUN --mount=type=cache,id=praxis-registry,target=/usr/local/cargo/registry,shari
 # Stage 2: Runtime
 # ------------------------------------------------------------------------------
 
-FROM alpine:3.24
+FROM alpine:3.25
 
 LABEL org.opencontainers.image.source="https://github.com/praxis-proxy/praxis" \
     org.opencontainers.image.description="Praxis proxy server" \
