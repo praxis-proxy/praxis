@@ -100,6 +100,19 @@ fn completion(content_len: usize) -> bytes::Bytes {
     ))
 }
 
+/// An embeddings response whose `usage` reports 60 tokens, with `dimensions`
+/// floats per vector: structured content, where the scan skips containers and
+/// numbers rather than one long string.
+fn embeddings(dimensions: usize) -> bytes::Bytes {
+    let vector = (0..dimensions)
+        .map(|index| format!("-0.{:08}", index.wrapping_mul(7_919) % 100_000_000))
+        .collect::<Vec<_>>()
+        .join(",");
+    bytes::Bytes::from(format!(
+        r#"{{"object":"list","data":[{{"object":"embedding","index":0,"embedding":[{vector}]}}],"model":"m1","usage":{{"prompt_tokens":10,"completion_tokens":50,"total_tokens":60}}}}"#
+    ))
+}
+
 /// `body` split into `count` chunks of equal size (the last one shorter).
 fn split_chunks(body: &bytes::Bytes, count: usize) -> Vec<bytes::Bytes> {
     let size = body.len().div_ceil(count);
@@ -120,7 +133,11 @@ fn bench_usage_scan(c: &mut Criterion) {
         ("tokens_read_only", TOKEN_LIMITER, "read_only"),
         ("tokens_read_write", TOKEN_LIMITER, "read_write"),
     ];
-    let bodies = [("small", completion(8)), ("large", completion(65_400))];
+    let bodies = [
+        ("small", completion(8)),
+        ("large", completion(65_400)),
+        ("embeddings", embeddings(5_400)),
+    ];
     let chunkings = [("1_chunk", 1_usize), ("16_chunks", 16_usize)];
 
     for (case, policy, body_access) in cases {
