@@ -466,7 +466,7 @@ fn validate_filter_rule_paths(
             filter,
             &selector.key,
             &selector.path,
-            selector.prefix,
+            selector.matcher,
         )?;
     }
     Ok(())

@@ -48,8 +48,9 @@ pub struct RequestPathSelector {
     /// The configured path.
     pub path: String,
 
-    /// Whether the path is a segment prefix rather than an exact path.
-    pub prefix: bool,
+    /// How the path matches: exactly, or as a segment prefix with or without
+    /// an exact form alongside it.
+    pub matcher: praxis_core::config::PathSelectorMatch,
 }
 
 // -----------------------------------------------------------------------------

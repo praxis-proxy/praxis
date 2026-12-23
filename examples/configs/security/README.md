@@ -12,9 +12,11 @@ before they reach upstream services.
 - Apply per-model guardrails to AI inference endpoints
 - Restrict which destinations `HTTP_PROXY` and `HTTPS_PROXY` clients can reach
   through a forward proxy (requires the `forward-proxy` build feature)
-- Give each request path one spelling before routing and filtering, so no
-  rule can be bypassed with another spelling (requires the
-  `path-normalization` build feature)
+- Give each request path one spelling before routing and filtering, so a
+  rule written for a path also covers its `//`, `/./` and percent-encoded
+  spellings (requires the `path-normalization` build feature). Case is kept,
+  so an upstream that folds case can still disagree with a rule; see the
+  [path-gating limits].
 
 ## Key Filters
 
@@ -55,3 +57,5 @@ The category also holds `basic_auth`, `csrf`, `ip_acl`, `credential_injection`,
 - [Security Hardening](../../../docs/operating/security-hardening.md)
 - [Guardrails Filter](../../../docs/filters/http/security/guardrails.md)
 - [Policy Integration](../../../docs/filters/http/security/policy.md)
+
+[path-gating limits]: ../../../docs/operating/security-hardening.md#network-controls

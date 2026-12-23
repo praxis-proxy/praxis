@@ -43,7 +43,7 @@ impl FilterPipeline {
                 let selector = RequestPathSelector {
                     key: "managed WebSocket path".to_owned(),
                     path: path.clone(),
-                    prefix: false,
+                    matcher: praxis_core::config::PathSelectorMatch::Exact,
                 };
                 selectors.push((filter.name(), selector));
             }
@@ -103,7 +103,7 @@ mod tests {
         let expected = RequestPathSelector {
             key: "managed WebSocket path".to_owned(),
             path: "/ws".to_owned(),
-            prefix: false,
+            matcher: praxis_core::config::PathSelectorMatch::Exact,
         };
         assert_eq!(pipeline.request_path_selectors(), vec![("reserving", expected)]);
     }
@@ -159,7 +159,7 @@ mod tests {
         RequestPathSelector {
             key: "routes[0].prefix".to_owned(),
             path: path.to_owned(),
-            prefix: true,
+            matcher: praxis_core::config::PathSelectorMatch::Prefix,
         }
     }
 

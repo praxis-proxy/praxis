@@ -116,7 +116,7 @@ cluster-grpc = ["chain-binding", "praxis-core/duplex-egress", "dep:http-body", "
 # The `HttpFilter::request_path_selectors` hook and its pipeline collector,
 # which the server checks against `path_normalization: canonical` listeners.
 # Off by default; experimental.
-path-normalization = []
+path-normalization = ["praxis-core/path-normalization"]
 
 # The `peer_identity_trust` filter (mTLS peer-identity authorization). Off by
 # default; experimental. Grouped with the server's `spiffe` feature.

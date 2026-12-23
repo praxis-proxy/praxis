@@ -558,7 +558,7 @@ fn check_filter_rule_paths(listener: &Listener, pipeline: &FilterPipeline) {
             filter,
             &selector.key,
             &selector.path,
-            selector.prefix,
+            selector.matcher,
         )
         .unwrap_or_else(|err| panic!("{err}"));
     }

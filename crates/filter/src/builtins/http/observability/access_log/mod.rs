@@ -1878,7 +1878,7 @@ impl HttpFilter for AccessLogFilter {
             .map(|(idx, path)| crate::RequestPathSelector {
                 key: format!("conditions.paths[{idx}]"),
                 path: path.clone(),
-                prefix: true,
+                matcher: praxis_core::config::PathSelectorMatch::PrefixOnly,
             })
             .collect()
     }

@@ -2189,17 +2189,28 @@ fn run_sink_writer_flushes_queue_then_exits_on_shutdown_flag() {
 #[cfg(feature = "path-normalization")]
 #[test]
 fn reports_condition_paths_as_request_path_selectors() {
+    use praxis_core::config::PathSelectorMatch;
+
     let yaml: serde_yaml::Value = serde_yaml::from_str("conditions:\n  paths: [\"/api\", \"/%61dmin\"]").unwrap();
     let selectors = test_filter(&yaml).request_path_selectors();
     let found: Vec<_> = selectors
         .into_iter()
-        .map(|selector| (selector.key, selector.path, selector.prefix))
+        .map(|selector| (selector.key, selector.path, selector.matcher))
         .collect();
     assert_eq!(
         found,
         [
-            ("conditions.paths[0]".to_owned(), "/api".to_owned(), true),
-            ("conditions.paths[1]".to_owned(), "/%61dmin".to_owned(), true),
-        ]
+            (
+                "conditions.paths[0]".to_owned(),
+                "/api".to_owned(),
+                PathSelectorMatch::PrefixOnly
+            ),
+            (
+                "conditions.paths[1]".to_owned(),
+                "/%61dmin".to_owned(),
+                PathSelectorMatch::PrefixOnly
+            ),
+        ],
+        "a conditions.paths entry is a prefix with no exact form"
     );
 }

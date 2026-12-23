@@ -74,9 +74,10 @@ pub(super) fn validate_canonical_rule_paths(
 /// request path, when the canonical listener would never deliver it.
 ///
 /// For selectors read from a built filter rather than the chain config, such
-/// as managed-WebSocket reservations and policy `http:` routes. `key` names the
-/// selector within the filter. A listener that is not canonical accepts any
-/// path.
+/// as managed-WebSocket reservations, policy `http:` routes and `access_log`
+/// condition paths. `key` names the selector within the filter and `matcher`
+/// says how it matches, which shapes the suggested fix. A listener that is
+/// not canonical accepts any path.
 ///
 /// # Errors
 ///
@@ -87,7 +88,7 @@ pub fn validate_filter_rule_path(
     filter: &str,
     key: &str,
     path: &str,
-    prefix: bool,
+    matcher: PathSelectorMatch,
 ) -> Result<(), ProxyError> {
     let Some(paths) = listener.canonical_paths() else {
         return Ok(());
@@ -96,7 +97,7 @@ pub fn validate_filter_rule_path(
         source: RuleSource::Filter(filter.to_owned()),
         key: key.to_owned(),
         path: path.to_owned(),
-        matcher: if prefix { Matcher::Prefix } else { Matcher::Exact },
+        matcher,
         routed: false,
     };
     check_path(listener, paths, &rule)
@@ -170,7 +171,7 @@ struct RulePath {
     path: String,
 
     /// How the rule matches the path.
-    matcher: Matcher,
+    matcher: PathSelectorMatch,
 
     /// Whether the rule is a router rule, which matches a rewritten path
     /// when one is set.
@@ -195,21 +196,24 @@ impl fmt::Display for RuleSource {
     }
 }
 
-/// How a rule path matches the request path.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Matcher {
-    /// An exact `path`.
+/// How a path selector matches the request path, which decides the spelling
+/// a refused selector is told to use instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathSelectorMatch {
+    /// An exact path.
     Exact,
 
-    /// A `path_prefix` on a rule that also takes an exact `path`.
+    /// A segment prefix on a rule that also takes an exact `path`, such as a
+    /// `router` route's `path_prefix`.
     Prefix,
 
-    /// A `path_prefix` on a rule that takes no exact `path`, such as a
-    /// `head_classifier` rule.
+    /// A segment prefix on a rule that takes no exact path, such as a
+    /// `head_classifier` rule's `path_prefix` or an `access_log`
+    /// `conditions.paths` entry.
     PrefixOnly,
 }
 
-impl Matcher {
+impl PathSelectorMatch {
     /// The matcher for `key` on a rule whose path keys are `path_keys`.
     fn for_key(key: &str, path_keys: &[&str]) -> Self {
         match (key == "path_prefix", path_keys.contains(&"path")) {
@@ -224,7 +228,7 @@ impl RulePath {
     /// Whether the rule is a catch-all prefix (`""` or `/`), which no
     /// spelling of a path can escape.
     fn matches_everything(&self) -> bool {
-        self.matcher != Matcher::Exact && self.path.strip_suffix('/').unwrap_or(&self.path).is_empty()
+        self.matcher != PathSelectorMatch::Exact && self.path.strip_suffix('/').unwrap_or(&self.path).is_empty()
     }
 }
 
@@ -327,7 +331,7 @@ fn rule_list_paths(chain: &str, at: &str, entry: &FilterEntry, found: &mut Colle
                         source: RuleSource::Chain(chain.to_owned()),
                         key: format!("{at}.{list_key}[{idx}].{key}"),
                         path: path.to_owned(),
-                        matcher: Matcher::for_key(key, path_keys),
+                        matcher: PathSelectorMatch::for_key(key, path_keys),
                         routed: filter_type == "router",
                     });
                 }
@@ -350,7 +354,7 @@ fn condition_paths(chain: &str, at: &str, conditions: &[Condition], found: &mut 
                     source: RuleSource::Chain(chain.to_owned()),
                     key: format!("{at}[{idx}].{kind}.{key}"),
                     path: path.clone(),
-                    matcher: Matcher::for_key(key, &["path", "path_prefix"]),
+                    matcher: PathSelectorMatch::for_key(key, &["path", "path_prefix"]),
                     routed: false,
                 });
             }
@@ -393,17 +397,33 @@ fn check_path(listener: &Listener, paths: CanonicalPaths, rule: &RulePath) -> Re
 fn replacement(rule: &RulePath, canonical: &str) -> String {
     let matched = rule.path.strip_suffix('/').unwrap_or(&rule.path);
     match canonicalize_path(matched, EscapedSlashes::Keep) {
-        Ok(base) if rule.matcher != Matcher::Exact && base.ends_with('/') && base != "/" => {
+        Ok(base) if rule.matcher != PathSelectorMatch::Exact && base.ends_with('/') && base != "/" => {
             let base = base.replace('\'', "''");
             let subtree = base.strip_suffix('/').filter(|rest| !rest.is_empty()).unwrap_or("/");
-            let alternatives = if rule.matcher == Matcher::Prefix {
-                format!("use path: '{base}' for that path alone, or path_prefix: '{subtree}' for everything under it")
-            } else {
-                format!("this rule takes no exact path; path_prefix: '{subtree}' matches everything under it")
-            };
-            format!("no path_prefix matches the same requests once paths are canonical; {alternatives}")
+            if rule.matcher == PathSelectorMatch::Prefix {
+                return format!(
+                    "no path_prefix matches the same requests once paths are canonical; use path: '{base}' for that \
+                     path alone, or path_prefix: '{subtree}' for everything under it"
+                );
+            }
+            let (field, spelling) = prefix_only_spelling(&rule.key, subtree);
+            format!(
+                "no {field} matches the same requests once paths are canonical; this rule takes no exact path; \
+                 {spelling} matches everything under it"
+            )
         },
         Ok(_) | Err(_) => format!("use '{}' instead", canonical.replace('\'', "''")),
+    }
+}
+
+/// The field a prefix-only selector at `key` is written under, and `subtree`
+/// spelled as that field takes it: `path_prefix: '/a'` for a scalar key, or
+/// `paths: ['/a']` for an entry of a list such as `conditions.paths[0]`.
+fn prefix_only_spelling(key: &str, subtree: &str) -> (String, String) {
+    let field = key.rsplit('.').next().unwrap_or(key);
+    match field.split_once('[') {
+        Some((list, _)) => (format!("{list} entry"), format!("{list}: ['{subtree}']")),
+        None => (field.to_owned(), format!("{field}: '{subtree}'")),
     }
 }
 
@@ -451,7 +471,7 @@ fn fix(rule: &RulePath, paths: CanonicalPaths, err: PathCanonError) -> String {
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
 #[allow(clippy::expect_used, reason = "tests use expect for brevity")]
 mod tests {
-    use super::validate_filter_rule_path;
+    use super::{PathSelectorMatch, validate_filter_rule_path};
     use crate::config::{Config, Listener};
 
     #[test]
@@ -829,9 +849,15 @@ mod tests {
         let canonical: Listener =
             serde_yaml::from_str("name: gw\naddress: \"0.0.0.0:8080\"\npath_normalization: canonical\n")
                 .expect("the listener parses");
-        let err = validate_filter_rule_path(&canonical, "policy", "routes[0].http.path_prefix", "/admin;x", true)
-            .expect_err("a ; can never match under reject")
-            .to_string();
+        let err = validate_filter_rule_path(
+            &canonical,
+            "policy",
+            "routes[0].http.path_prefix",
+            "/admin;x",
+            PathSelectorMatch::Prefix,
+        )
+        .expect_err("a ; can never match under reject")
+        .to_string();
         assert!(
             err.contains("set 'path_parameters: keep' on the listener to accept it"),
             "the hint names the setting: {err}"
@@ -871,17 +897,18 @@ mod tests {
             serde_yaml::from_str("name: gw\naddress: \"0.0.0.0:8080\"\npath_normalization: canonical\n")
                 .expect("the listener parses");
         let plain = Listener::new("plain", "0.0.0.0:8081");
+        let (exact, prefix) = (PathSelectorMatch::Exact, PathSelectorMatch::Prefix);
 
-        let err = validate_filter_rule_path(&canonical, "policy", "routes[0].http.path_prefix", "/%61dmin", true)
+        let err = validate_filter_rule_path(&canonical, "policy", "routes[0].http.path_prefix", "/%61dmin", prefix)
             .expect_err("the path is not canonical")
             .to_string();
         assert!(
             err.contains("listener 'gw', filter 'policy', routes[0].http.path_prefix: rule path '/%61dmin' is not canonical; use '/admin' instead"),
             "error names listener, filter, key and fix: {err}"
         );
-        validate_filter_rule_path(&canonical, "policy", "routes[0].http.path", "/admin", false)
+        validate_filter_rule_path(&canonical, "policy", "routes[0].http.path", "/admin", exact)
             .expect("a canonical path passes");
-        validate_filter_rule_path(&plain, "policy", "routes[0].http.path", "/%61dmin", false)
+        validate_filter_rule_path(&plain, "policy", "routes[0].http.path", "/%61dmin", exact)
             .expect("a listener that is not canonical checks nothing");
     }
 
@@ -891,12 +918,42 @@ mod tests {
             serde_yaml::from_str("name: gw\naddress: \"0.0.0.0:8080\"\npath_normalization: canonical\n")
                 .expect("the listener parses");
 
-        let err = validate_filter_rule_path(&canonical, "ws", "managed WebSocket path", "/a%2fb", false)
-            .expect_err("the path is not canonical")
-            .to_string();
+        let err = validate_filter_rule_path(
+            &canonical,
+            "ws",
+            "managed WebSocket path",
+            "/a%2fb",
+            PathSelectorMatch::Exact,
+        )
+        .expect_err("the path is not canonical")
+        .to_string();
         assert!(
             err.contains("set 'escaped_slashes: keep' on the listener; use '/a%2Fb' instead"),
             "an escaped slash points at the listener setting: {err}"
+        );
+    }
+
+    #[test]
+    fn a_prefix_list_entry_is_told_to_use_a_list_entry() {
+        let canonical: Listener =
+            serde_yaml::from_str("name: gw\naddress: \"0.0.0.0:8080\"\npath_normalization: canonical\n")
+                .expect("the listener parses");
+        let selector = ("access_log", "conditions.paths[0]", "/assets//");
+
+        let err = validate_filter_rule_path(
+            &canonical,
+            selector.0,
+            selector.1,
+            selector.2,
+            PathSelectorMatch::PrefixOnly,
+        )
+        .expect_err("the path is not canonical")
+        .to_string();
+        let hint = "no paths entry matches the same requests once paths are canonical; this rule takes no exact path; \
+                    paths: ['/assets'] matches everything under it";
+        assert!(
+            err.contains(hint) && !err.contains("path_prefix") && !err.contains("path: '"),
+            "an access_log entry is offered a paths entry, not keys it does not take: {err}"
         );
     }
 
