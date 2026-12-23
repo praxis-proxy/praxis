@@ -25,7 +25,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
-    uses: praxis-proxy/conventions/.github/workflows/pr-conventions.yaml@fa1891ab2ca358a3461345df6405fea451517ef5 # conventions PR #84
+    uses: praxis-proxy/conventions/.github/workflows/pr-conventions.yaml@88346959aaa964f424d867f7d232f2d08ce6483c # conventions PR #84
     with:
       max-additions: 500
       commit-subject-pattern: '^(build|chore|ci|docs|feat|fix|perf|refactor|test)(\(.+\))?!?: .{1,72}$'
