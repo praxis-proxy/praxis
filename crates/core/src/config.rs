@@ -36,6 +36,7 @@ mod parse;
 mod redaction;
 mod route;
 pub mod runtime;
+mod services;
 mod telemetry;
 mod udp;
 mod validate;
@@ -78,6 +79,7 @@ pub use praxis_tls::{CachedClusterTls, ClusterTls};
 pub use redaction::{is_credential_header_name, redact_condition_headers, redact_response_condition_headers};
 pub use route::{PathMatch, Route};
 pub use runtime::{DEFAULT_SUBREQUEST_POOL_SIZE, RuntimeConfig};
+pub use services::{ReadinessImpact, ServiceDuration, ServiceInstanceConfig, ServicePolicyConfig, ServicesConfig};
 #[cfg(feature = "otel")]
 pub(crate) use telemetry::OTLP_PROTOCOL_ENV_VAR;
 pub use telemetry::TelemetryConfig;
@@ -155,6 +157,14 @@ pub struct Config {
     /// Runtime configuration knobs.
     #[serde(default)]
     pub runtime: RuntimeConfig,
+
+    /// Long-lived resources shared by filters and pipeline extensions.
+    ///
+    /// An empty section is inert. Factory-specific validation and dependency
+    /// resolution happen later, against the factories registered by the
+    /// embedding server composition.
+    #[serde(default, skip_serializing_if = "ServicesConfig::is_default")]
+    pub services: ServicesConfig,
 
     /// Delay after shutdown begins before graceful connection shutdown; it
     /// counts against `shutdown_timeout_secs`.
