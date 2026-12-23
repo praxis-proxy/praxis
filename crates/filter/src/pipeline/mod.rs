@@ -1104,6 +1104,14 @@ impl FilterPipeline {
         found
     }
 
+    /// The `(routed, fallback)` pairs any filter here can fail over between.
+    #[cfg(feature = "iterative-request-router")]
+    pub(crate) fn failover_routes(&self) -> Vec<(String, String)> {
+        let mut routes = Vec::new();
+        for_each_pipeline_filter(&self.filters, &mut |pf| routes.extend(pf.filter.failover_routes()));
+        routes
+    }
+
     /// Whether this pipeline contains any logical-binding observer or consumer.
     #[cfg(feature = "iterative-request-router")]
     pub(crate) fn uses_bound_upstream(&self) -> bool {

@@ -296,6 +296,12 @@ pub(super) fn apply(
         ));
     };
     value.set_sensitive(true);
+    #[cfg(any(feature = "chain-binding", feature = "fallback-cluster"))]
+    if let Some(cluster) = &ctx.cluster {
+        ctx.extensions
+            .get_or_insert_with(crate::extensions::QueuedCredentialClusters::default)
+            .record(cluster);
+    }
     request_headers::set(ctx, name.clone(), value);
     Ok(Some(name))
 }

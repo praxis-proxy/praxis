@@ -12,6 +12,7 @@
 //! [`TcpFilter`]: crate::tcp_filter::TcpFilter
 //! [`check_failure_mode`]: super::check_failure_mode
 
+use praxis_core::config::FailureMode;
 use tracing::trace;
 
 use super::{FilterPipeline, check_failure_mode};
@@ -75,16 +76,9 @@ impl FilterPipeline {
             };
             #[cfg(not(feature = "bandwidth"))]
             let result = tcp_filter.on_connect(ctx).await;
-            match result {
-                Ok(
-                    FilterAction::Continue
-                    | FilterAction::Release
-                    | FilterAction::BodyDone
-                    | FilterAction::TerminalResponse(_)
-                    | FilterAction::StreamingTerminalResponse(_),
-                ) => {},
-                Ok(FilterAction::Reject(r)) => return Ok(FilterAction::Reject(r)),
-                Err(e) => check_failure_mode(tcp_filter.name(), e, "tcp connect", pf.failure_mode)?,
+            let refusal = connect_refusal(result, tcp_filter.name(), pf.failure_mode)?;
+            if let Some(refusal) = refusal.or_else(|| refuse_moved_failover(ctx)) {
+                return Ok(refusal);
             }
         }
 
@@ -120,6 +114,89 @@ impl FilterPipeline {
 }
 
 // -----------------------------------------------------------------------------
+// Connect Outcome
+// -----------------------------------------------------------------------------
+
+/// The rejection a connect filter answered with, if any. A failure counts as
+/// none when `failure_mode` is open.
+///
+/// # Errors
+///
+/// Returns the filter's error when `failure_mode` is closed.
+fn connect_refusal(
+    result: Result<FilterAction, FilterError>,
+    filter_name: &str,
+    failure_mode: FailureMode,
+) -> Result<Option<FilterAction>, FilterError> {
+    match result {
+        Ok(
+            FilterAction::Continue
+            | FilterAction::Release
+            | FilterAction::BodyDone
+            | FilterAction::TerminalResponse(_)
+            | FilterAction::StreamingTerminalResponse(_),
+        ) => Ok(None),
+        Ok(FilterAction::Reject(rejection)) => Ok(Some(FilterAction::Reject(rejection))),
+        Err(e) => check_failure_mode(filter_name, e, "tcp connect", failure_mode).map(|()| None),
+    }
+}
+
+/// Refuse a failed-over connection the last filter moved off its backup; see
+/// [`hold_failover`].
+#[cfg(feature = "fallback-cluster")]
+fn refuse_moved_failover(ctx: &mut TcpFilterContext<'_>) -> Option<FilterAction> {
+    hold_failover(ctx).err().map(FilterAction::Reject)
+}
+
+/// Nothing to refuse: connections cannot fail over in this build.
+#[cfg(not(feature = "fallback-cluster"))]
+const fn refuse_moved_failover(_ctx: &TcpFilterContext<'_>) -> Option<FilterAction> {
+    None
+}
+
+
+/// Keep a failed-over connection on the backup endpoint its balancer chose.
+///
+/// The pipeline runs this after every connect filter, as the HTTP pipeline
+/// does for requests. A later `sni_router` or custom filter must not send the
+/// connection to an address the backup's health checks never covered, and a
+/// later `tcp_load_balancer` must not pick again from its own pool. A filter
+/// that names the original cluster again gets the backup back.
+///
+/// # Errors
+///
+/// Returns a 503 rejection, which closes the connection, when it was moved to
+/// another cluster or address.
+#[cfg(feature = "fallback-cluster")]
+fn hold_failover(ctx: &mut TcpFilterContext<'_>) -> Result<(), crate::Rejection> {
+    let Some(routed) = &ctx.fallback_from else {
+        return Ok(());
+    };
+    let backup = ctx
+        .lb_selection
+        .as_ref()
+        .filter(|selection| selection.matches(selection.cluster(), ctx.upstream_addr.as_deref()))
+        .map(|selection| std::sync::Arc::clone(selection.cluster()));
+    let cluster = ctx.cluster.as_deref();
+    match backup {
+        Some(backup) if cluster == Some(&*backup) => Ok(()),
+        Some(backup) if cluster == Some(&**routed) => {
+            ctx.cluster = Some(backup);
+            Ok(())
+        },
+        _ => {
+            tracing::warn!(
+                routed = %routed,
+                attempted = cluster,
+                upstream = ctx.upstream_addr.as_deref(),
+                "connection failed over and was then moved to another cluster or address; refusing it"
+            );
+            Err(crate::Rejection::status(503))
+        },
+    }
+}
+
+// -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------
 
@@ -139,7 +216,6 @@ mod tests {
     };
 
     use async_trait::async_trait;
-    use praxis_core::config::FailureMode;
 
     use super::*;
     use crate::{FilterRegistry, Rejection, body::BodyCapabilities, tcp_filter::TcpFilter};
@@ -573,6 +649,7 @@ mod tests {
             upstream_addr: Some(std::borrow::Cow::Borrowed("10.0.0.1:80")),
             lb_selection: None,
             cluster: None,
+            fallback_from: None,
             health_registry: None,
             kv_stores: None,
             connect_time: std::time::Instant::now(),

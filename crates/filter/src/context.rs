@@ -696,7 +696,10 @@ impl HttpFilterContext<'_> {
         // which owes back both an endpoint counter and a cluster slot.
         // `lb.admitted` marks one it only admitted — a preset upstream —
         // which owes back the cluster slot alone.
-        let selected = self.filter_metadata.contains_key("lb.selected");
+        // The bounded map can fill before a backup records lb.selected.
+        // Its typed origin and endpoint lease still identify the selection.
+        let selected = self.filter_metadata.contains_key("lb.selected")
+            || (self.endpoint_lease.is_some() && self.extensions.get::<crate::extensions::FailoverOrigin>().is_some());
         if !selected && !self.filter_metadata.contains_key("lb.admitted") {
             return;
         }
@@ -965,6 +968,80 @@ impl HttpFilterContext<'_> {
     #[must_use]
     pub fn route_decision(&self) -> Option<&crate::RouteDecision> {
         crate::route_decision::published(&self.extensions)
+    }
+
+    /// Keep a failed-over request on its backup.
+    ///
+    /// The pipeline runs this after every request filter, so no filter, built
+    /// in or custom, can leave the request with the backup's endpoint and
+    /// another cluster's name, or the reverse. Later filters act for
+    /// [`cluster`]: they attach its credential, charge its circuit breaker and
+    /// pin its sessions. A filter that names the original cluster again gets
+    /// the backup back.
+    ///
+    /// # Errors
+    ///
+    /// Returns a 503 when the request was moved to another cluster or address.
+    ///
+    /// [`cluster`]: Self::cluster
+    #[cfg(feature = "fallback-cluster")]
+    pub(crate) fn hold_failover(&mut self) -> Result<(), crate::Rejection> {
+        let Some(upstream) = &self.upstream else {
+            return Ok(());
+        };
+        let chosen = self
+            .extensions
+            .get::<crate::extensions::FailoverOrigin>()
+            .and_then(|origin| origin.address.as_ref());
+        let same_address = chosen == Some(&upstream.address);
+        self.hold_backup(same_address)
+    }
+
+    /// Keep a failed-over request on its backup after a request-body hook.
+    ///
+    /// `before` is the upstream address the hook started with. It can differ
+    /// from the one the load balancer chose, because a retry may already have
+    /// moved the request to another of the backup's endpoints. Otherwise this
+    /// is [`hold_failover`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a 503 when the hook moved the request to another cluster or
+    /// address.
+    ///
+    /// [`hold_failover`]: Self::hold_failover
+    #[cfg(feature = "fallback-cluster")]
+    pub(crate) fn hold_failover_in_body(&mut self, before: Option<&Arc<str>>) -> Result<(), crate::Rejection> {
+        let same_address = self.upstream.as_ref().map(|upstream| &upstream.address) == before;
+        self.hold_backup(same_address)
+    }
+
+    /// Hold the cluster name of a request that failed over, refusing it unless
+    /// it kept the `same_address`.
+    #[cfg(feature = "fallback-cluster")]
+    fn hold_backup(&mut self, same_address: bool) -> Result<(), crate::Rejection> {
+        let Some(origin) = self
+            .extensions
+            .get::<crate::extensions::FailoverOrigin>()
+            .filter(|origin| origin.address.is_some())
+        else {
+            return Ok(());
+        };
+        let cluster = self.cluster.as_deref();
+        if same_address && cluster == Some(&origin.fallback) {
+            return Ok(());
+        }
+        if same_address && cluster == Some(&origin.routed) {
+            self.cluster = Some(Arc::clone(&origin.fallback));
+            return Ok(());
+        }
+        tracing::warn!(
+            fallback = %origin.fallback,
+            attempted = cluster,
+            same_address,
+            "request failed over and was then moved to another cluster or address; refusing it"
+        );
+        Err(crate::Rejection::status(503).with_body("cluster unavailable"))
     }
 
     /// Resolve `cluster` through the pipeline `catalog` and publish the binding.

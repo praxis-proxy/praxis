@@ -117,6 +117,21 @@ impl AnyFilter {
         self.http().map_or_else(Vec::new, HttpFilter::referenced_files)
     }
 
+    /// The `fallback_cluster` targets this filter can fail over to.
+    pub fn fallback_clusters(&self) -> Vec<String> {
+        self.http().map_or_else(Vec::new, HttpFilter::fallback_clusters)
+    }
+
+    /// `(routed, fallback)` pairs this filter can fail over between.
+    pub fn failover_routes(&self) -> Vec<(String, String)> {
+        self.http().map_or_else(Vec::new, HttpFilter::failover_routes)
+    }
+
+    /// The clusters this filter runs a circuit breaker for.
+    pub fn circuit_breaker_clusters(&self) -> Vec<String> {
+        self.http().map_or_else(Vec::new, HttpFilter::circuit_breaker_clusters)
+    }
+
     /// Cluster names this filter may assign.
     pub fn selected_clusters(&self) -> Vec<String> {
         self.http().map_or_else(Vec::new, HttpFilter::selected_clusters)

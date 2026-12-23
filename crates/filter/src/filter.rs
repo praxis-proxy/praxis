@@ -281,7 +281,10 @@ pub trait HttpFilter: Send + Sync {
     /// Whether this filter sets an upstream credential by its own means.
     ///
     /// Such a filter cannot share a pipeline with a credential binder, whose
-    /// credential it could replace or join.
+    /// credential it could replace or join. It must also run after any
+    /// `load_balancer` with a `fallback_cluster`, or a failover would send the
+    /// routed cluster's credential to the fallback. Only this declaration lets
+    /// pipeline validation catch that order.
     fn injects_upstream_credential(&self) -> bool {
         false
     }
@@ -360,6 +363,25 @@ pub trait HttpFilter: Send + Sync {
     /// Load-balancing filters override this so validation can compare
     /// selector outputs against the configured upstream cluster set.
     fn load_balancer_clusters(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The `fallback_cluster` targets this filter can fail over to.
+    ///
+    /// Load-balancing filters override this so validation counts those
+    /// clusters as referenced even though no cluster-selecting filter names
+    /// them.
+    fn fallback_clusters(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// `(routed, fallback)` pairs this filter can fail over between.
+    fn failover_routes(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    /// The clusters this filter runs a circuit breaker for.
+    fn circuit_breaker_clusters(&self) -> Vec<String> {
         Vec::new()
     }
 

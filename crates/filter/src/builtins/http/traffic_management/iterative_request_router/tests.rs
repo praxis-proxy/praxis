@@ -18,6 +18,44 @@ mod bandwidth;
 // Config Validation
 // -----------------------------------------------------------------------------
 
+#[cfg(feature = "fallback-cluster")]
+#[test]
+fn a_breaker_before_a_step_that_fails_over_is_rejected() {
+    let mut entries: Vec<crate::FilterEntry> = serde_yaml::from_str(
+        r#"
+- filter: circuit_breaker
+  clusters:
+    - { name: primary, consecutive_failures: 3, recovery_window_secs: 5 }
+- filter: iterative_request_router
+  initial_step: call
+  steps:
+    - name: call
+      filters:
+        - filter: router
+          routes:
+            - { path_prefix: "/", cluster: primary }
+        - filter: load_balancer
+          clusters:
+            - { name: primary, endpoints: ["127.0.0.1:8080"], fallback_cluster: backup }
+            - { name: backup, endpoints: ["127.0.0.1:9090"] }
+      on_result:
+        - default: true
+          done: true
+"#,
+    )
+    .unwrap();
+    let pipeline = crate::FilterPipeline::build(&mut entries, &crate::FilterRegistry::with_builtins()).unwrap();
+
+    let errors = pipeline.ordering_errors(&entries, false, &praxis_core::config::SkipPipelineChecks::default());
+
+    assert!(
+        errors
+            .iter()
+            .any(|err| err.contains("circuit_breaker for cluster 'primary' runs before")),
+        "the backup's failures would trip the primary's breaker: {errors:?}"
+    );
+}
+
 #[test]
 fn valid_minimal_config() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
@@ -3884,6 +3922,63 @@ steps:
         other => panic!("expected TerminalResponse, got {other:?}"),
     }
     assert_parent_binding(&ctx, "a streaming failover");
+}
+
+#[cfg(feature = "fallback-cluster")]
+#[tokio::test]
+async fn iteration_fails_over_after_an_earlier_step_queued_a_credential() {
+    let (primary, primary_backend) =
+        spawn_raw_backend("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n").await;
+    let (backup, backup_backend) = spawn_raw_backend("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ngood").await;
+    let yaml = format!(
+        "
+initial_step: first
+steps:
+  - name: first
+    filters:
+      - filter: router
+        routes: [{{ path_prefix: /, cluster: primary }}]
+      - filter: load_balancer
+        clusters: [{{ name: primary, endpoints: [\"{primary}\"] }}]
+      - filter: credential_injection
+        clusters: [{{ name: primary, header: x-api-key, value: secret }}]
+    on_result:
+      - {{ status: [500], next: second }}
+      - {{ default: true, done: true }}
+  - name: second
+    filters:
+      - filter: router
+        routes: [{{ path_prefix: /, cluster: primary }}]
+      - filter: load_balancer
+        clusters:
+          - {{ name: primary, endpoints: [\"{primary}\"], fallback_cluster: backup }}
+          - {{ name: backup, endpoints: [\"{backup}\"] }}
+    on_result:
+      - {{ default: true, done: true }}
+"
+    );
+    let mut filter = irr_from_yaml(&yaml);
+    let client = make_client();
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    let address = primary.to_string();
+    let health = crate::test_utils::multi_health_registry(&[("primary", &[address.as_str()], &[0])]);
+    filter.visit_nested_pipelines(&mut |pipeline| pipeline.set_health_registry(std::sync::Arc::clone(&health)));
+    let mut ctx = make_iteration_context(&req, &client, b"");
+
+    let action = filter.on_request(&mut ctx).await.unwrap();
+    primary_backend.abort();
+    backup_backend.abort();
+
+    match action {
+        crate::FilterAction::TerminalResponse(terminal) => {
+            assert_eq!(
+                terminal.status, 200,
+                "the first step's credential must not block failover"
+            );
+            assert_eq!(terminal.body.as_deref(), Some(b"good".as_slice()));
+        },
+        other => panic!("expected TerminalResponse, got {other:?}"),
+    }
 }
 
 #[tokio::test]

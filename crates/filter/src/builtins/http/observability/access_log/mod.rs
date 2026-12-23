@@ -1858,6 +1858,13 @@ fn resolve_field<'a>(
                 .and_then(|headers| first_header_value(headers, name))
                 .unwrap_or("-"),
         ),
+        FieldToken::Metadata(key) if key == crate::extensions::FALLBACK_FROM_KEY => Cow::Borrowed(
+            ctx.extensions
+                .get::<crate::extensions::FailoverOrigin>()
+                .map(|origin| origin.routed.as_ref())
+                .or_else(|| ctx.filter_metadata.get(key))
+                .unwrap_or("-"),
+        ),
         FieldToken::Metadata(key) => Cow::Borrowed(ctx.filter_metadata.get(key).unwrap_or("-")),
     }
 }

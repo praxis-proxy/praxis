@@ -35,6 +35,7 @@ mod cookie;
 mod store;
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     sync::{Arc, OnceLock},
     time::Duration,
@@ -48,12 +49,16 @@ pub use self::store::{SessionStore, SessionStoreRegistry};
 use crate::{
     FilterError, FilterMetadata,
     actions::FilterAction,
+    extensions::FailoverOrigin,
     factory::parse_filter_config,
     filter::{HttpFilter, HttpFilterContext},
 };
 
 /// Metadata key for the session identifier extracted from the request.
 const META_SESSION_KEY: &str = "sticky_sessions.session_key";
+/// Metadata key naming the cluster whose config [`META_SESSION_KEY`] was
+/// extracted under.
+const META_SESSION_CLUSTER: &str = "sticky_sessions.session_cluster";
 /// Maximum allowed session key length (bytes) to prevent memory exhaustion.
 const MAX_SESSION_KEY_LEN: usize = 256;
 
@@ -171,6 +176,33 @@ impl StickySessionsFilter {
         Some(key)
     }
 
+    /// The request's session key, as extracted for `cluster`'s config.
+    ///
+    /// The recorded key is reused only when it was extracted for `cluster`;
+    /// otherwise (failover to a `fallback_cluster`) it is re-read with `cfg`.
+    /// With no recorded key it is read only after a failover, so a pinned hit
+    /// still yields `None`.
+    fn request_session_key<'c>(
+        cfg: &ClusterSessionConfig,
+        ctx: &'c HttpFilterContext<'_>,
+        cluster: &str,
+    ) -> Option<Cow<'c, str>> {
+        let metadata = &ctx.filter_metadata;
+        match (metadata.get(META_SESSION_KEY), metadata.get(META_SESSION_CLUSTER)) {
+            (Some(key), Some(extracted_for)) if extracted_for == cluster => Some(Cow::Borrowed(key)),
+            (Some(_), _) => Self::extract_session_key(cfg, ctx).map(Cow::Owned),
+            (None, _)
+                if ctx
+                    .extensions
+                    .get::<FailoverOrigin>()
+                    .is_some_and(|origin| origin.routed.as_ref() != cluster) =>
+            {
+                Self::extract_session_key(cfg, ctx).map(Cow::Owned)
+            },
+            (None, _) => None,
+        }
+    }
+
     /// Check if an endpoint is healthy via the health registry.
     fn is_endpoint_healthy(ctx: &HttpFilterContext<'_>, cluster: &str, endpoint: &str) -> bool {
         ctx.health_registry
@@ -180,6 +212,34 @@ impl StickySessionsFilter {
                 Some(state.endpoints().get(idx)?.is_healthy())
             })
             .unwrap_or(true)
+    }
+
+    /// The endpoint to bind `session_key` to after `served` answered.
+    ///
+    /// Normally `served`. A failover never looks up the fallback's pins, so its
+    /// endpoint says nothing about the session's own: that pin stays while its
+    /// endpoint is known to be healthy.
+    fn endpoint_to_bind(
+        ctx: &HttpFilterContext<'_>,
+        store: &SessionStore,
+        cluster: &str,
+        session_key: &str,
+        served: &Arc<str>,
+    ) -> Arc<str> {
+        let failed_over = ctx
+            .extensions
+            .get::<FailoverOrigin>()
+            .is_some_and(|origin| origin.fallback.as_ref() == cluster);
+        failed_over
+            .then(|| store.get(session_key))
+            .flatten()
+            .filter(|pinned| {
+                ctx.health_registry
+                    .and_then(|registry| registry.get(cluster))
+                    .and_then(|state| state.endpoints().get(state.endpoint_index(pinned)?))
+                    .is_some_and(praxis_core::health::EndpointHealth::is_healthy)
+            })
+            .unwrap_or_else(|| Arc::clone(served))
     }
 
     /// Try to route to an existing pinned endpoint for the given session.
@@ -219,6 +279,7 @@ impl StickySessionsFilter {
         cfg: &ClusterSessionConfig,
         ctx: &mut HttpFilterContext<'_>,
         store: &SessionStore,
+        cluster_name: &str,
         endpoint: &Arc<str>,
     ) {
         // Skip binding work entirely when the exchange failed before response
@@ -234,15 +295,15 @@ impl StickySessionsFilter {
         // any unknown value gets a fresh server-minted ID. Adopting unknown
         // client values would let an attacker flood the store with arbitrary
         // keys and evict legitimate sessions.
-        let session_key = ctx
-            .filter_metadata
-            .get(META_SESSION_KEY)
-            .map(String::from)
-            .or_else(|| Self::find_request_cookie(ctx, cookie_name))
+        let session_key = Self::request_session_key(cfg, ctx, cluster_name)
+            .or_else(|| Self::find_request_cookie(ctx, cookie_name).map(Cow::Owned))
             .filter(|key| store.get(key).is_some())
-            .unwrap_or_else(generate_session_id);
+            .unwrap_or_else(|| Cow::Owned(generate_session_id()));
 
-        store.put(&session_key, Arc::clone(endpoint));
+        store.put(
+            &session_key,
+            Self::endpoint_to_bind(ctx, store, cluster_name, &session_key, endpoint),
+        );
 
         let default_attrs;
         let cookie_attrs = if let Some(attrs) = cfg.persistence.cookie_attributes() {
@@ -267,6 +328,7 @@ impl StickySessionsFilter {
         cfg: &ClusterSessionConfig,
         ctx: &HttpFilterContext<'_>,
         store: &SessionStore,
+        cluster_name: &str,
         endpoint: &Arc<str>,
     ) {
         let cookie_name = cfg.persistence.cookie_name().unwrap_or_default();
@@ -319,22 +381,29 @@ impl StickySessionsFilter {
         // backends set their session cookie once, so failed-over sessions
         // would otherwise bounce on every request. Only keys already in the
         // store are re-pinned; unknown client values are never adopted.
-        if let Some(session_key) = ctx.filter_metadata.get(META_SESSION_KEY)
-            && let Some(current) = store.get(session_key)
+        if let Some(session_key) = Self::request_session_key(cfg, ctx, cluster_name)
+            && let Some(current) = store.get(&session_key)
             && current != *endpoint
+            && current != Self::endpoint_to_bind(ctx, store, cluster_name, &session_key, endpoint)
         {
             debug!(
                 session_id = %session_key,
                 endpoint = %endpoint,
                 "re-pinning existing session to serving endpoint after failover"
             );
-            store.put(session_key, Arc::clone(endpoint));
+            store.put(&session_key, Arc::clone(endpoint));
         }
     }
 
     /// Handle response for header-type persistence.
-    fn handle_header_response(ctx: &HttpFilterContext<'_>, store: &SessionStore, endpoint: &Arc<str>) {
-        let Some(session_key) = ctx.filter_metadata.get(META_SESSION_KEY) else {
+    fn handle_header_response(
+        cfg: &ClusterSessionConfig,
+        ctx: &HttpFilterContext<'_>,
+        store: &SessionStore,
+        cluster_name: &str,
+        endpoint: &Arc<str>,
+    ) {
+        let Some(session_key) = Self::request_session_key(cfg, ctx, cluster_name) else {
             return;
         };
         let forwarded_to_endpoint = ctx
@@ -344,7 +413,10 @@ impl StickySessionsFilter {
         if !ctx.upstream_reached || !forwarded_to_endpoint {
             return;
         }
-        store.put(session_key, Arc::clone(endpoint));
+        store.put(
+            &session_key,
+            Self::endpoint_to_bind(ctx, store, cluster_name, &session_key, endpoint),
+        );
     }
 }
 
@@ -395,6 +467,9 @@ impl HttpFilter for StickySessionsFilter {
         ctx.filter_metadata
             .insert(META_SESSION_KEY, session_key)
             .unwrap_or_else(FilterMetadata::log_loss);
+        ctx.filter_metadata
+            .insert(META_SESSION_CLUSTER, cluster_name.as_ref())
+            .unwrap_or_else(FilterMetadata::log_loss);
 
         Ok(FilterAction::Continue)
     }
@@ -418,9 +493,13 @@ impl HttpFilter for StickySessionsFilter {
         };
 
         match &cfg.persistence {
-            PersistenceConfig::Cookie { .. } => Self::handle_cookie_response(cfg, ctx, &store, &endpoint),
-            PersistenceConfig::Learn { .. } => Self::handle_learn_response(cfg, ctx, &store, &endpoint),
-            PersistenceConfig::Header { .. } => Self::handle_header_response(ctx, &store, &endpoint),
+            PersistenceConfig::Cookie { .. } => {
+                Self::handle_cookie_response(cfg, ctx, &store, &cluster_name, &endpoint);
+            },
+            PersistenceConfig::Learn { .. } => Self::handle_learn_response(cfg, ctx, &store, &cluster_name, &endpoint),
+            PersistenceConfig::Header { .. } => {
+                Self::handle_header_response(cfg, ctx, &store, &cluster_name, &endpoint);
+            },
         }
 
         Ok(FilterAction::Continue)

@@ -41,6 +41,7 @@ use crate::pipeline::catalog::{ClusterApplicationMetadata, ClusterMetadataDeclar
 use crate::{
     FilterError, FilterMetadata,
     actions::FilterAction,
+    extensions::{FALLBACK_FROM_KEY, FailoverOrigin},
     filter::{HttpFilter, HttpFilterContext},
 };
 
@@ -60,6 +61,16 @@ use crate::{
 ///   requests to a stable endpoint.
 /// - `maglev`: hashes a configurable request header (or the URI path) through a Maglev lookup table for even
 ///   distribution and minimal disruption when endpoints change.
+///
+/// An inline cluster may set `fallback_cluster` to another cluster in this
+/// filter's `clusters:` list. When every routed endpoint is unhealthy, the
+/// request goes to the fallback (in panic mode if it is down too), and the
+/// routed name is recorded as the `lb.fallback_from` filter metadata. Requires
+/// the experimental `fallback-cluster` Cargo feature. Place any
+/// `credential_injection` after this filter, so it picks the credential for
+/// the effective cluster; validation rejects it ahead of a load balancer
+/// that can fail over. See
+/// `docs/operating/health-checking.md#health-based-failover`.
 ///
 /// # YAML configuration
 ///
@@ -289,9 +300,15 @@ impl LoadBalancerFilter {
     /// admitted against its `max_connections` ceiling like any other
     /// request to it. When no routed cluster of this filter's answers for
     /// the request there is no ceiling to charge and no metadata to
-    /// publish, and it passes through untouched.
+    /// publish, and it passes through untouched. So does a request an earlier
+    /// balancer failed over: that balancer applied the backup's settings, and
+    /// this one may declare others under the same name.
     fn preset_upstream(&self, ctx: &mut HttpFilterContext<'_>) -> FilterAction {
         debug!("upstream already set, skipping LB selection");
+        #[cfg(feature = "fallback-cluster")]
+        if serves_failover(ctx) {
+            return FilterAction::Continue;
+        }
         let Some((cluster, entry)) = ctx
             .cluster
             .as_deref()
@@ -337,6 +354,45 @@ impl LoadBalancerFilter {
             None
         }
     }
+
+    /// Route to the `routed` cluster's `fallback_cluster` when every routed
+    /// endpoint is unhealthy.
+    ///
+    /// On failover, points [`HttpFilterContext::cluster`] at the fallback,
+    /// records the routed name as `lb.fallback_from`, drops any endpoint
+    /// pinned against the routed cluster, and returns the fallback with the
+    /// routed name; otherwise returns `routed` unchanged.
+    fn resolve_failover<'a>(
+        &'a self,
+        routed: ResolvedCluster<'a>,
+        ctx: &mut HttpFilterContext<'_>,
+    ) -> (ResolvedCluster<'a>, Option<&'a Arc<str>>) {
+        drop(ctx.filter_metadata.remove(FALLBACK_FROM_KEY));
+        drop(ctx.extensions.remove::<FailoverOrigin>());
+        let Some(resolved) = routed
+            .1
+            .fallback_cluster
+            .as_deref()
+            .and_then(|f| self.clusters.get_key_value(f))
+        else {
+            return (routed, None);
+        };
+        if !Self::cluster_health(ctx.health_registry, routed.0).is_some_and(|health| health.all_unhealthy()) {
+            return (routed, None);
+        }
+        debug!(routed = %routed.0, effective = %resolved.0, "cluster unhealthy, routing to fallback");
+        ctx.extensions.insert(FailoverOrigin {
+            routed: Arc::clone(routed.0),
+            fallback: Arc::clone(resolved.0),
+            address: None,
+        });
+        if let Err(err) = ctx.filter_metadata.insert(FALLBACK_FROM_KEY, routed.0.as_ref()) {
+            debug!(error = ?err, "load_balancer: lb.fallback_from not recorded");
+        }
+        ctx.cluster = Some(Arc::clone(resolved.0));
+        ctx.pinned_endpoint_address = None;
+        (resolved, Some(routed.0))
+    }
 }
 
 /// The 503 a cluster at its `max_connections` ceiling answers with.
@@ -381,6 +437,17 @@ fn admit_preset(cluster: &Arc<str>, entry: &ClusterEntry, ctx: &mut HttpFilterCo
     None
 }
 
+/// Whether the request's upstream is the backup endpoint a load balancer
+/// selected when it failed the request over.
+#[cfg(feature = "fallback-cluster")]
+fn serves_failover(ctx: &HttpFilterContext<'_>) -> bool {
+    let chosen = ctx
+        .extensions
+        .get::<FailoverOrigin>()
+        .and_then(|origin| origin.address.as_ref());
+    chosen.is_some() && chosen == ctx.upstream.as_ref().map(|upstream| &upstream.address)
+}
+
 /// Bindings for clusters that configure a strategy which consumes the ramp.
 #[cfg(feature = "slow-start")]
 fn slow_start_bindings(clusters: &[Cluster]) -> Vec<crate::load_balancing::slow_start::SlowStartBinding> {
@@ -389,6 +456,45 @@ fn slow_start_bindings(clusters: &[Cluster]) -> Vec<crate::load_balancing::slow_
         .filter_map(crate::load_balancing::slow_start::binding_for_cluster)
         .collect()
 }
+
+/// Send the request to `address`, an endpoint of `entry`'s cluster.
+fn select_endpoint(entry: &ClusterEntry, address: Arc<str>, ctx: &mut HttpFilterContext<'_>) {
+    let upstream = entry.build_upstream(address, ctx);
+    if let Some(origin) = ctx.extensions.get_mut::<FailoverOrigin>() {
+        origin.address = Some(Arc::clone(&upstream.address));
+    }
+    ctx.upstream = Some(upstream);
+    entry.publish_application(ctx);
+}
+
+/// Whether an earlier filter queued a credential for a cluster other than
+/// `fallback`, which the failover would send there.
+#[cfg(feature = "fallback-cluster")]
+fn foreign_credential_queued(ctx: &HttpFilterContext<'_>, fallback: &str) -> bool {
+    ctx.extensions
+        .get::<crate::extensions::QueuedCredentialClusters>()
+        .is_some_and(|queued| queued.other_than(fallback).is_some())
+}
+
+/// The 503 a failover answers with when a credential was queued for a cluster
+/// other than the fallback.
+///
+/// An earlier filter picked that credential before this filter switched to the
+/// fallback, so sending it would hand another cluster's secret to the
+/// fallback's upstream. Pipeline validation rejects that filter order; this is
+/// the fail-closed backstop.
+#[cfg(feature = "fallback-cluster")]
+fn failover_credential_rejection(routed: &str, fallback: &str) -> crate::Rejection {
+    tracing::warn!(
+        routed = %routed,
+        fallback = %fallback,
+        "a credential is queued for another cluster; refusing to fail over with it"
+    );
+    crate::Rejection::status(503).with_body("cluster unavailable")
+}
+
+/// A resolved cluster: its interned name and load-balancer entry.
+type ResolvedCluster<'a> = (&'a Arc<str>, &'a ClusterEntry);
 
 #[async_trait]
 #[expect(
@@ -417,6 +523,25 @@ impl HttpFilter for LoadBalancerFilter {
 
     fn load_balancer_clusters(&self) -> Vec<String> {
         self.clusters.keys().map(ToString::to_string).collect()
+    }
+
+    fn fallback_clusters(&self) -> Vec<String> {
+        self.clusters
+            .values()
+            .filter_map(|entry| entry.fallback_cluster.as_deref().map(str::to_owned))
+            .collect()
+    }
+
+    fn failover_routes(&self) -> Vec<(String, String)> {
+        self.clusters
+            .iter()
+            .filter_map(|(name, entry)| {
+                entry
+                    .fallback_cluster
+                    .as_deref()
+                    .map(|fallback| (name.to_string(), fallback.to_owned()))
+            })
+            .collect()
     }
 
     #[cfg(feature = "upstream-binding")]
@@ -455,7 +580,14 @@ impl HttpFilter for LoadBalancerFilter {
             return Ok(self.preset_upstream(ctx));
         }
 
-        let (cluster, entry) = self.resolve_cluster(ctx)?;
+        let routed = self.resolve_cluster(ctx)?;
+        let ((cluster, entry), fallback_from) = self.resolve_failover(routed, ctx);
+        #[cfg(feature = "fallback-cluster")]
+        if let Some(from) = fallback_from
+            && foreign_credential_queued(ctx, cluster)
+        {
+            return Ok(FilterAction::Reject(failover_credential_rejection(from, cluster)));
+        }
         let cluster_name = cluster.as_ref();
 
         let health = Self::cluster_health(ctx.health_registry, cluster_name);
@@ -481,8 +613,7 @@ impl HttpFilter for LoadBalancerFilter {
                 // cluster's concurrency ceiling. Health-check-detected outages
                 // are handled upstream by the session-affinity filter, which
                 // does not pin to a down endpoint.
-                ctx.upstream = Some(entry.build_upstream(pinned_addr, ctx));
-                entry.publish_application(ctx);
+                select_endpoint(entry, pinned_addr, ctx);
                 return Ok(FilterAction::Continue);
             }
             debug!(
@@ -514,6 +645,13 @@ impl HttpFilter for LoadBalancerFilter {
         // `max_connections` failures accumulated.
         let addr = entry.pick(ctx, health, weights.as_ref(), &[])?;
         debug!(cluster = %cluster_name, upstream = %addr, "upstream selected");
+
+        if let Some(from) = fallback_from {
+            crate::metrics::record_lb_fallback(
+                SharedString::from(Arc::clone(from)),
+                SharedString::from(Arc::clone(cluster)),
+            );
+        }
 
         ctx.selected_endpoint_index = health.and_then(|h| h.endpoint_index(&addr)).or(Some(usize::MAX));
         ctx.filter_metadata
@@ -549,8 +687,7 @@ impl HttpFilter for LoadBalancerFilter {
             ctx.endpoint_lease = Some(Arc::new(EndpointLease::new(reselector, Arc::clone(&addr))));
         }
         ctx.attempted_endpoints.push(Arc::clone(&addr));
-        ctx.upstream = Some(entry.build_upstream(addr, ctx));
-        entry.publish_application(ctx);
+        select_endpoint(entry, addr, ctx);
 
         Ok(FilterAction::Continue)
     }

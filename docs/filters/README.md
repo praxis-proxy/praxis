@@ -83,7 +83,10 @@ A router in any crate reports the upstream it chose by returning a
 [Route decisions](../architecture/upstream-binding.md#route-decisions). A
 filter that sets that upstream's credential declares `binds_route_credential`,
 and one that sets a credential of its own declares
-`injects_upstream_credential`, so validation can keep the two apart.
+`injects_upstream_credential`, so validation can keep the two apart. Both must
+run after a load balancer that can
+[fail over](../operating/health-checking.md), and validation can check that
+only for filters that declare it.
 
 A filter may declare both `request_body_access` (pre-read) and
 `bound_upstream_request_body_access` (the barrier). Core picks one effective

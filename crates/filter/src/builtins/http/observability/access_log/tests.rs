@@ -4,6 +4,7 @@
 //! Behaviour tests for the access log filter.
 
 use super::*;
+use crate::test_utils::capture_logs;
 
 fn test_filter(config: &serde_yaml::Value) -> AccessLogFilter {
     let cfg: AccessLogConfig = parse_filter_config("access_log", config).unwrap();
@@ -834,6 +835,25 @@ fn build_record_emits_filter_metadata() {
 }
 
 #[test]
+fn build_record_reads_failover_origin_when_metadata_is_full() {
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    for index in 0..crate::metadata::MAX_ENTRIES {
+        ctx.filter_metadata.insert(format!("field.{index}"), "value").unwrap();
+    }
+    let rejected = ctx.filter_metadata.insert("lb.fallback_from", "web").unwrap_err();
+    assert_eq!(rejected.limit(), crate::MetadataLimit::EntryCount);
+    ctx.extensions.insert(crate::extensions::FailoverOrigin {
+        routed: "web".into(),
+        fallback: "spare".into(),
+        address: None,
+    });
+    let fields = [FieldToken::Metadata("lb.fallback_from".to_owned())];
+    let record = build_record_from_fields(&fields, &ctx, 200, None, 0);
+    assert_eq!(record.get("metadata.lb.fallback_from").map(String::as_str), Some("web"));
+}
+
+#[test]
 fn build_record_dashes_absent_metadata() {
     let fields = [FieldToken::Metadata("llm.model".to_owned())];
     let req = crate::test_utils::make_request(http::Method::GET, "/");
@@ -1273,36 +1293,6 @@ fn normalized_ipv4_formats_without_mapped_prefix() {
 // -------------------------------------------------------------------------
 // Emission Shape (unchanged)
 // -------------------------------------------------------------------------
-
-/// Capture `tracing` output emitted synchronously by `f` on this thread.
-fn capture_logs<F: FnOnce()>(f: F) -> String {
-    use std::io::Write;
-
-    #[derive(Clone)]
-    struct Buffer(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for Buffer {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().expect("buffer lock").extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let buffer = Buffer(Arc::new(Mutex::new(Vec::new())));
-    let writer = buffer.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_ansi(false)
-        .with_max_level(tracing::Level::INFO)
-        .finish();
-    tracing::subscriber::with_default(subscriber, f);
-    let bytes = buffer.0.lock().expect("buffer lock").clone();
-    String::from_utf8_lossy(&bytes).into_owned()
-}
 
 #[test]
 fn no_record_work_when_info_level_disabled() {

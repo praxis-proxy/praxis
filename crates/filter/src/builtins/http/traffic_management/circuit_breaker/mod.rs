@@ -305,6 +305,10 @@ impl HttpFilter for CircuitBreakerFilter {
         "circuit_breaker"
     }
 
+    fn circuit_breaker_clusters(&self) -> Vec<String> {
+        self.breakers.keys().map(ToString::to_string).collect()
+    }
+
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         // Clone the Arc, not the string: the token retains the cluster
         // name, and a refcount bump keys the response-phase lookup

@@ -328,6 +328,9 @@ impl FilterPipeline {
                 HeaderFilterOutcome::Continue => {},
             }
             ctx.executed_filter_indices[idx] = true;
+            if let Some(refusal) = super::evaluate::refuse_moved_failover(ctx) {
+                return Ok(refusal);
+            }
             // Freeze before this filter's branches run so they, every later
             // filter, and any ReEnter pass all see the one binding.
             #[cfg(feature = "upstream-binding")]
@@ -566,6 +569,7 @@ impl FilterPipeline {
             return Ok(FilterAction::Continue);
         }
         let mut released = false;
+        let upstream_address = ctx.upstream.as_ref().map(|upstream| Arc::clone(&upstream.address));
         // Walk only filters that declared request-body access; declared
         // access is a per-filter constant, so non-body filters cost
         // nothing per chunk.
@@ -634,6 +638,9 @@ impl FilterPipeline {
                     return Ok(FilterAction::Continue);
                 },
                 BodyFilterOutcome::Rejected(r) => return Ok(FilterAction::Reject(r)),
+            }
+            if let Some(refusal) = super::evaluate::refuse_failover_moved_in_body(ctx, upstream_address.as_ref()) {
+                return Ok(refusal);
             }
         }
         if !request_phase_tracked {
@@ -742,6 +749,9 @@ impl FilterPipeline {
             match outcome? {
                 SelectedUpstreamBodyOutcome::Continue => {},
                 SelectedUpstreamBodyOutcome::Reject(rejection) => return Ok(FilterAction::Reject(rejection)),
+            }
+            if let Some(refusal) = super::evaluate::refuse_moved_failover(ctx) {
+                return Ok(refusal);
             }
         }
         Ok(FilterAction::Continue)

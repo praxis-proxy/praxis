@@ -240,6 +240,106 @@ A success resets the failure counter and a failure resets the success
 counter, so an endpoint that alternates never transitions. Active and passive
 checks share the same counters and state.
 
+## Health-Based Failover
+
+Requires the experimental `fallback-cluster` Cargo feature (off by default);
+without it the `fallback_cluster` key is rejected. See
+[build features](build-features.md).
+
+An inline `load_balancer` or `tcp_load_balancer` cluster may set
+`fallback_cluster` to another cluster in the same `clusters:` list. When every
+endpoint of the routed cluster is unhealthy, the request or connection goes to
+the fallback instead. If the fallback is down too, its panic mode selects from
+its endpoints. The decision is made per request or connection, so traffic
+returns to the primary as soon as one primary endpoint is healthy again. See
+[health-based-failover.yaml](../../examples/configs/traffic-management/health-based-failover.yaml).
+
+Validation rejects a config unless:
+
+- the fallback is in the same inline list and sets no `fallback_cluster` of its
+  own (failover is single-hop);
+- both clusters have a same-named top-level cluster with a `health_check` and
+  the same endpoint set, because failover reads health from the top-level
+  declarations;
+- both clusters have the same `http.application_protocol` and
+  `http.application_provider`.
+
+A top-level cluster cannot set `fallback_cluster`. Inline outbound chains
+follow the same validation rules. An unstaged HTTP callout can select a
+fallback endpoint, but the callout transport applies cluster retries and
+per-try timeouts only to staged destinations. Staging fixes the upstream
+before load balancing, so it bypasses health-based failover.
+
+Place `credential_injection` and any other filter that declares
+`injects_upstream_credential` or `binds_route_credential` after a
+`load_balancer` that can fail over. Pipeline validation rejects the
+reverse order. If `credential_injection` or `policy` already queued a
+credential for any cluster but the fallback, the load balancer refuses failover
+with 503. It cannot see credentials that custom filters queue, so those filters
+must declare themselves and must not rely on `skip_pipeline_validation`.
+
+Tokens that `policy` obtains with `delegate(...)` belong to the caller and the
+policy route, not to a cluster, so they follow the request to the fallback
+like any other request header. Set `fallback_cluster` on such a route only if
+the fallback may receive those tokens.
+
+Do not configure failover on a route that requires a credential bound to its
+primary by `policy`. The route decision still names the primary after
+failover. The policy rejects the cluster mismatch before contacting the
+backup. MCP tool calls receive a JSON-RPC error with HTTP 200. Other requests
+receive HTTP 503. For per-cluster credentials, use `credential_injection`
+after the load balancer and configure each destination independently.
+
+`circuit_breaker` must also run after such a `load_balancer`. Ahead of it,
+the breaker takes its token for the routed cluster, so the fallback's
+failures would trip the routed cluster's breaker, and its open circuit
+would reject requests the fallback could serve. Pipeline validation rejects
+a breaker for a routed cluster in that position. A breaker for only the
+fallback cluster is allowed there with a warning: failed-over requests
+pass it without being counted.
+
+These order checks reject a filter that could run on the wrong side of the
+load balancer on any path. They assume that every `max_iterations` limit can
+run out, so they also reject an order that is safe only because it never does.
+
+When a request fails over:
+
+- The request or connection stays on the endpoint and cluster it failed over
+  to. Praxis checks this after every filter and request-body hook. A filter that
+  routes it to the primary again, such as a branch that runs the `router`
+  twice, leaves it on the fallback. One that moves it to any other cluster or
+  address, such as a later `sni_router`, gets an HTTP request refused with 503
+  and a TCP connection closed.
+- A later `load_balancer` leaves the endpoint, base path and application
+  metadata of the fallback as they are. A later `tcp_load_balancer` keeps the
+  endpoint too, but it must declare the primary or the fallback. If it declares
+  neither, it closes the connection with an unknown-cluster error. With
+  `failure_mode: open` the connection continues on the fallback instead.
+- An endpoint pinned by `sticky_sessions` for the primary is ignored for that
+  request, even with `failover: false`. If the fallback has its own sticky
+  config, it records the endpoint that served in its own store, unless the
+  session is already pinned to a healthy endpoint of the fallback. Neither
+  pins later requests during the outage, because
+  `sticky_sessions` looks up the routed primary's pin. The fallback reads
+  the session key with its own config (its `cookie_name` or `header_name`),
+  never the key read for the primary. Give the fallback
+  its own `cookie_name`; with a shared name its `Set-Cookie` replaces the
+  primary session, and recovery starts a new primary session.
+- With `cluster_source: bound_upstream`, the bound cluster stays the primary,
+  so `bound_upstream` conditions still see it.
+- The `cluster` access-log field and the upstream metrics name the fallback.
+  Log the original route with `metadata.lb.fallback_from`. This access-log
+  field remains available when the filter metadata map is full.
+  `tcp_access_log` records it as `fallback_from`.
+- `praxis_lb_fallback_total{cluster="<routed>",fallback="<fallback>"}` counts
+  the failover, for HTTP and TCP.
+
+A request whose upstream was already chosen by `endpoint_selector` never fails
+over. Place `endpoint_selector`, and any other filter that declares
+`selects_upstream_endpoint`, before a `load_balancer` that can fail over.
+Pipeline validation rejects the reverse order: after a failover, the endpoint
+it sets would receive the fallback's credential.
+
 ## Admin Health Endpoints
 
 The health and metrics listener (`admin.metrics_address`) serves two
@@ -287,6 +387,13 @@ admin:
   metrics_address: "127.0.0.1:9902"
   readiness: upstreams
 ```
+
+With [health-based failover](#health-based-failover), `readiness: upstreams`
+checks the primary and backup independently. If either has no healthy
+endpoints, `/ready` returns `503`. An idle backup can therefore make every
+replica unready while the primary still serves traffic. The same applies
+when the backup is serving during a primary outage. Keep the default
+`readiness: serving` to let replicas continue serving in either case.
 
 In both modes, `/ready` returns `503` while the replica is initializing,
 draining, or stopped, with `{"status":"initializing"}`,

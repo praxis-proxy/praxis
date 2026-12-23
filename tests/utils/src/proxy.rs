@@ -346,16 +346,14 @@ fn build_target_dir() -> PathBuf {
     } else {
         target
     };
-    let target = if cfg!(feature = "udp-proxy") {
-        target.join("udp")
-    } else {
-        target
-    };
-    let target = if cfg!(feature = "path-normalization") {
-        target.join("path-normalization")
-    } else {
-        target
-    };
+    let target = [
+        ("udp", cfg!(feature = "udp-proxy")),
+        ("fallback-cluster", cfg!(feature = "fallback-cluster")),
+        ("path-normalization", cfg!(feature = "path-normalization")),
+    ]
+    .into_iter()
+    .filter(|(_, selected)| *selected)
+    .fold(target, |target, (directory, _)| target.join(directory));
     let default_bundle =
         effective_policy_features(&selected_policy_features()) == effective_policy_features(&["policy-builtins"]);
     let target = if default_bundle { target } else { target.join("policy") };
@@ -403,6 +401,7 @@ fn backend_build_args() -> Vec<String> {
         && !cfg!(any(
             feature = "hyper",
             feature = "overload-actions",
+            feature = "fallback-cluster",
             feature = "path-normalization",
             feature = "udp-proxy"
         ))
@@ -422,6 +421,7 @@ fn subprocess_features(backend: &str, policy: &[&str]) -> String {
     [backend, "config-reload", "admin-api"]
         .into_iter()
         .chain(cfg!(feature = "udp-proxy").then_some("udp-proxy"))
+        .chain(cfg!(feature = "fallback-cluster").then_some("fallback-cluster"))
         .chain(cfg!(feature = "path-normalization").then_some("path-normalization"))
         .chain(policy.iter().copied())
         .chain(cfg!(feature = "overload-actions").then_some("overload-actions"))
@@ -1946,9 +1946,9 @@ insecure_options:
     }
 
     #[test]
-    fn udp_subprocess_build_matches_the_harness_feature() {
+    fn subprocess_build_matches_the_harness_features() {
         let args = backend_build_args();
-        let enabled = args
+        let enabled: Vec<_> = args
             .windows(2)
             .filter_map(|pair| {
                 pair.first()
@@ -1956,9 +1956,14 @@ insecure_options:
                     .and_then(|_| pair.last())
             })
             .flat_map(|features| features.split(','))
-            .any(|name| name == "udp-proxy");
+            .collect();
         assert_eq!(
-            enabled,
+            enabled.contains(&"fallback-cluster"),
+            cfg!(feature = "fallback-cluster"),
+            "proxy subprocess and test harness must agree on fallback support"
+        );
+        assert_eq!(
+            enabled.contains(&"udp-proxy"),
             cfg!(feature = "udp-proxy"),
             "proxy subprocess and test harness must agree on UDP support"
         );

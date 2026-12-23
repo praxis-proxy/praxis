@@ -19,6 +19,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- Health-based failover for inline `load_balancer` and `tcp_load_balancer`
+  clusters, behind the experimental `fallback-cluster` Cargo feature (off by
+  default): `fallback_cluster` names another cluster in the same filter-local
+  `clusters:` list, and when every endpoint of the routed cluster is unhealthy
+  the load balancer routes to that fallback (which serves in panic mode when it
+  is down too). A request whose upstream an earlier filter such as
+  `endpoint_selector` already chose does not fail over. Failover is single-hop;
+  the fallback target must not declare a `fallback_cluster` of its own. Both
+  clusters must have a matching top-level `health_check` declaration with the
+  same endpoint set. Records the routed cluster as the `lb.fallback_from` filter
+  metadata when the metadata map has room, in the `metadata.lb.fallback_from`
+  access-log field when `fields` lists it (it is not a default field), and as
+  `fallback_from` in `tcp_access_log` records, and adds the
+  `praxis_lb_fallback_total` metric. See `docs/operating/health-checking.md`.
+  Embedders validating outbound chains can check `fallback_cluster` with the new
+  `validate_chain_entries_inline_clusters_with_declarations`, which also takes
+  the top-level `clusters:`; `validate_chain_entries_inline_clusters` keeps its
+  signature and does not check `fallback_cluster`. Pipeline validation rejects
+  `credential_injection`, or any filter that declares
+  `injects_upstream_credential`, ahead of a load balancer that can fail over,
+  and the load balancer answers 503 rather than fail over with a credential
+  queued for any other cluster than the fallback. A failed-over request that a
+  later filter moves to a third cluster or another address also gets 503, and a
+  failed-over TCP connection moved that way, such as by `sni_router`, is closed.
+  One that a later filter only points back at the primary stays on the fallback.
+  Validation also rejects a `circuit_breaker` for a routed cluster ahead
+  of such a load balancer, and warns when the breaker covers only the fallback.
+  It rejects `endpoint_selector`, or any filter that declares
+  `selects_upstream_endpoint`, after such a load balancer. `sticky_sessions`
+  reads the session key with the effective cluster's config after a failover.
 - Experimental `path-normalization` feature: HTTP listeners take
   `path_normalization: none | canonical` (default `none`) and
   `escaped_slashes: reject | keep` (default `reject`), refused on TCP and UDP
@@ -157,6 +187,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `..Default::default()` in snapshot literals shared across feature sets.
 
 ### Changed
+
+- **Breaking:** `TcpFilterContext` now carries `fallback_from`, the routed
+  cluster when `tcp_load_balancer` failed a connection over to its
+  `fallback_cluster`; custom struct-literal constructors must set it to
+  `None`.
+- **Breaking:** with the `fallback-cluster` feature on, `Cluster` carries
+  `fallback_cluster`; custom struct-literal constructors must set it to
+  `None` (or build clusters with `Cluster::with_defaults`).
 
 - Comparison benchmarks now default to Envoy 1.40 and use Fortio 1.77.0
   on Linux. Use the same tool versions when comparing benchmark runs.

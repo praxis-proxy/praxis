@@ -72,6 +72,8 @@ mod downstream_read_timeout;
 mod drain_handoff;
 mod error_response;
 mod examples;
+#[cfg(feature = "fallback-cluster")]
+mod failover_reroute;
 mod failure_mode;
 #[cfg(target_os = "linux")]
 mod fd_limits;

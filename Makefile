@@ -192,7 +192,7 @@ check-features-pingora: ## check components and individual Pingora features
 	cargo check -p praxis-tests-integration --no-default-features --features managed-websocket --test suite
 	@for f in policy-builtins config-reload admin-api otel basic-auth-filter bandwidth \
 	          cloud-events-filter upstream-binding iterative-request-router \
-	          router-json-aliases slow-start bound-upstream-request-body chain-binding spiffe \
+	          router-json-aliases slow-start fallback-cluster bound-upstream-request-body chain-binding spiffe \
 	          udp-proxy access-log-syslog hedged-requests tls-health-check forward-proxy overload-actions runtime-services composition-config path-normalization; do \
 		echo "== cargo check -p praxis-proxy --no-default-features --features pingora,$$f --all-targets =="; \
 		cargo check -p praxis-proxy --no-default-features --features "pingora,$$f" --all-targets || exit 1; \

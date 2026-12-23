@@ -572,6 +572,47 @@ impl RequestExtensions {
     }
 }
 
+/// The clusters of a health-based failover. Keep the interned names
+/// available to later filters even when the metadata map is full.
+pub(crate) struct FailoverOrigin {
+    /// The unhealthy cluster the router selected.
+    pub(crate) routed: Arc<str>,
+    /// The backup whose endpoint serves the request.
+    pub(crate) fallback: Arc<str>,
+    /// The backup endpoint's address, once the load balancer has selected it.
+    pub(crate) address: Option<Arc<str>>,
+}
+
+/// Metadata and access-log key for the original route.
+pub(crate) const FALLBACK_FROM_KEY: &str = "lb.fallback_from";
+
+/// The clusters a filter queued credentials for on the upstream request.
+///
+/// Both `credential_injection` and route-bound policy credentials record
+/// their target here. A callout staged at a cluster fails closed when any recorded
+/// cluster differs from the staged one, so a chain that points `ctx.cluster`
+/// elsewhere and back cannot deliver another cluster's secret. A
+/// `load_balancer` failing over to its `fallback_cluster` fails closed the
+/// same way when a credential was queued for any cluster but that fallback.
+#[cfg(any(feature = "chain-binding", feature = "fallback-cluster"))]
+#[derive(Debug, Default)]
+pub(crate) struct QueuedCredentialClusters(Vec<Arc<str>>);
+
+#[cfg(any(feature = "chain-binding", feature = "fallback-cluster"))]
+impl QueuedCredentialClusters {
+    /// Note that a credential for `cluster` was queued.
+    pub(crate) fn record(&mut self, cluster: &Arc<str>) {
+        if !self.0.contains(cluster) {
+            self.0.push(Arc::clone(cluster));
+        }
+    }
+
+    /// The first recorded cluster that is not `staged`, if any.
+    pub(crate) fn other_than(&self, staged: &str) -> Option<&str> {
+        self.0.iter().map(AsRef::as_ref).find(|cluster| *cluster != staged)
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------
