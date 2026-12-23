@@ -139,6 +139,7 @@ impl Config {
         validate_shutdown_drain_delay(self.shutdown_drain_delay_secs, self.shutdown_timeout_secs)?;
         validate_shutdown_timeout(self.shutdown_timeout_secs)?;
         validate_telemetry(&self.telemetry)?;
+        self.services.validate().map_err(ProxyError::Config)?;
 
         Ok(())
     }

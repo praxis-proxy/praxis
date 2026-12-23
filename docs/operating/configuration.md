@@ -1042,3 +1042,44 @@ Some validations and features can be overridden for development and testing
 with `insecure_options`. They need explicit opt-in and log warnings at
 startup; see
 [getting-started.md](../developing/getting-started.md#insecure-options).
+
+## Services
+
+The optional top-level `services:` section declares named shared service
+instances and default lifecycle policy bounds:
+
+```yaml
+services:
+  runtime_threads: 2
+  startup_deadline: 30s
+  stop_deadline: 10s
+  stop_progress_grace: 5s
+  health_max_age: 30s
+  max_overlapping_instances: 2
+  max_abandoned_instances: 1
+  instances:
+    pg_pool:main:
+      type: pg_pool
+      policy:
+        readiness: gate
+        startup_deadline: 60s
+      dsn: "postgres://localhost/praxis"
+```
+
+| Field | Default | Description |
+| ----- | ------- | ----------- |
+| `runtime_threads` | `2` (`1..=1024`) | Worker threads for the shared service runtime |
+| `startup_deadline` | `30s` (`> 0`) | Default budget for service creation and migrations |
+| `stop_deadline` | `10s` (`> 0`) | Default budget for draining and stopping a retired instance |
+| `stop_progress_grace` | `5s` (`> 0`) | Grace window near `stop_deadline` for a single progress extension |
+| `health_max_age` | `30s` (`> 0`) | Maximum age of an observed health sample before it is stale |
+| `max_overlapping_instances` | `2` (`>= 1`) | Maximum concurrently live and draining instances per service |
+| `max_abandoned_instances` | `1` (`>= 1`) | Maximum instances kept alive after exceeding `stop_deadline` |
+| `instances.<name>.type` | *(required)* | Registered service factory identifier (`[a-z0-9_]+`) |
+| `instances.<name>.policy` | *(optional)* | Per-instance overrides (`readiness: gate\|advisory`, deadlines, and instance caps) |
+
+Policy values resolve from lowest to highest precedence: the factory's default
+policy, any top-level `services:` setting that differs from the built-in
+default, and the instance's `policy:` overrides. Changing `runtime_threads`
+requires a process restart; `instances` and deadline/cap settings are evaluated
+during live reload.
