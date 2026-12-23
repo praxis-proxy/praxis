@@ -75,7 +75,7 @@ maintainer or organization behind it.
 | Cloudflare | `datagram-socket` from the quiche workspace provides Tokio UDP I/O for the experimental `udp-proxy` feature. |
 | Observability | `metrics`, `metrics-exporter-prometheus` (metrics-rs); `opentelemetry`, `opentelemetry_sdk`, `opentelemetry-otlp`, `tracing-opentelemetry` (OpenTelemetry project); `tonic`, `tonic-prost` (hyperium) |
 | Serialization | `serde`, `serde_json` (dtolnay). `yaml_serde`: drop-in continuation of the deprecated `serde_yaml`, maintained by The YAML Organization (<https://github.com/yaml/yaml-serde>, published by a YAML language co-creator). |
-| Other canonical ecosystem crates | `arc-swap`, `base64`, `chrono`, `clap`, `dashmap`, `nix`, `notify`, `percent-encoding`, `smallvec`, `thiserror`, `tikv-jemallocator` (TiKV project), `tokio-tungstenite` (tests), `quote` / `syn` (dtolnay, dev tooling), `criterion` / `plotters` (benchmarks), `tempfile`; `syslog` (below) |
+| Other canonical ecosystem crates | `arc-swap`, `base64`, `chrono`, `clap`, `dashmap`, `lru`, `nix`, `notify`, `percent-encoding`, `smallvec`, `thiserror`, `tikv-jemallocator` (TiKV project), `tokio-tungstenite` (tests), `quote` / `syn` (dtolnay, dev tooling), `criterion` / `plotters` (benchmarks), `tempfile`; `syslog` (below) |
 
 **`secrecy`** wraps the credentials held by the `credential_injection` filter
 so they are not accidentally logged and are zeroized on drop. It is the

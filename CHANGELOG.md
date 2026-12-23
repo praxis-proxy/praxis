@@ -31,6 +31,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   spellings can bypass them, and list the noncanonical router rules a
   `canonical` listener skips behind a rewrite.
 
+- The experimental `tunnel-intercept` feature of `praxis-proxy-tls` adds
+  certificate minting for TLS interception in forward-proxy tunnels:
+  `InterceptCa` loads and checks the operator's CA, `LeafCache` mints and
+  caches a leaf per CONNECT host, and `TunnelCertResolver` serves it when the
+  client's SNI names that host. Nothing calls it yet, so request handling and
+  configuration are unchanged (#1788).
+
 - `praxis_core::path::canonicalize_path` and `is_canonical_path` give the
   canonical form of a request path: `/` runs merged, `.` segments dropped,
   escapes of unreserved characters decoded, other escapes in uppercase hex,
