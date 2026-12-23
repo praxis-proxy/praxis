@@ -205,3 +205,140 @@ insecure_options:
     );
     Ok(())
 }
+
+#[cfg(all(feature = "path-normalization", feature = "policy-engine"))]
+#[test]
+fn non_canonical_spellings_meet_the_policy_for_their_canonical_path() -> Result<(), Box<dyn std::error::Error>> {
+    let backend = start_uri_echo_backend();
+    let dir = tempfile::TempDir::new()?;
+    let policy = dir.path().join("policy.yaml");
+    std::fs::write(
+        &policy,
+        r#"
+routes:
+  - http:
+      path_prefix: /admin
+    authorization:
+      pre_invocation:
+        - "deny('admin only', 'admin_only')"
+"#,
+    )?;
+    let proxy_port = free_port();
+    let yaml = format!(
+        r#"
+listeners:
+  - name: default
+    address: "127.0.0.1:{proxy_port}"
+    filter_chains: [main]
+    path_normalization: canonical
+filter_chains:
+  - name: main
+    filters:
+      - filter: policy
+        config_path: "{policy}"
+      - filter: router
+        routes:
+          - path_prefix: "/"
+            cluster: "backend"
+      - filter: load_balancer
+        clusters:
+          - name: "backend"
+            endpoints:
+              - "127.0.0.1:{backend_port}"
+insecure_options:
+  allow_private_endpoints: true
+"#,
+        policy = policy.display(),
+        backend_port = backend.port(),
+    );
+    let proxy = start_proxy(&Config::from_yaml(&yaml)?);
+
+    for target in ["/admin/users", "//admin/users", "/./admin/users", "/%61dmin/users"] {
+        let (status, _) = http_get(proxy.addr(), target, None);
+        assert_eq!(status, 403, "{target} is denied by the /admin route");
+    }
+    let (status, _) = http_get(proxy.addr(), "/admin%2Fusers", None);
+    assert_eq!(status, 400, "an escaped slash is refused under the default reject");
+    let (status, body) = http_get(proxy.addr(), "/ADMIN/users", None);
+    assert_eq!(
+        (status, body.as_str()),
+        (200, "/ADMIN/users"),
+        "/ADMIN is a distinct path"
+    );
+    Ok(())
+}
+
+#[cfg(all(feature = "path-normalization", feature = "policy-engine"))]
+#[test]
+#[should_panic(expected = "filter 'policy', routes[0].http.path_prefix: rule path '/%61dmin' is not canonical")]
+fn harness_refuses_a_policy_route_a_canonical_listener_never_delivers() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let policy = dir.path().join("policy.yaml");
+    std::fs::write(&policy, "routes:\n  - http: { path_prefix: /%61dmin }\n").unwrap();
+    let yaml = format!(
+        "listeners:\n  - name: default\n    address: \"127.0.0.1:{}\"\n    filter_chains: [main]\n    \
+         path_normalization: canonical\nfilter_chains:\n  - name: main\n    filters:\n      - filter: policy\n        \
+         config_path: \"{}\"\n      - filter: static_response\n        status: 200\n",
+        free_port(),
+        policy.display()
+    );
+    drop(start_proxy(&Config::from_yaml(&yaml).unwrap()));
+}
+
+#[cfg(feature = "path-normalization")]
+#[test]
+fn path_parameters_are_refused_under_reject_and_kept_under_keep() -> Result<(), Box<dyn std::error::Error>> {
+    let backend = start_uri_echo_backend();
+    let canonical_yaml = |parameters: &str| {
+        format!(
+            r#"
+listeners:
+  - name: default
+    address: "127.0.0.1:{proxy_port}"
+    filter_chains: [main]
+    path_normalization: canonical
+{parameters}filter_chains:
+  - name: main
+    filters:
+      - filter: router
+        routes:
+          - path_prefix: "/"
+            cluster: "backend"
+      - filter: load_balancer
+        clusters:
+          - name: "backend"
+            endpoints:
+              - "127.0.0.1:{backend_port}"
+insecure_options:
+  allow_private_endpoints: true
+"#,
+            proxy_port = free_port(),
+            backend_port = backend.port(),
+        )
+    };
+
+    let strict = start_proxy(&Config::from_yaml(&canonical_yaml(""))?);
+    for target in ["/admin;x/users", "/admin/users;jsessionid=1", "/;"] {
+        let (status, _) = http_get(strict.addr(), target, None);
+        assert_eq!(status, 400, "{target} is refused under the default reject");
+    }
+    for target in ["/admin%3Bx/users", "/admin/users?a=1;b=2"] {
+        let (status, body) = http_get(strict.addr(), target, None);
+        assert_eq!(
+            (status, body.as_str()),
+            (200, target),
+            "an escaped ; or a ; in the query passes unchanged"
+        );
+    }
+
+    let kept = start_proxy(&Config::from_yaml(&canonical_yaml("    path_parameters: keep\n"))?);
+    let (status, body) = http_get(kept.addr(), "/admin;x/users", None);
+    assert_eq!(
+        (status, body.as_str()),
+        (200, "/admin;x/users"),
+        "keep passes the parameter to the upstream unchanged"
+    );
+    let (status, _) = http_get(kept.addr(), "/public/..;/admin", None);
+    assert_eq!(status, 400, "a dot segment with parameters is refused under keep too");
+    Ok(())
+}

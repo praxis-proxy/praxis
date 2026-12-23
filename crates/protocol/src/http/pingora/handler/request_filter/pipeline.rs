@@ -326,7 +326,10 @@ async fn reject_mutated_websocket(session: &mut Session, ctx: &mut PingoraReques
 /// Handle session-wide refusals and `Max-Forwards` before request processing.
 #[cfg(feature = "pingora")]
 async fn run_early_http_admission(session: &mut Session, ctx: &mut PingoraRequestCtx) -> pingora_core::Result<bool> {
-    if let Some(rejection) = super::super::inbound_admission::admit_inbound_session(session) {
+    let rejection = super::super::inbound_admission::admit_inbound_session(session);
+    #[cfg(feature = "path-normalization")]
+    let rejection = rejection.or_else(|| super::super::canonical_target::canonicalize_session(session, ctx));
+    if let Some(rejection) = rejection {
         snapshot_for_early_exit(session, ctx);
         send_rejection_for(session, rejection, ctx).await;
         return Ok(true);

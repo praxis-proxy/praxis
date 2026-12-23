@@ -33,6 +33,9 @@ use tracing::debug;
 
 use super::metrics;
 
+/// Request-target canonicalization on `path_normalization: canonical` listeners.
+#[cfg(feature = "path-normalization")]
+pub(in crate::http) mod canonical_target;
 /// Safe per-request compression configuration.
 #[cfg(feature = "pingora")]
 mod compression;

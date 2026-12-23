@@ -21,23 +21,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - Experimental `path-normalization` feature: HTTP listeners take
   `path_normalization: none | canonical` (default `none`) and
-  `escaped_slashes: reject | keep` (default `reject`), refused on TCP and UDP
-  listeners. A `canonical` listener refuses, at load and on reload, a router,
-  `head_classifier` or `when`/`unless` rule path that is not already
-  canonical, and the error gives the spelling to use. Request paths are not
-  rewritten yet, and listeners that leave `path_normalization` unset are not
-  checked, so existing configs load unchanged. Startup and reload warn for
-  each `none` listener with path rules, since encoded and dot-segment
-  spellings can bypass them, and list the noncanonical router rules a
-  `canonical` listener skips behind a rewrite.
+  `escaped_slashes: reject | keep` and `path_parameters: reject | keep` (both
+  default `reject`), refused on TCP and UDP listeners. On a `canonical`
+  listener, both network backends rewrite each request path to its canonical
+  form before the filters run, keep the query as received, and answer a path the
+  listener refuses with `400`, including a literal `;` in the path under
+  `path_parameters: reject` (`%3B` and the query pass; `path_parameters: keep`
+  passes it and logs a startup warning). Forward-proxy requests (absolute-form
+  and `CONNECT`) keep their path and query as received; an absolute-form request
+  the pipeline routes to its own cluster is answered with `400` unless its path
+  is already canonical. A `canonical` listener also refuses, at load and on
+  reload, a router, `head_classifier`, `when`/`unless`, managed-WebSocket
+  reservation, policy `http:` route or `access_log` `conditions.paths` path that
+  is not already canonical, or that holds a `;` under `path_parameters: reject`,
+  and the error gives the spelling or setting to use. Listeners that leave
+  `path_normalization` unset are neither rewritten nor checked, so existing
+  configs behave as before.
 
 - `praxis_core::path::canonicalize_path` and `is_canonical_path` give the
   canonical form of a request path: `/` runs merged, `.` segments dropped,
-  escapes of unreserved characters decoded, other escapes in uppercase hex,
-  and non-ASCII percent-encoded. A backslash, a malformed escape, a `..`
-  segment, or an escaped slash under `EscapedSlashes::Reject` has no
-  canonical form. Opted-in listeners check rule paths at load and on reload.
-  Request handling is unchanged.
+  escapes of unreserved characters decoded, other escapes in uppercase hex, and
+  non-ASCII percent-encoded. A backslash, a malformed escape, a `..` segment, a
+  `.` or `..` segment with `;` parameters (`/public/..;/admin`), or an escaped
+  slash under `EscapedSlashes::Reject` has no canonical form. Opted-in HTTP
+  listeners use this form to check rule paths and normalize incoming origin-form
+  requests. `CanonicalPaths` adds the listener's `PathParameters` setting,
+  refusing a literal `;` under `PathParameters::Reject`.
 
 - MCP entity request policies can match the classified tool name, prompt name,
   or resource URI and the JSON-RPC request ID (#1273).

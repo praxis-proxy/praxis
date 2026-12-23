@@ -6,7 +6,10 @@
 
 use praxis_core::config::Config;
 #[cfg(feature = "path-normalization")]
-use praxis_core::{config::PathNormalization, path::EscapedSlashes};
+use praxis_core::{
+    config::PathNormalization,
+    path::{EscapedSlashes, PathParameters},
+};
 
 // -----------------------------------------------------------------------------
 // Overload gauge export
@@ -49,6 +52,30 @@ pub(crate) fn warn_insecure_options(config: &Config) {
         tracing::warn!("insecure_options.{}: {}", flag.name, flag.description);
     }
     warn_pipeline_check_skips(&opts.skip_pipeline_checks);
+}
+
+/// Warn for each `path_normalization: canonical` listener set to
+/// `path_parameters: keep`.
+#[cfg(feature = "path-normalization")]
+pub(crate) fn warn_kept_path_parameters(config: &Config) {
+    let kept = config.listeners.iter().filter(|listener| {
+        listener.path_normalization() == PathNormalization::Canonical
+            && listener.path_parameters() == PathParameters::Keep
+    });
+    for listener in kept {
+        warn_kept_path_parameter_listener(&listener.name, "");
+    }
+}
+
+/// Warn that the `canonical` listener `name` is set to `path_parameters: keep`,
+/// ending the message with `note`.
+#[cfg(feature = "path-normalization")]
+pub(crate) fn warn_kept_path_parameter_listener(name: &str, note: &str) {
+    tracing::warn!(
+        listener = %name,
+        "listener '{name}' sets path_parameters: keep; a servlet upstream (Tomcat, Spring) strips \
+         ; parameters, so a rule on /admin does not cover /admin;x/users{note}"
+    );
 }
 
 /// Warn for each `path_normalization: canonical` listener set to

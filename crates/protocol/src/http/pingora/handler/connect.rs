@@ -1194,6 +1194,19 @@ pub(super) fn set_forward_host(session: &mut Session) -> pingora_core::Result<()
     header.insert_header(http::header::HOST, parsed.host_header)
 }
 
+/// Whether the request target is HTTP/1 absolute-form, which the forward
+/// proxy egresses with its path and query as received.
+#[cfg(feature = "path-normalization")]
+pub(super) fn is_absolute_form(session: &Session) -> bool {
+    !session.as_downstream().is_http2() && absolute_target(session.req_header().raw_path())
+}
+
+/// The HTTP/1 forward proxy leaves origin-form and asterisk-form alone.
+/// CONNECT has already taken its own path before this check.
+fn absolute_target(target: &[u8]) -> bool {
+    !target.starts_with(b"/") && target != b"*"
+}
+
 /// Gate and forward an absolute-form request (`GET http://host/path`) on a
 /// forward-proxy listener.
 ///
@@ -1262,7 +1275,7 @@ fn forward_target(session: &Session) -> ForwardTarget {
 /// target is absolute-form, and is [`ForwardTarget::Invalid`] when
 /// [`forward_destination`] cannot read a destination from it.
 fn classify_target(target: &[u8]) -> ForwardTarget {
-    if target.starts_with(b"/") || target == b"*" {
+    if !absolute_target(target) {
         return ForwardTarget::NotAbsolute;
     }
     std::str::from_utf8(target)
@@ -1277,6 +1290,34 @@ fn classify_target(target: &[u8]) -> ForwardTarget {
 /// Returns `Ok(true)`: the request was answered.
 async fn reject_invalid_target(session: &mut Session, ctx: &mut PingoraRequestCtx) -> pingora_core::Result<bool> {
     debug!("absolute-form request names no destination the forward proxy can forward to");
+    ctx.stamp_error_type(ERROR_TYPE_FILTER_REJECT);
+    send_rejection_for(session, Rejection::status(400), ctx).await;
+    Ok(true)
+}
+
+/// Whether a canonical listener refuses this absolute-form request now that
+/// the pipeline routed it to one of its own upstreams. The filters matched
+/// the path as received, so only an already canonical path may go on.
+#[cfg(feature = "path-normalization")]
+fn routed_path_is_refused(session: &Session, ctx: &PingoraRequestCtx) -> bool {
+    let Some(paths) = ctx
+        .pinned_pipeline
+        .as_ref()
+        .and_then(|pipeline| pipeline.canonical_paths())
+    else {
+        return false;
+    };
+    let header = session.req_header();
+    !header.raw_path_is_utf8() || !paths.is_canonical(header.uri.path())
+}
+
+/// Answer a routed absolute-form request whose path is not canonical with
+/// 400, as origin-form admission answers one.
+///
+/// Returns `Ok(true)`: the request was answered.
+#[cfg(feature = "path-normalization")]
+async fn reject_noncanonical_route(session: &mut Session, ctx: &mut PingoraRequestCtx) -> pingora_core::Result<bool> {
+    debug!("rejecting routed absolute-form request whose path is not canonical");
     ctx.stamp_error_type(ERROR_TYPE_FILTER_REJECT);
     send_rejection_for(session, Rejection::status(400), ctx).await;
     Ok(true)
@@ -1344,6 +1385,10 @@ async fn gate_and_select(
     // A pipeline-selected upstream keeps control, and the destination is
     // then neither resolved nor dialed.
     if ctx.upstream.is_some() {
+        #[cfg(feature = "path-normalization")]
+        if routed_path_is_refused(session, ctx) {
+            return Box::pin(reject_noncanonical_route(session, ctx)).await.map(Some);
+        }
         return Ok(None);
     }
     match select_destination_upstream(forward_proxy, parsed).await {
@@ -2766,6 +2811,49 @@ allow_destinations:
         assert!(!is_success(199), "1xx is informational");
         assert!(!is_success(300), "redirects are not success");
         assert!(!is_success(407));
+    }
+
+    #[cfg(feature = "path-normalization")]
+    #[tokio::test]
+    async fn a_routed_absolute_form_path_goes_on_only_when_canonical_and_utf8() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let (mut client, server) = tokio::io::duplex(65_536);
+        client
+            .write_all(b"GET http://a.example/a/b HTTP/1.1\r\nHost: a.example\r\n\r\n")
+            .await
+            .unwrap();
+        let mut session = Session::new_h1(Box::new(server));
+        assert!(session.read_request().await.unwrap(), "the request head must parse");
+        let canonical = routed_ctx(Some(praxis_core::path::CanonicalPaths::default()));
+        let none = routed_ctx(None);
+
+        assert!(
+            !routed_path_is_refused(&session, &canonical),
+            "a canonical path goes on"
+        );
+        for target in [b"http://a.example/a//b".as_slice(), b"http://a.example/a/b?q=caf\xE9"] {
+            session.req_header_mut().set_raw_path(target).unwrap();
+            assert!(
+                routed_path_is_refused(&session, &canonical),
+                "{target:?} is refused on a canonical listener"
+            );
+            assert!(
+                !routed_path_is_refused(&session, &none),
+                "{target:?} goes on from a listener that keeps paths as received"
+            );
+        }
+    }
+
+    /// A request context pinned to a pipeline whose path handling is `paths`.
+    #[cfg(feature = "path-normalization")]
+    fn routed_ctx(paths: Option<praxis_core::path::CanonicalPaths>) -> PingoraRequestCtx {
+        let mut pipeline = pipeline("");
+        pipeline.set_canonical_paths(paths);
+        PingoraRequestCtx {
+            pinned_pipeline: Some(Arc::new(pipeline)),
+            ..PingoraRequestCtx::default()
+        }
     }
 
     /// Build a filter pipeline from YAML filter entries (empty for none).

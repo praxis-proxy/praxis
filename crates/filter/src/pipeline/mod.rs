@@ -45,6 +45,8 @@ mod http;
 mod http_utils;
 /// Public pipeline introspection snapshots for admin surfaces.
 pub(crate) mod introspection;
+#[cfg(feature = "path-normalization")]
+mod path_selectors;
 /// Sub-request execution for iterative request routing.
 pub(crate) mod subrequest;
 mod tcp;
@@ -116,6 +118,10 @@ pub struct FilterPipeline {
     /// Managed routes compiled for this pipeline generation.
     #[cfg(feature = "managed-websocket")]
     websocket_routes: websocket::Routes,
+
+    /// Path handling for HTTP requests pinned to this generation.
+    #[cfg(feature = "path-normalization")]
+    canonical_paths: Option<praxis_core::path::CanonicalPaths>,
 
     /// Listener-scoped upgrade permission pinned with this pipeline generation.
     upgrade_policy: Option<UpgradePolicy>,
@@ -297,6 +303,19 @@ impl FilterPipeline {
     /// Protocol adapters call this only after upgrade admission has accepted the request.
     pub fn mark_opaque_upgrade_requested(extensions: &mut RequestExtensions) {
         upgrade::mark_upgrade_requested(extensions);
+    }
+
+    /// Set the listener's path handling before publishing this generation.
+    #[cfg(feature = "path-normalization")]
+    pub fn set_canonical_paths(&mut self, paths: Option<praxis_core::path::CanonicalPaths>) {
+        self.canonical_paths = paths;
+    }
+
+    /// Return the path handling, or `None` to keep the original path.
+    #[cfg(feature = "path-normalization")]
+    #[must_use]
+    pub const fn canonical_paths(&self) -> Option<praxis_core::path::CanonicalPaths> {
+        self.canonical_paths
     }
 
     /// Attach the listener's upgrade policy to this immutable pipeline generation.

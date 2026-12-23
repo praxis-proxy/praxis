@@ -34,6 +34,26 @@ pub type Filter = dyn HttpFilter;
 pub type FilterContext<'a> = HttpFilterContext<'a>;
 
 // -----------------------------------------------------------------------------
+// Request Path Selectors
+// -----------------------------------------------------------------------------
+
+/// A path a built filter matches against the incoming request path.
+#[cfg(feature = "path-normalization")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RequestPathSelector {
+    /// Where the path is in the filter's configuration, such as
+    /// `routes[0].http.path_prefix`.
+    pub key: String,
+
+    /// The configured path.
+    pub path: String,
+
+    /// How the path matches: exactly, or as a segment prefix with or without
+    /// an exact form alongside it.
+    pub matcher: praxis_core::config::PathSelectorMatch,
+}
+
+// -----------------------------------------------------------------------------
 // HttpFilter Trait
 // -----------------------------------------------------------------------------
 
@@ -92,6 +112,14 @@ pub trait HttpFilter: Send + Sync {
     #[doc(hidden)]
     #[cfg(feature = "slow-start")]
     fn bind_slow_start(&self, _registry: &Arc<crate::SlowStartRegistry>) {}
+
+    /// Request paths this filter matches against the incoming request path,
+    /// for selectors that a chain's config check cannot read, such as a
+    /// policy file's `http:` routes.
+    #[cfg(feature = "path-normalization")]
+    fn request_path_selectors(&self) -> Vec<RequestPathSelector> {
+        Vec::new()
+    }
 
     /// Whether this filter participates in managed WebSocket admission.
     #[cfg(feature = "managed-websocket")]

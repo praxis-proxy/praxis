@@ -3844,6 +3844,8 @@ async fn skip_to_excludes_skipped_filters_from_response() {
     let pipeline = with_body_indices(FilterPipeline {
         #[cfg(feature = "managed-websocket")]
         websocket_routes: crate::pipeline::websocket::Routes::default(),
+        #[cfg(feature = "path-normalization")]
+        canonical_paths: None,
         upgrade_policy: None,
         body_capabilities: BodyCapabilities::default(),
         has_request_completion_observer: false,
@@ -3936,6 +3938,8 @@ async fn skip_to_excludes_skipped_filters_from_body_hooks() {
     let pipeline = with_body_indices(FilterPipeline {
         #[cfg(feature = "managed-websocket")]
         websocket_routes: crate::pipeline::websocket::Routes::default(),
+        #[cfg(feature = "path-normalization")]
+        canonical_paths: None,
         upgrade_policy: None,
         body_capabilities: BodyCapabilities::default(),
         has_request_completion_observer: false,
@@ -4011,6 +4015,8 @@ async fn body_hooks_run_for_every_filter_before_the_request_phase() {
     let pipeline = with_body_indices(FilterPipeline {
         #[cfg(feature = "managed-websocket")]
         websocket_routes: crate::pipeline::websocket::Routes::default(),
+        #[cfg(feature = "path-normalization")]
+        canonical_paths: None,
         upgrade_policy: None,
         body_capabilities: BodyCapabilities::default(),
         has_request_completion_observer: false,
@@ -4094,6 +4100,8 @@ async fn all_executed_filters_run_on_response() {
     let pipeline = with_body_indices(FilterPipeline {
         #[cfg(feature = "managed-websocket")]
         websocket_routes: crate::pipeline::websocket::Routes::default(),
+        #[cfg(feature = "path-normalization")]
+        canonical_paths: None,
         upgrade_policy: None,
         body_capabilities: BodyCapabilities::default(),
         has_request_completion_observer: false,
@@ -4333,6 +4341,8 @@ async fn skipped_filter_skips_its_branches() {
     let pipeline = with_body_indices(FilterPipeline {
         #[cfg(feature = "managed-websocket")]
         websocket_routes: crate::pipeline::websocket::Routes::default(),
+        #[cfg(feature = "path-normalization")]
+        canonical_paths: None,
         upgrade_policy: None,
         body_capabilities: BodyCapabilities::default(),
         has_request_completion_observer: false,
@@ -5995,6 +6005,8 @@ fn test_pipeline(body_capabilities: BodyCapabilities, filters: Vec<PipelineFilte
     with_body_indices(FilterPipeline {
         #[cfg(feature = "managed-websocket")]
         websocket_routes: crate::pipeline::websocket::Routes::default(),
+        #[cfg(feature = "path-normalization")]
+        canonical_paths: None,
         upgrade_policy: None,
         body_capabilities,
         has_request_completion_observer: false,
@@ -6447,6 +6459,8 @@ fn make_pipeline(filters: Vec<Box<dyn HttpFilter>>) -> FilterPipeline {
     with_body_indices(FilterPipeline {
         #[cfg(feature = "managed-websocket")]
         websocket_routes: crate::pipeline::websocket::Routes::default(),
+        #[cfg(feature = "path-normalization")]
+        canonical_paths: None,
         upgrade_policy: None,
         body_capabilities,
         has_request_completion_observer: false,
@@ -6497,6 +6511,8 @@ fn make_pipeline_with_conditions(
     with_body_indices(FilterPipeline {
         #[cfg(feature = "managed-websocket")]
         websocket_routes: crate::pipeline::websocket::Routes::default(),
+        #[cfg(feature = "path-normalization")]
+        canonical_paths: None,
         upgrade_policy: None,
         body_capabilities,
         has_request_completion_observer: false,
@@ -6547,6 +6563,8 @@ fn make_pipeline_with_response_conditions(
     with_body_indices(FilterPipeline {
         #[cfg(feature = "managed-websocket")]
         websocket_routes: crate::pipeline::websocket::Routes::default(),
+        #[cfg(feature = "path-normalization")]
+        canonical_paths: None,
         upgrade_policy: None,
         body_capabilities,
         has_request_completion_observer: false,
@@ -7270,6 +7288,8 @@ fn streaming_capability_detected_when_filter_declares_it() {
     let pipeline = with_body_indices(FilterPipeline {
         #[cfg(feature = "managed-websocket")]
         websocket_routes: crate::pipeline::websocket::Routes::default(),
+        #[cfg(feature = "path-normalization")]
+        canonical_paths: None,
         upgrade_policy: None,
         body_capabilities: BodyCapabilities::default(),
         has_request_completion_observer: false,

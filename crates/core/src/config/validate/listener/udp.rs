@@ -92,6 +92,8 @@ fn incompatible_field(listener: &Listener) -> Option<&'static str> {
         ("path_normalization", listener.path_normalization.is_some()),
         #[cfg(feature = "path-normalization")]
         ("escaped_slashes", listener.escaped_slashes.is_some()),
+        #[cfg(feature = "path-normalization")]
+        ("path_parameters", listener.path_parameters.is_some()),
         ("http1_only", listener.http1_only),
         ("job_queue", listener.job_queue.is_some()),
         (
@@ -274,6 +276,29 @@ filter_chains:
             };
 
             assert!(reason.contains(expected), "expected '{expected}' for {extra}");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "path-normalization")]
+    #[test]
+    fn udp_settings_reject_path_settings() -> Result<(), Box<dyn std::error::Error>> {
+        for (field, value) in [
+            ("path_normalization", "none"),
+            ("escaped_slashes", "keep"),
+            ("path_parameters", "keep"),
+        ] {
+            let yaml = format!(
+                "listeners:\n  - name: dns\n    protocol: udp\n    address: '127.0.0.1:1053'\n    \
+                 upstream: '8.8.8.8:53'\n    {field}: {value}\n"
+            );
+            let Err(crate::errors::ProxyError::Config(reason)) = Config::from_yaml(&yaml) else {
+                return Err(format!("accepted UDP setting {field}").into());
+            };
+            assert!(
+                reason.contains(&format!("'{field}' has no UDP semantics")),
+                "expected a UDP refusal for {field}"
+            );
         }
         Ok(())
     }

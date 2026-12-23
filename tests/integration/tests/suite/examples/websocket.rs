@@ -124,6 +124,86 @@ mod managed {
         assert_eq!(http_get(proxy.addr(), "/other", None), (200, "origin".into()));
         assert_eq!(requests.load(Ordering::SeqCst), initial_requests + 2);
     }
+
+    #[cfg(feature = "path-normalization")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn canonical_listener_admits_any_spelling_of_the_reserved_path() -> Result<(), Box<dyn std::error::Error>> {
+        let (backend, _requests) = start_request_counting_backend("origin");
+        let port = free_port();
+        let mut config = super::super::load_example_config(
+            "protocols/websocket.yaml",
+            port,
+            HashMap::from([("127.0.0.1:3000", backend.port())]),
+        );
+        config.listeners[0].path_normalization = Some(praxis_core::config::PathNormalization::Canonical);
+        config.filter_chains[0]
+            .filters
+            .insert(0, serde_yaml::from_str("filter: managed_echo")?);
+        let proxy = start_proxy_with_registry(&config, &registry_with("managed_echo", || Box::new(Echo)));
+
+        for spelling in ["//echo", "/%65cho", "/./%65ch%6F", "//%65cho"] {
+            let (mut socket, _) = connect_async(format!("ws://{}{spelling}", proxy.addr())).await?;
+            socket.send(Message::text("hello")).await?;
+            assert_eq!(
+                socket.next().await.ok_or("the socket closed before echoing")??,
+                Message::text("hello"),
+                "{spelling} reaches the claimant reserving /echo"
+            );
+            socket.close(None).await?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "path-normalization")]
+    #[test]
+    fn canonical_listener_refuses_a_reservation_it_would_never_deliver()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        /// A claimant reserving a path no canonical request carries.
+        struct Spelled;
+
+        #[async_trait::async_trait]
+        impl HttpFilter for Spelled {
+            fn name(&self) -> &'static str {
+                "managed_spelled"
+            }
+
+            fn can_claim_managed_websocket(&self) -> bool {
+                true
+            }
+
+            fn managed_websocket_path(&self) -> Option<&str> {
+                Some("/%65cho")
+            }
+
+            async fn on_request(&self, _: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+                Ok(FilterAction::Continue)
+            }
+        }
+
+        praxis_test_utils::ensure_crypto_provider();
+        let mut config = super::super::load_example_config("protocols/websocket.yaml", free_port(), HashMap::new());
+        config.listeners[0].path_normalization = Some(praxis_core::config::PathNormalization::Canonical);
+        config.filter_chains[0]
+            .filters
+            .insert(0, serde_yaml::from_str("filter: managed_spelled")?);
+        let err = praxis::resolve_pipelines(
+            &config,
+            &registry_with("managed_spelled", || Box::new(Spelled)),
+            &praxis_core::health::build_health_registry(&config.clusters),
+            &praxis_core::kv::KvStoreRegistry::new(),
+            &std::sync::Arc::new(praxis_filter::SessionStoreRegistry::new()),
+            &praxis::build_subrequest_client(&config)?,
+        )
+        .err()
+        .ok_or("a reservation the listener never delivers loaded")?
+        .to_string();
+        assert!(
+            err.contains("filter 'managed_spelled', managed WebSocket path: rule path '/%65cho' is not canonical; use '/echo' instead"),
+            "the refusal names the reservation and its fix: {err}"
+        );
+        Ok(())
+    }
+
     #[cfg(feature = "chain-binding")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn required_response_body_policy_rejects_managed_upgrade() {

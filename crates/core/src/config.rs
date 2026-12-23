@@ -87,6 +87,8 @@ pub use validate::{
     is_ssrf_sensitive, resolve_chain_entries_references, validate_chain_entries_branch_chains,
     validate_chain_entries_cardinality, validate_chain_entries_conditions, validate_chain_entries_inline_clusters,
 };
+#[cfg(feature = "path-normalization")]
+pub use validate::{PathSelectorMatch, validate_filter_rule_path};
 
 // -----------------------------------------------------------------------------
 // Config
@@ -715,6 +717,10 @@ filter_chains:
             }
             #[cfg(not(feature = "jobs-config"))]
             if entry.file_name().is_some_and(|n| n == "background-jobs.yaml") {
+                continue;
+            }
+            #[cfg(not(feature = "path-normalization"))]
+            if entry.file_name().is_some_and(|n| n == "path-normalization.yaml") {
                 continue;
             }
             #[cfg(not(feature = "udp-proxy"))]

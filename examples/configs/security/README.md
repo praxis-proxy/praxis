@@ -12,6 +12,15 @@ before they reach upstream services.
 - Apply per-model guardrails to AI inference endpoints
 - Restrict which destinations `HTTP_PROXY` and `HTTPS_PROXY` clients can reach
   through a forward proxy (requires the `forward-proxy` build feature)
+- Give each request path one spelling before routing and filtering
+  (requires the `path-normalization` build feature and
+  `path_normalization: canonical` on the listener; the default `none`
+  changes nothing). A rule on `/admin` then also covers `//admin`,
+  `/./admin` and escaped unreserved characters such as `/%61dmin`. Escaped
+  separators (`%2F`, `%5C`) are not decoded: they get 400, or stay distinct
+  from `/` under `escaped_slashes: keep`. Case is kept, and `CONNECT` and
+  absolute-form requests on a forward proxy keep their path as received; see
+  the [path-gating limits].
 
 ## Key Filters
 
@@ -52,3 +61,5 @@ The category also holds `basic_auth`, `csrf`, `ip_acl`, `credential_injection`,
 - [Security Hardening](../../../docs/operating/security-hardening.md)
 - [Guardrails Filter](../../../docs/filters/http/security/guardrails.md)
 - [Policy Integration](../../../docs/filters/http/security/policy.md)
+
+[path-gating limits]: ../../../docs/operating/security-hardening.md#network-controls

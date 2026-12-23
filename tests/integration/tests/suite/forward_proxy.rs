@@ -392,6 +392,147 @@ fn allowed_destination_keeps_the_route() {
     );
 }
 
+#[cfg(feature = "path-normalization")]
+#[test]
+fn canonical_listener_forwards_absolute_form_as_received_and_canonicalizes_origin_form()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (backend, log) = start_recording_backend(|_request| ok_response());
+    let yaml = format!(
+        r#"
+listeners:
+  - name: mixed
+    address: "127.0.0.1:{proxy_port}"
+    filter_chains: [main]
+    path_normalization: canonical
+    forward_proxy:
+      enabled: true
+      allow_destinations:
+        - host: localhost
+filter_chains:
+  - name: main
+    filters:
+      - filter: router
+        conditions:
+          - when:
+              path_prefix: /app
+        routes:
+          - path_prefix: "/"
+            cluster: app
+      - filter: load_balancer
+        conditions:
+          - when:
+              path_prefix: /app
+        clusters:
+          - name: app
+            endpoints: ["127.0.0.1:{port}"]
+insecure_options:
+  allow_private_endpoints: true
+  allow_private_upstreams: true
+"#,
+        proxy_port = free_port(),
+        port = backend.port(),
+    );
+    let proxy = start_full_proxy(&Config::from_yaml(&yaml)?);
+    wait_for_tcp(proxy.addr());
+
+    let target = format!("http://localhost:{}/a//b%2F/./%61?q=/./%61", backend.port());
+    let (status, response) = forward_get(proxy.addr(), &target);
+    assert_eq!(
+        status, 200,
+        "an absolute-form request /app does not route is forwarded, its target belonging to the destination: \
+         {response:?}"
+    );
+    let target = format!("http://localhost:{}/a;x/b", backend.port());
+    let (status, response) = forward_get(proxy.addr(), &target);
+    assert_eq!(status, 200, "a forwarded ; is not refused: {response:?}");
+    let (status, response) = send_raw(
+        proxy.addr(),
+        "GET /%61pp//x/./y?q=/./%61 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, 200, "the origin-form request is served: {response:?}");
+
+    let lines: Vec<String> = recorded(&log).into_iter().map(|request| request.request_line).collect();
+    assert_eq!(
+        lines,
+        [
+            "GET /a//b%2F/./%61?q=/./%61 HTTP/1.1",
+            "GET /a;x/b HTTP/1.1",
+            "GET /app/x/y?q=/./%61 HTTP/1.1"
+        ],
+        "the forwarded path and query reach the destination byte for byte; the origin-form request is a \
+         reverse-proxy request, so only its path is canonicalized, and neither query changes"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "path-normalization")]
+#[test]
+fn canonical_listener_refuses_a_routed_absolute_form_path_that_is_not_canonical()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (backend, log) = start_recording_backend(|_request| ok_response());
+    let yaml = format!(
+        r#"
+listeners:
+  - name: mixed
+    address: "127.0.0.1:{proxy_port}"
+    filter_chains: [main]
+    path_normalization: canonical
+    forward_proxy:
+      enabled: true
+      allow_destinations:
+        - host: localhost
+filter_chains:
+  - name: main
+    filters:
+      - filter: static_response
+        status: 403
+        conditions:
+          - when:
+              path_prefix: /admin
+      - filter: router
+        routes:
+          - path_prefix: "/"
+            cluster: app
+      - filter: load_balancer
+        clusters:
+          - name: app
+            endpoints: ["127.0.0.1:{port}"]
+insecure_options:
+  allow_private_endpoints: true
+  allow_private_upstreams: true
+"#,
+        proxy_port = free_port(),
+        port = backend.port(),
+    );
+    let proxy = start_full_proxy(&Config::from_yaml(&yaml)?);
+    wait_for_tcp(proxy.addr());
+    let absolute = |path: &str| forward_get(proxy.addr(), &format!("http://localhost:{}{path}", backend.port()));
+
+    assert_eq!(
+        http_get(proxy.addr(), "/%61dmin", None).0,
+        403,
+        "origin-form is canonical, then denied"
+    );
+    let (status, response) = absolute("/%61dmin");
+    assert_eq!(
+        status, 400,
+        "filters match a routed absolute-form path as received, so a non-canonical one is refused rather than \
+         slipping past the /admin rule: {response:?}"
+    );
+    assert_eq!(absolute("/admin").0, 403, "the canonical spelling meets the rule");
+    let (status, response) = absolute("/admin;x/users");
+    assert_eq!(status, 400, "a routed ; parameter is refused: {response:?}");
+    let (status, response) = absolute("/app?q=/./%61");
+    assert_eq!(status, 200, "a routed canonical path is served: {response:?}");
+    let lines: Vec<String> = recorded(&log).into_iter().map(|request| request.request_line).collect();
+    assert_eq!(
+        lines,
+        ["GET /app?q=/./%61 HTTP/1.1"],
+        "only the canonical request reached the cluster"
+    );
+    Ok(())
+}
+
 /// A route `hedge_policy` that starts both attempts at once.
 #[cfg(feature = "hedged-requests")]
 const HEDGE_BOTH: &str = "\n            hedge_policy:\n              initial_requests: 2\n              max_attempts: 2\n              budget_percent: 100";

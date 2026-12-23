@@ -64,6 +64,11 @@ pub struct PingoraRequestCtx {
     #[cfg(feature = "pingora")]
     pub(crate) listener_name: ::metrics::SharedString,
 
+    /// The path handling this request's path is canonicalized under;
+    /// `None` leaves the path as received.
+    #[cfg(feature = "path-normalization")]
+    pub(crate) canonical_paths: Option<praxis_core::path::CanonicalPaths>,
+
     /// Valid client WebSocket handshake admitted by this request's pinned pipeline.
     #[cfg(feature = "pingora")]
     pub(crate) admitted_websocket: Option<Box<WebSocketOffer>>,
@@ -721,6 +726,10 @@ impl PingoraRequestCtx {
             return Arc::clone(existing);
         }
         let pipeline = swap.load_full();
+        #[cfg(feature = "path-normalization")]
+        {
+            self.canonical_paths = pipeline.canonical_paths();
+        }
         // Extension preparation is once per request, when the pipeline is
         // pinned — not per filter context (body chunks build one each).
         pipeline.prepare_extensions(&mut self.extensions);
@@ -841,6 +850,8 @@ impl Default for PingoraRequestCtx {
             admitted_websocket: None,
             #[cfg(feature = "pingora")]
             listener_name: ::metrics::SharedString::const_str("unknown"),
+            #[cfg(feature = "path-normalization")]
+            canonical_paths: None,
             overload: None,
             _connection_permit: None,
             _global_connection_permit: None,
@@ -1434,6 +1445,31 @@ mod tests {
             Arc::ptr_eq(&loaded, &pipeline_a),
             "unpinned ctx should fall back to current ArcSwap value"
         );
+    }
+
+    #[cfg(feature = "path-normalization")]
+    #[test]
+    fn path_handling_stays_with_the_pinned_pipeline() {
+        use praxis_core::path::{CanonicalPaths, PathParameters};
+
+        let kept = CanonicalPaths {
+            path_parameters: PathParameters::Keep,
+            ..CanonicalPaths::default()
+        };
+        let registry = FilterRegistry::with_builtins();
+        let mut strict = FilterPipeline::build(&mut [], &registry).unwrap();
+        strict.set_canonical_paths(Some(CanonicalPaths::default()));
+        let swap = arc_swap::ArcSwap::from_pointee(strict);
+        let mut active = default_ctx();
+        active.pin_pipeline(&swap);
+        let mut relaxed = FilterPipeline::build(&mut [], &registry).unwrap();
+        relaxed.set_canonical_paths(Some(kept));
+        swap.store(Arc::new(relaxed));
+        active.pin_pipeline(&swap);
+        let mut fresh = default_ctx();
+        fresh.pin_pipeline(&swap);
+        assert_eq!(active.canonical_paths, Some(CanonicalPaths::default()));
+        assert_eq!(fresh.canonical_paths, Some(kept));
     }
 
     #[test]

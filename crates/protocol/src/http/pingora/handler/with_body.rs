@@ -361,6 +361,13 @@ impl ProxyHttp for PingoraHttpHandler {
                 return connect::handle(forward_proxy, &pipeline, session, ctx).await;
             }
             connect::set_forward_host(session)?;
+            // A forwarded target belongs to its destination: path and query
+            // go upstream as received. One the pipeline routes to its own
+            // upstream must already be canonical (`connect::forward_egress`).
+            #[cfg(feature = "path-normalization")]
+            if ctx.canonical_paths.is_some() && connect::is_absolute_form(session) {
+                ctx.canonical_paths = None;
+            }
         }
         if Box::pin(request_filter::execute(&pipeline, session, ctx)).await? {
             return Ok(true);

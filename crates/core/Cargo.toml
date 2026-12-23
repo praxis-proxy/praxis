@@ -66,8 +66,9 @@ forward-proxy = []
 # an end-to-end review precedes promotion out of experimental.
 jobs-config = []
 # Listener `path_normalization` and `escaped_slashes` settings and the
-# rule-path check they drive. Off by default; experimental. Without this
-# feature both keys are unknown. Request admission does not apply them yet.
+# rule-path checks they drive. Off by default; experimental. Without this
+# feature both keys are unknown. The protocol crate's feature of the same name
+# canonicalizes request paths under them.
 path-normalization = []
 spiffe = ["praxis-tls/spiffe"]
 test-support = []

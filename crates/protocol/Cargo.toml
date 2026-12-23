@@ -71,6 +71,10 @@ hedged-requests = []
 # block. Off by default; turns on the config key in the core crate. The server
 # feature of the same name also turns on `experimental`.
 forward-proxy = ["pingora", "praxis-core/forward-proxy"]
+# Request-path canonicalization on `path_normalization: canonical` listeners,
+# in both backends. Off by default; the server feature of the same name also
+# turns on `experimental`.
+path-normalization = ["praxis-core/path-normalization", "praxis-filter/path-normalization"]
 # The `policy` filter (Praxis Policy Engine) in the filter crate this crate
 # embeds. Off by default at the library level, like the other forwards here;
 # the `praxis-proxy` binary turns it on via its own default. A library consumer

@@ -281,6 +281,8 @@ fn reject_http_only_fields(listener: &Listener) -> Result<(), ProxyError> {
         ("path_normalization", listener.path_normalization.is_some()),
         #[cfg(feature = "path-normalization")]
         ("escaped_slashes", listener.escaped_slashes.is_some()),
+        #[cfg(feature = "path-normalization")]
+        ("path_parameters", listener.path_parameters.is_some()),
     ];
     http_only.iter().find(|(_, set)| *set).map_or(Ok(()), |(field, _)| {
         Err(ProxyError::Config(format!(
@@ -540,7 +542,11 @@ upgrade_policy:
     #[cfg(feature = "path-normalization")]
     #[test]
     fn tcp_listener_rejects_path_settings() {
-        for line in ["path_normalization: canonical", "escaped_slashes: keep"] {
+        for line in [
+            "path_normalization: canonical",
+            "escaped_slashes: keep",
+            "path_parameters: keep",
+        ] {
             let yaml =
                 format!("name: db\naddress: \"127.0.0.1:5432\"\nprotocol: tcp\nupstream: \"10.0.0.1:5432\"\n{line}\n");
             let listener: Listener = serde_yaml::from_str(&yaml).unwrap();

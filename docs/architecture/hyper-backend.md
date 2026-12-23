@@ -87,6 +87,9 @@ loop, the replay buffer, and error classification.
 2. **Admission and validation.** Memory, file-descriptor, global and
    per-listener limits, then the request-validation rules (Host, duplicate
    framing headers, obs-fold, reserved headers, `..` paths, `Max-Forwards`).
+   On a `path_normalization: canonical` listener (experimental
+   `path-normalization` feature), the path is then rewritten to its canonical
+   form, or refused with 400, as on Pingora. See [Request Path Normalization].
 3. **Request pipeline** in the configured body mode: a `StreamBuffer` filter
    pre-reads the whole body before upstream selection, `SizeLimit` counts and
    rejects, `Stream` forwards chunk by chunk.
@@ -232,3 +235,5 @@ integration and resilience suites to pass on hyper.
 
 [hyper]: https://github.com/hyperium/hyper
 [tokio-rustls]: https://github.com/rustls/tokio-rustls
+
+[Request Path Normalization]: ../operating/configuration.md#request-path-normalization

@@ -1,0 +1,73 @@
+# Request Path Normalization
+#
+# Canonicalize request paths before the filters run, so the router,
+# conditions, filters and the upstream all see one spelling of each path.
+# Requires the experimental `path-normalization` build feature.
+#
+# The `api` listener routes /admin and /api to separate backends. Every
+# spelling of a path reaches the same route, and spellings the listener
+# refuses are answered with 400 before any filter runs:
+#
+#   /%61pi//users/./42?q=%61 -> api backend sees /api/users/42?q=%61
+#   /%61dmin/stats           -> admin backend sees /admin/stats
+#   /api/a%2Fb               -> 400 (escaped slash)
+#   /api/%2e%2e/admin        -> 400 (dot-dot segment)
+#   /api/..;/admin           -> 400 (dot segment with parameters)
+#   /admin;x/stats           -> 400 (path parameter, which a servlet
+#                               upstream strips; path_parameters: keep
+#                               passes it)
+#
+# The `gitlab` listener keeps an escaped slash inside a segment, as GitLab
+# project IDs need, and uppercases its hex:
+#
+#   /api/v4/projects/group%2fproject
+#     -> api backend sees /api/v4/projects/group%2Fproject
+#
+# Usage:
+#   cargo run -p praxis-proxy --features path-normalization -- \
+#     -c examples/configs/security/path-normalization.yaml
+#   curl --path-as-is 'http://localhost:8080/%61pi//users/./42?q=%61'
+#   curl http://localhost:8080/api/a%2Fb
+#   curl http://localhost:8081/api/v4/projects/group%2fproject
+
+listeners:
+  - name: api
+    address: "127.0.0.1:8080"
+    filter_chains: [api]
+    path_normalization: canonical
+
+  - name: gitlab
+    address: "127.0.0.1:8081"
+    filter_chains: [gitlab]
+    path_normalization: canonical
+    escaped_slashes: keep
+
+filter_chains:
+  - name: api
+    filters:
+      - filter: router
+        routes:
+          - path_prefix: "/admin"
+            cluster: admin
+          - path_prefix: "/api"
+            cluster: backend
+      - filter: load_balancer
+        clusters:
+          - name: admin
+            endpoints: ["127.0.0.1:3001"]
+          - name: backend
+            endpoints: ["127.0.0.1:3000"]
+
+  - name: gitlab
+    filters:
+      - filter: router
+        routes:
+          - path_prefix: "/api/v4"
+            cluster: gitlab
+      - filter: load_balancer
+        clusters:
+          - name: gitlab
+            endpoints: ["127.0.0.1:3000"]
+
+insecure_options:
+  allow_private_endpoints: true # example proxies to local backends

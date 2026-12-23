@@ -245,7 +245,11 @@ fn path_settings_yaml(settings: &str) -> String {
 #[cfg(not(feature = "path-normalization"))]
 #[test]
 fn path_settings_are_unknown_without_the_feature() {
-    for setting in ["path_normalization: none", "escaped_slashes: reject"] {
+    for setting in [
+        "path_normalization: none",
+        "escaped_slashes: reject",
+        "path_parameters: reject",
+    ] {
         let error = Config::from_yaml(&path_settings_yaml(setting)).unwrap_err();
         let (name, _) = setting.split_once(':').unwrap();
         let message = error.to_string();
@@ -256,20 +260,47 @@ fn path_settings_are_unknown_without_the_feature() {
 #[cfg(feature = "path-normalization")]
 #[test]
 fn path_settings_defaults_and_explicit_values() {
-    use praxis_core::{config::PathNormalization, path::EscapedSlashes};
+    use praxis_core::{
+        config::PathNormalization,
+        path::{EscapedSlashes, PathParameters},
+    };
 
-    for (settings, mode, slashes) in [
-        ("", PathNormalization::None, EscapedSlashes::Reject),
+    for (settings, mode, slashes, parameters) in [
         (
-            "path_normalization: canonical\n    escaped_slashes: keep",
+            "",
+            PathNormalization::None,
+            EscapedSlashes::Reject,
+            PathParameters::Reject,
+        ),
+        (
+            "path_normalization: canonical\n    escaped_slashes: keep\n    path_parameters: keep",
             PathNormalization::Canonical,
             EscapedSlashes::Keep,
+            PathParameters::Keep,
+        ),
+        (
+            "path_normalization: canonical\n    path_parameters: reject",
+            PathNormalization::Canonical,
+            EscapedSlashes::Reject,
+            PathParameters::Reject,
         ),
     ] {
         let config = Config::from_yaml(&path_settings_yaml(settings)).unwrap();
         assert_eq!(config.listeners[0].path_normalization(), mode);
         assert_eq!(config.listeners[0].escaped_slashes(), slashes);
+        assert_eq!(config.listeners[0].path_parameters(), parameters);
     }
+}
+
+#[cfg(feature = "path-normalization")]
+#[test]
+fn path_parameters_rejects_unknown_values() {
+    let error = Config::from_yaml(&path_settings_yaml("path_parameters: strip")).unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("unknown variant") && message.contains("`reject`") && message.contains("`keep`"),
+        "{message}"
+    );
 }
 
 #[cfg(feature = "path-normalization")]
@@ -280,7 +311,11 @@ fn path_settings_are_http_only() {
         #[cfg(feature = "udp-proxy")]
         ("udp", "has no UDP semantics"),
     ] {
-        for setting in ["path_normalization: none", "escaped_slashes: reject"] {
+        for setting in [
+            "path_normalization: none",
+            "escaped_slashes: reject",
+            "path_parameters: reject",
+        ] {
             let yaml = format!(
                 "listeners:
   - name: dns
