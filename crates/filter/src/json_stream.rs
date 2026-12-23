@@ -208,15 +208,45 @@ impl JsonFieldScan {
     /// a terminal state that cheaply ignores the rest of this and any later
     /// call, rather than failing anything.
     pub(crate) fn feed(&mut self, chunk: &[u8]) {
-        if matches!(self.phase, Phase::Failed | Phase::Done) {
-            return;
-        }
-        for &byte in chunk {
-            self.step(byte);
+        let mut rest = chunk;
+        while let Some(&byte) = rest.first() {
             if matches!(self.phase, Phase::Failed | Phase::Done) {
                 return;
             }
+            let consumed = match self.skip_unwatched_value(rest) {
+                0 => {
+                    self.step(byte);
+                    1
+                },
+                skipped => skipped,
+            };
+            rest = rest.get(consumed..).unwrap_or_default();
         }
+    }
+
+    /// Skip as much of `bytes` as belongs to an unwatched value, returning
+    /// how many bytes were consumed; `0` when the scan is not inside one, or
+    /// when a bare scalar ends right before `bytes`.
+    ///
+    /// The hot path: nearly every byte of a real response sits inside a value
+    /// no candidate names, such as `choices`. [`ValueScan::skip`] jumps
+    /// between the bytes that can change its state, where [`Self::step`] would
+    /// move the whole [`Phase`] through a full grammar dispatch per byte. A
+    /// captured value stays on the per-byte path, which enforces
+    /// [`MAX_CAPTURE_BYTES`] and [`MAX_DEPTH`] at every byte; a capture that
+    /// overflows drops to `None` and joins this path.
+    fn skip_unwatched_value(&mut self, bytes: &[u8]) -> usize {
+        let Phase::InValue { scan, capture: None } = &mut self.phase else {
+            return 0;
+        };
+        let (consumed, ended) = scan.skip(bytes);
+        if ended {
+            // A bare scalar's delimiter is not consumed, so the caller steps
+            // it next in `AfterValue`, exactly as `StepOutcome::DoneBefore`
+            // re-processes it on the per-byte path.
+            self.phase = Phase::AfterValue;
+        }
+        consumed
     }
 
     /// Finish the scan and return whatever fields resolved.
@@ -539,6 +569,53 @@ impl ValueScan {
         }
     }
 
+    /// Consume the longest prefix of `bytes` that belongs to this value,
+    /// returning how many bytes it consumed and whether the value ended.
+    ///
+    /// Equivalent to calling [`step`](Self::step) on each byte in turn, but
+    /// only the bytes [`next_significant`](Self::next_significant) finds are
+    /// stepped; every byte between them is a plain
+    /// [`StepOutcome::Continue`] that leaves the state as it was. A value
+    /// closed by its last byte counts that byte as consumed. A bare scalar's
+    /// delimiter does not: the caller re-processes it in the enclosing
+    /// grammar, so `(0, true)` means the scalar ended before `bytes`.
+    fn skip(&mut self, bytes: &[u8]) -> (usize, bool) {
+        let mut pos = 0_usize;
+        while let Some(rest) = bytes.get(pos..).filter(|rest| !rest.is_empty()) {
+            let Some(offset) = self.next_significant(rest) else {
+                return (bytes.len(), false);
+            };
+            pos = pos.saturating_add(offset);
+            let Some(&byte) = bytes.get(pos) else {
+                return (bytes.len(), false);
+            };
+            match self.step(byte) {
+                StepOutcome::Continue => pos = pos.saturating_add(1),
+                StepOutcome::Done => return (pos.saturating_add(1), true),
+                StepOutcome::DoneBefore => return (pos, true),
+            }
+        }
+        (pos, false)
+    }
+
+    /// Offset of the first byte in `bytes` that can change this state, or
+    /// `None` when every byte is a plain [`StepOutcome::Continue`].
+    ///
+    /// Must stay in step with [`step`](Self::step): a byte this skips over is
+    /// one that `step` would consume without changing state.
+    fn next_significant(self, bytes: &[u8]) -> Option<usize> {
+        match self {
+            Self::InString { escaped: true, .. } => (!bytes.is_empty()).then_some(0),
+            Self::InString { escaped: false, .. } => bytes.iter().position(|&byte| byte == b'"' || byte == b'\\'),
+            Self::InContainer { .. } => bytes
+                .iter()
+                .position(|&byte| matches!(byte, b'"' | b'{' | b'}' | b'[' | b']')),
+            Self::BareScalar => bytes
+                .iter()
+                .position(|&byte| matches!(byte, b',' | b'}' | b']') || is_json_whitespace(byte)),
+        }
+    }
+
     /// Advance while inside a string literal at the remembered `depth`.
     fn step_in_string(&mut self, depth: u32, escaped: bool, byte: u8) -> StepOutcome {
         if escaped {
@@ -638,6 +715,49 @@ mod tests {
         scan.finish()
     }
 
+    /// Feed `body` one [`JsonFieldScan::step`] per byte, the way the scan ran
+    /// before [`JsonFieldScan::feed`] learned to skip unwatched values: the
+    /// reference the fast path must agree with.
+    fn scan_bytewise(candidates: &'static [&'static str], body: &[u8]) -> HashMap<&'static str, Bytes> {
+        let mut scan = JsonFieldScan::new(candidates);
+        for &byte in body {
+            if matches!(scan.phase, Phase::Failed | Phase::Done) {
+                break;
+            }
+            scan.step(byte);
+        }
+        scan.finish()
+    }
+
+    /// Keys a generated document may use: candidates, a non-candidate, and an
+    /// escaped spelling of a candidate that must never match.
+    fn generated_key() -> impl Strategy<Value = &'static str> {
+        prop::sample::select(vec!["usage", "marker", "x", r"us\u0061ge"])
+    }
+
+    /// JSON text whose strings carry escapes and structural bytes, nested a
+    /// few levels deep.
+    fn generated_value() -> impl Strategy<Value = String> {
+        let leaf = prop_oneof![
+            any::<i32>().prop_map(|n| n.to_string()),
+            Just("true".to_owned()),
+            Just("null".to_owned()),
+            "[a-z{}\\[\\],:\" \\\\]{0,8}".prop_map(|s| serde_json::to_string(&s).unwrap_or_default()),
+        ];
+        leaf.prop_recursive(4, 32, 4, |inner| {
+            prop_oneof![
+                prop::collection::vec(inner.clone(), 0..4).prop_map(|items| format!("[{}]", items.join(","))),
+                prop::collection::vec((generated_key(), inner), 0..4).prop_map(|pairs| generated_object(&pairs)),
+            ]
+        })
+    }
+
+    /// A JSON object of `pairs`, in order.
+    fn generated_object(pairs: &[(&str, String)]) -> String {
+        let members: Vec<String> = pairs.iter().map(|(key, value)| format!(r#""{key}":{value}"#)).collect();
+        format!("{{{}}}", members.join(","))
+    }
+
     /// `depth` opening brackets followed by as many closing ones.
     fn nested_arrays(depth: u32) -> String {
         let mut out = String::new();
@@ -672,6 +792,51 @@ mod tests {
         assert_eq!(
             resolved.get("usage").map(AsRef::as_ref),
             Some(br#"{"total_tokens":42}"#.as_slice())
+        );
+    }
+
+    #[test]
+    fn an_escape_split_across_chunks_inside_an_unwatched_string_is_skipped_whole() {
+        let mut scan = JsonFieldScan::new(USAGE);
+        scan.feed(br#"{"x":"a\"#);
+        scan.feed(br#""} \\","usage":1}"#);
+        assert_eq!(
+            scan.finish().get("usage").map(AsRef::as_ref),
+            Some(b"1".as_slice()),
+            "an escaped quote whose backslash ends one chunk must not close the skipped string"
+        );
+    }
+
+    #[test]
+    fn an_unwatched_scalar_whose_delimiter_starts_the_next_chunk_ends_there() {
+        let mut scan = JsonFieldScan::new(USAGE);
+        scan.feed(br#"{"x":12345"#);
+        scan.feed(br#","usage":2}"#);
+        assert_eq!(
+            scan.finish().get("usage").map(AsRef::as_ref),
+            Some(b"2".as_slice()),
+            "the delimiter that ends a skipped scalar is re-read by the root grammar"
+        );
+    }
+
+    #[test]
+    fn an_unwatched_container_holding_structural_bytes_in_strings_is_skipped_whole() {
+        let body = br#"{"choices":[{"content":"}]{[\"usage\":9"},[1,{"a":[]}]],"usage":{"total_tokens":3}}"#;
+        assert_eq!(
+            scan_whole(USAGE, body).get("usage").map(AsRef::as_ref),
+            Some(br#"{"total_tokens":3}"#.as_slice()),
+            "brackets and a quoted `usage` inside a skipped container's strings must not end it early"
+        );
+    }
+
+    #[test]
+    fn a_large_unwatched_value_is_skipped_in_one_feed() {
+        let filler = "x".repeat(MAX_CAPTURE_BYTES * 4);
+        let body = format!(r#"{{"choices":[{{"content":"{filler}"}}],"usage":{{"total_tokens":4}}}}"#);
+        assert_eq!(
+            scan_whole(USAGE, body.as_bytes()).get("usage").map(AsRef::as_ref),
+            Some(br#"{"total_tokens":4}"#.as_slice()),
+            "a value far past the capture cap is skipped, not captured, and the later field still resolves"
         );
     }
 
@@ -1147,6 +1312,35 @@ mod tests {
                 "the usage value must resolve verbatim whatever its type and surrounding whitespace"
             );
             prop_assert_eq!(whole, chunked, "a chunked feed must resolve identically to a single-shot feed");
+        }
+
+        #[test]
+        fn skipping_unwatched_values_matches_the_bytewise_scan_on_valid_documents(
+            pairs in prop::collection::vec((generated_key(), generated_value()), 0..6),
+            chunk_len in 1_usize..33,
+        ) {
+            let body = generated_object(&pairs);
+            let reference = scan_bytewise(USAGE_AND_MARKER, body.as_bytes());
+            prop_assert_eq!(
+                scan_chunked(USAGE_AND_MARKER, body.as_bytes(), chunk_len),
+                reference,
+                "skipping unwatched values must resolve exactly what stepping every byte resolves: {}",
+                body
+            );
+        }
+
+        #[test]
+        fn skipping_unwatched_values_matches_the_bytewise_scan_on_malformed_documents(
+            body in "\\{[a-z0-9{}\\[\\],:\" \\\\]{0,48}",
+            chunk_len in 1_usize..17,
+        ) {
+            let reference = scan_bytewise(USAGE_AND_MARKER, body.as_bytes());
+            prop_assert_eq!(
+                scan_chunked(USAGE_AND_MARKER, body.as_bytes(), chunk_len),
+                reference,
+                "skipping must fail open exactly where stepping every byte does: {}",
+                body
+            );
         }
     }
 }
