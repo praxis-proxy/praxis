@@ -110,6 +110,12 @@ impl PriorityLevels {
             .and_then(|tier| tier.strategy.select_weighted(hash_key, health, exclude, weights))
     }
 
+    /// Account for a direct backup wherever this address participates in selection.
+    #[cfg(feature = "connect-failure-reselection")]
+    pub(super) fn reserve_direct(&self, addr: &str) -> bool {
+        self.tiers.iter().any(|tier| tier.strategy.reserve_direct(addr))
+    }
+
     /// Propagate release to all tier strategies.
     pub(crate) fn release(&self, addr: &str) {
         for tier in &self.tiers {

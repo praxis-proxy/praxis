@@ -117,6 +117,16 @@ impl Subset {
         !self.subset_addresses.is_empty() && self.subset_addresses.iter().all(|addr| !state.is_address_healthy(addr))
     }
 
+    /// Account for a direct backup wherever this address participates in selection.
+    #[cfg(feature = "connect-failure-reselection")]
+    pub(super) fn reserve_direct(&self, addr: &str) -> bool {
+        let subset = self
+            .subset_strategy
+            .as_ref()
+            .is_some_and(|inner| inner.reserve_direct(addr));
+        self.fallback_strategy.reserve_direct(addr) || subset
+    }
+
     /// Propagate release to inner strategies.
     /// Release is forwarded to both inner strategies because the composite
     /// cannot know which one served the request. With counter-based inner

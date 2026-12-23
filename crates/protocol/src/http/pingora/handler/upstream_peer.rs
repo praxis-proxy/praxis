@@ -210,6 +210,12 @@ pub(in crate::http) async fn prepare_attempt(ctx: &mut PingoraRequestCtx) -> Res
         tokio::time::sleep(backoff).await;
     }
 
+    #[cfg(feature = "connect-failure-reselection")]
+    if let Some(mut upstream) = super::connect_failure::retry_target(ctx) {
+        apply_per_try_timeout(ctx, &mut upstream);
+        ctx.upstream_for_retry = Some(upstream);
+    }
+
     if ctx.reselect_on_retry {
         ctx.reselect_on_retry = false;
         let prior_sni = ctx.prior_attempt_sni.take();
@@ -251,7 +257,7 @@ pub(in crate::http) async fn prepare_attempt(ctx: &mut PingoraRequestCtx) -> Res
 
     if ctx.upstream_for_retry.is_some() {
         // Record that a peer was resolved for this attempt. Sticky for the
-        // request: a later retry that clears upstream_for_retry to force
+        // destination: a later retry that clears upstream_for_retry to force
         // reselection must not erase the "upstream was contacted" signal that
         // response-phase health accounting relies on.
         ctx.upstream_contacted = true;

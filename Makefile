@@ -193,7 +193,7 @@ check-features-pingora: ## check components and individual Pingora features
 	@for f in policy-builtins config-reload admin-api otel basic-auth-filter bandwidth \
 	          cloud-events-filter upstream-binding iterative-request-router \
 	          router-json-aliases slow-start bound-upstream-request-body chain-binding spiffe \
-	          udp-proxy access-log-syslog hedged-requests tls-health-check forward-proxy overload-actions runtime-services composition-config path-normalization; do \
+	          udp-proxy access-log-syslog hedged-requests tls-health-check forward-proxy overload-actions runtime-services composition-config connect-failure-reselection path-normalization; do \
 		echo "== cargo check -p praxis-proxy --no-default-features --features pingora,$$f --all-targets =="; \
 		cargo check -p praxis-proxy --no-default-features --features "pingora,$$f" --all-targets || exit 1; \
 	done
@@ -868,7 +868,8 @@ HYPER_CARGO_ARGS        := -p praxis-proxy --no-default-features --features $(HY
 # TLS health probes and the forward-proxy runtime select Pingora's transport
 # and cannot join a hyper build.
 hyper-suite-features = $(shell $(XTASK_FIPS) features --except pingora --except tls-health-check \
-	--except forward-proxy --except managed-websocket $(POLICY_FIPS_EXCEPT) $(foreach pkg,$(1),-p $(pkg)))
+	--except forward-proxy --except managed-websocket --except connect-failure-reselection \
+	$(POLICY_FIPS_EXCEPT) $(foreach pkg,$(1),-p $(pkg)))
 HYPER_BIN               := PRAXIS_BIN=$(abspath $(HYPER_TARGET_DIR))/debug/praxis
 # The parity record: tests that do not pass on hyper yet, one per line with
 # its bucket in a comment, skipped by name so the suites stay untouched. A
@@ -1267,6 +1268,7 @@ publish: ## publish the release crates to crates.io
 # binary and xtask is a dev tool, so both are excluded here too.
 COVERAGE_MIN  := 97
 LLVM_COV_ARGS := --workspace \
+	--features praxis-proxy/connect-failure-reselection,praxis-tests-integration/connect-failure-reselection \
 	--exclude praxis-tests-benches \
 	--exclude praxis-tests-conformance \
 	--exclude xtask \

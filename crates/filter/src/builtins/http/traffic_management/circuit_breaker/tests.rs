@@ -223,6 +223,28 @@ async fn on_request_passes_when_no_cluster() {
     );
 }
 
+#[cfg(feature = "connect-failure-reselection")]
+#[tokio::test]
+async fn successful_backup_does_not_clear_the_failed_primary_dial() {
+    let filter = make_filter(1, 30);
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut resp = crate::test_utils::make_response();
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.cluster = Some(Arc::from("backend"));
+    ctx.current_filter_id = Some(0);
+    drop(filter.on_request(&mut ctx).await.unwrap());
+    CircuitBreakerFilter::record_reselection_failure(&mut ctx.filter_state, "backend");
+    ctx.cluster = Some(Arc::from("backup"));
+    ctx.response_header = Some(&mut resp);
+    drop(filter.on_response(&mut ctx).await.unwrap());
+    ctx.cluster = Some(Arc::from("backend"));
+    let action = filter.on_request(&mut ctx).await.unwrap();
+    assert!(
+        matches!(action, FilterAction::Reject(_)),
+        "the failed dial must open the primary breaker"
+    );
+}
+
 #[tokio::test]
 async fn on_response_records_server_error_as_failure() {
     let filter = make_filter(2, 30);

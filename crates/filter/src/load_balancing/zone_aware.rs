@@ -101,6 +101,16 @@ impl ZoneAware {
         self.all_strategy.select_weighted(hash_key, health, exclude, weights)
     }
 
+    /// Account for a direct backup wherever this address participates in selection.
+    #[cfg(feature = "connect-failure-reselection")]
+    pub(super) fn reserve_direct(&self, addr: &str) -> bool {
+        let local = self
+            .local_strategy
+            .as_ref()
+            .is_some_and(|inner| inner.reserve_direct(addr));
+        self.all_strategy.reserve_direct(addr) || local
+    }
+
     /// Propagate release to both inner strategies.
     /// Release is forwarded to both inner strategies because the composite
     /// cannot know which one served the request. With counter-based inner

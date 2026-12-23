@@ -20,6 +20,7 @@ name = "forward_proxy_attribution"
 required-features = ["forward-proxy", "cloud-events-filter"]
 
 [features]
+connect-failure-reselection = ["pingora", "praxis/connect-failure-reselection"]
 udp-proxy = ["praxis-test-utils/udp-proxy"]
 # Exercise embedded managed WebSocket filters on Pingora.
 managed-websocket = ["pingora", "praxis-protocol/managed-websocket"]

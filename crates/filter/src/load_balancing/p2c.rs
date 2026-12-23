@@ -42,10 +42,7 @@ pub(crate) struct PowerOfTwoChoices {
     /// `endpoints`.
     counters: Vec<AtomicUsize>,
 
-    /// Address-to-position lookup for [`release`], the only entry point
-    /// keyed by address.
-    ///
-    /// [`release`]: Self::release
+    /// Address-to-position lookup for active request accounting.
     index_by_addr: HashMap<Arc<str>, usize>,
 
     /// Deduplicated endpoint list with weights.
@@ -235,9 +232,14 @@ impl PowerOfTwoChoices {
         }
     }
 
+    /// Resolve an exact managed address without picking an endpoint.
+    pub(super) fn counter(&self, addr: &str) -> Option<&AtomicUsize> {
+        self.index_by_addr.get(addr).and_then(|pos| self.counters.get(*pos))
+    }
+
     /// Decrement the in-flight counter for `addr` after a response.
     pub(crate) fn release(&self, addr: &str) {
-        if let Some(counter) = self.index_by_addr.get(addr).and_then(|pos| self.counters.get(*pos)) {
+        if let Some(counter) = self.counter(addr) {
             _ = counter.fetch_update(Ordering::Release, Ordering::Relaxed, |v| Some(v.saturating_sub(1)));
         }
     }

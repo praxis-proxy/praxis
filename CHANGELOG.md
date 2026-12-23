@@ -19,6 +19,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- Experimental `connect-failure-reselection` API: embedded routers can replace
+  one application destination after an admitted connection retry, before any
+  upstream request forwarding. Replacement keeps the original retry policy,
+  budget and deadline, and carries its own transport and header changes.
+
 - Experimental `path-normalization` feature: HTTP listeners take
   `path_normalization: none | canonical` (default `none`) and
   `escaped_slashes: reject | keep` (default `reject`), refused on TCP and UDP
@@ -49,6 +54,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   must use `BoundUpstreamMatch` in place of `ApplicationMatch`. Set `cluster: None`
   to keep matching only the application protocol or provider. Implementations of
   `HttpFilter::nested_bound_upstream_matchers` must return `Vec<(String, BoundUpstreamMatch)>`.
+
 - Experimental `cluster-grpc` library support lets external filters construct
   a single-RPC Tower service from a named cluster for tonic clients. It reuses
   cluster admission, endpoint selection, checked DNS, TLS/mTLS and the existing

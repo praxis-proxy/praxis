@@ -155,6 +155,27 @@ impl Strategy {
         }
     }
 
+    /// Count a direct backup in the same selectors that will receive its release.
+    #[cfg(feature = "connect-failure-reselection")]
+    pub(crate) fn reserve_direct(&self, addr: &str) -> bool {
+        use std::sync::atomic::Ordering;
+
+        let counter = match self {
+            Self::LeastConnections(lc) => lc.counter(addr),
+            Self::PowerOfTwoChoices(p2c) => p2c.counter(addr),
+            Self::Subset(subset) => return subset.reserve_direct(addr),
+            Self::ZoneAware(zones) => return zones.reserve_direct(addr),
+            Self::Priority(tiers) => return tiers.reserve_direct(addr),
+            Self::RoundRobin(_) | Self::ConsistentHash(_) | Self::Random(_) | Self::Maglev(_) | Self::RingHash(_) => {
+                None
+            },
+        };
+        counter.is_some_and(|load| {
+            load.fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| value.checked_add(1))
+                .is_ok()
+        })
+    }
+
     /// Called after a response arrives so that strategies that track in-flight
     /// request counts (e.g. `LeastConnections`) can decrement their counter.
     pub(crate) fn release(&self, addr: &str) {
@@ -404,6 +425,36 @@ mod tests {
             matches!(strategy, Strategy::PowerOfTwoChoices(_)),
             "SimpleStrategy::PowerOfTwoChoices should produce Strategy::PowerOfTwoChoices"
         );
+    }
+
+    #[cfg(feature = "connect-failure-reselection")]
+    #[test]
+    fn direct_load_counts_p2c_and_composite_endpoints() {
+        let inner = SimpleStrategy::LeastConnections;
+        let addr = "10.0.0.1:80";
+        for strategy in [
+            build_simple_strategy(&SimpleStrategy::PowerOfTwoChoices, make_endpoints()),
+            Strategy::Priority(PriorityLevels::new(make_endpoints(), &inner, 140)),
+            Strategy::ZoneAware(ZoneAware::new(make_endpoints(), "local", &inner, 50)),
+            Strategy::Subset(Subset::new(
+                make_endpoints(),
+                &HashMap::new(),
+                &inner,
+                SubsetFallbackPolicy::AnyEndpoint,
+            )),
+        ] {
+            assert!(!strategy.reserve_direct("unmanaged:80"));
+            assert!(strategy.reserve_direct(addr));
+            if let Strategy::PowerOfTwoChoices(p2c) = &strategy {
+                assert_eq!(p2c.counter_for(addr).load(Ordering::Relaxed), 1);
+                strategy.release(addr);
+                assert_eq!(p2c.counter_for(addr).load(Ordering::Relaxed), 0);
+            } else {
+                assert_eq!(strategy.select(None, None, &[]).as_deref(), Some("10.0.0.2:80"));
+                strategy.release(addr);
+                strategy.release("10.0.0.2:80");
+            }
+        }
     }
 
     #[test]

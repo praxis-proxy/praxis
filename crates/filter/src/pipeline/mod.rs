@@ -627,6 +627,59 @@ impl FilterPipeline {
         self.filters.iter().any(|pf| pf.filter.name() == type_name)
     }
 
+    /// Count a direct backup in each load balancer managing that cluster and address.
+    /// Keep the returned leases until the request completes or is cancelled.
+    #[cfg(feature = "connect-failure-reselection")]
+    pub fn reserve_replacement_endpoints(&self, cluster: &str, address: &Arc<str>) -> Vec<crate::EndpointLease> {
+        let mut leases = Vec::new();
+        for_each_pipeline_filter(&self.filters, &mut |entry| {
+            if let AnyFilter::Http(filter) = &entry.filter
+                && let Some(lease) = filter.reserve_replacement_endpoint(cluster, address)
+            {
+                leases.push(lease);
+            }
+        });
+        leases
+    }
+
+    /// Reserve a direct retry against the replacement cluster's connection
+    /// limit. Return no new lease when uncapped or when the current
+    /// admission holds the same counter. Multiple distinct caps remain
+    /// ambiguous even when the replacement has the original cluster name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the cluster is full or multiple load balancers
+    /// declare separate limits for the same destination.
+    #[cfg(feature = "connect-failure-reselection")]
+    pub fn reserve_replacement(
+        &self,
+        cluster: &str,
+        current: Option<&praxis_core::retry::AdmissionLease>,
+    ) -> Result<Option<Arc<praxis_core::retry::AdmissionLease>>, crate::ReplacementAdmissionError> {
+        let mut limits = Vec::new();
+        for_each_pipeline_filter(&self.filters, &mut |entry| {
+            if let AnyFilter::Http(filter) = &entry.filter
+                && let Some(limit) = filter.replacement_capacity(cluster)
+                && !limits.iter().any(|existing| Arc::ptr_eq(existing, &limit))
+            {
+                limits.push(limit);
+            }
+        });
+        match limits.as_slice() {
+            [] => Ok(None),
+            [limit]
+                if current.is_some_and(|held| !held.is_released() && std::ptr::eq(held.state(), limit.as_ref())) =>
+            {
+                Ok(None)
+            },
+            [limit] => praxis_core::retry::AdmissionLease::claim(limit)
+                .map(Some)
+                .ok_or(crate::ReplacementAdmissionError::Full),
+            _ => Err(crate::ReplacementAdmissionError::Ambiguous),
+        }
+    }
+
     /// Whether a filter at any depth binds a routed credential.
     pub(crate) fn binds_route_credential(&self) -> bool {
         /// Whether `node` or a filter in its branches binds one.

@@ -154,6 +154,32 @@ async fn on_request_sets_upstream_least_connections() {
     assert!(ctx.upstream.is_some(), "upstream should be set by least connections");
 }
 
+#[cfg(feature = "connect-failure-reselection")]
+#[tokio::test]
+async fn direct_backup_load_steers_managed_picks_until_its_lease_drops() {
+    let cluster = cluster_with_strategy(
+        "web",
+        &["127.0.0.1:8080", "127.0.0.1:8081"],
+        LoadBalancerStrategy::Simple(SimpleStrategy::LeastConnections),
+    );
+    let lb = LoadBalancerFilter::new(&[cluster]);
+    let address: Arc<str> = Arc::from("127.0.0.1:8080");
+    assert!(lb.reserve_replacement_endpoint("other", &address).is_none());
+    assert!(
+        lb.reserve_replacement_endpoint("web", &Arc::from("127.0.0.1:9876"))
+            .is_none()
+    );
+    let lease = lb.reserve_replacement_endpoint("web", &address).unwrap();
+    assert_eq!(least_connections_load(&lb, "web", &address), Some(1));
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.cluster = Some(Arc::from("web"));
+    drop(lb.on_request(&mut ctx).await.unwrap());
+    assert_eq!(&*ctx.upstream.as_ref().unwrap().address, "127.0.0.1:8081");
+    drop(lease);
+    assert_eq!(least_connections_load(&lb, "web", &address), Some(0));
+}
+
 #[tokio::test]
 async fn dropping_request_context_releases_least_connections_reservation() {
     let cluster = cluster_with_strategy(
