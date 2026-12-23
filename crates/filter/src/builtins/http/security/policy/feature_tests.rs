@@ -293,9 +293,10 @@ fn nonblank_environments_load() {
 fn a_valkey_dpop_replay_store_needs_a_valkey_session_store() {
     let (_dir, path) = write_policy(JWT_POLICY);
     let error = dpop_replay_error(&path);
+    assert!(error.contains("dpop_replay_store"), "the refusal must name the option");
     assert!(
-        error.contains("dpop_replay_store") && error.contains("global.session_store"),
-        "the refusal must name the option and the missing Valkey config: {error}"
+        error.contains("global.session_store"),
+        "the refusal must name the missing Valkey config"
     );
 }
 
@@ -311,9 +312,10 @@ fn a_valkey_dpop_replay_store_needs_a_valkey_session_store() {
 fn a_build_without_jwt_and_valkey_refuses_a_valkey_dpop_replay_store() {
     let (_dir, path) = write_policy(EMPTY_POLICY);
     let error = dpop_replay_error(&path);
+    assert!(error.contains("dpop_replay_store"), "the refusal must name the option");
     assert!(
-        error.contains("dpop_replay_store") && error.contains("policy-valkey"),
-        "the refusal must name the option and the features it needs: {error}"
+        error.contains("policy-valkey"),
+        "the refusal must name the features it needs"
     );
 }
 
