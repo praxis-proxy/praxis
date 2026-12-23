@@ -139,8 +139,9 @@ pub(super) struct CredentialState {
     /// Caller headers the bind removes, lowercase.
     deferred: BTreeSet<String>,
 
-    /// The header the bound credential was set in.
-    pub(super) header: Option<HeaderName>,
+    /// The header the bound credential was set in, and its value. The value
+    /// shares the upstream header's bytes; it finds echoes in the response.
+    pub(super) bound: Option<(HeaderName, HeaderValue)>,
 
     /// The plan the allow returned, until it is bound.
     pub(super) plan: Option<CredentialPlan>,
@@ -280,11 +281,11 @@ fn refused(code: &str) -> Refusal {
 // -----------------------------------------------------------------------------
 
 /// Remove the caller's credentials, then set the provider's, returning the
-/// header it was set in.
+/// header it was set in and its value.
 pub(super) fn apply(
     ctx: &mut HttpFilterContext<'_>,
     binding: &CredentialBinding,
-) -> Result<Option<HeaderName>, Refusal> {
+) -> Result<Option<(HeaderName, HeaderValue)>, Refusal> {
     remove_all(ctx, binding.removals());
     let Some((name, value)) = binding.header() else {
         return Ok(None);
@@ -296,21 +297,8 @@ pub(super) fn apply(
         ));
     };
     value.set_sensitive(true);
-    request_headers::set(ctx, name.clone(), value);
-    Ok(Some(name))
-}
-
-/// Remove the bound header from a response that echoes it, so the provider's
-/// key never reaches the client.
-pub(super) fn strip_echo(ctx: &mut HttpFilterContext<'_>, name: &HeaderName) {
-    let removed = ctx
-        .response_header
-        .as_mut()
-        .is_some_and(|response| response.headers.remove(name).is_some());
-    if removed {
-        ctx.response_headers_modified = true;
-        tracing::debug!(target: "policy.filter", header = %name, "removed an echoed provider credential");
-    }
+    request_headers::set(ctx, name.clone(), value.clone());
+    Ok(Some((name, value)))
 }
 
 /// Leave the removal of a caller header to the bind.

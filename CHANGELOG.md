@@ -398,6 +398,50 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   values with bytes that are not visible ASCII were dropped from what policy
   saw but still forwarded. They are now read as UTF-8, invalid bytes
   replaced by U+FFFD, so every header line stays visible to rules.
+- A `policy` request admitted on identity alone, such as an MCP `tools/list`,
+  `initialize` or notification beside entity routes, or an unclassified
+  request under `require_protocol_metadata: false`, now removes every request
+  header that an `assertions.request` entry targets or `strip:` matches. A
+  client could otherwise send a value under an asserted name, such as a forged
+  user header, or a credential listed under `strip:`, and the upstream
+  received it. These requests still set no asserted header and keep their
+  identity-only authorization.
+- A `policy` `tool:`, `prompt:`, `resource:` or `llm:` route whose only
+  declaration is `authentication:`, its own or one inherited from
+  `global.defaults.<entity>` or a group, now runs that authentication. Such a
+  policy installed no entity hook, so the request was admitted on the global
+  resolvers alone, and a route with `replace_inherited: true` accepted the
+  credential it replaced. These policies now buffer and classify the request
+  body, so they need the protocol classifier for MCP routes, and they refuse
+  `authorization:` on an `http:` route at load, as other entity policies do.
+- Inbound admission now removes the fields an HTTP/1 client's `Connection`
+  header nominates, and drops those nominations, before any filter runs
+  (RFC 9110 Section 7.6.1). Before, the nominations were applied only on the
+  upstream hop, after filters, so `Connection: authorization` or
+  `Connection: x-auth-user-id` removed a header that `policy`,
+  `credential_injection` or `headers` had set for the upstream. `close` and
+  the standard hop-by-hop names stay in `Connection`; `Host`,
+  `Content-Length`, `Forwarded` and `x-forwarded-*` are still never removed.
+  Filters no longer see a nominated field, so a credential sent in one is
+  not available to authentication.
+- A `policy` denial no longer sends the client the engine's reason for an
+  internal failure. Dependency, transport and configuration failures
+  (`delegation.*`, `elicitation.*` other than the pending and approved retry
+  signals, `metadata.*`, `session.*`, `gateway.*`, `config.*`, `plugin:*`,
+  `pdp:*`, the `auth.*` codes for an unavailable or misconfigured resolver,
+  and store, crypto and evaluation failures) could carry IdP, JWKS, Vault or
+  approval endpoint URLs, peer addresses and transport errors in the 401
+  body, the JSON-RPC `message` and `data`, the HTTP deny body and the
+  inference error envelope. These now show fixed text, drop `details` unless
+  they carry a `proto_error_code`, and log the full reason at warn. The
+  violation code, policy-authored reasons and `denyWith` are unchanged.
+- The `policy` filter removed only the routed credential's own header from
+  the response, so an upstream that echoed it under another name, or echoed
+  a delegated token or the caller's token, sent it to the client. The
+  response head now loses the header each delegated token was sent in, and
+  every header value that contains the routed secret, a delegated token or a
+  caller token an identity plugin recorded, such as a JWT. Other values
+  under the same name stay. Response bodies are not scanned.
 
 ## [0.9.0-beta] - 2026-12-14
 

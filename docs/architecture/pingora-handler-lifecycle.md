@@ -113,7 +113,14 @@ and saves state for later hooks.
 3. **Reserved header rejection**: rejects with 400 any request carrying
    client-supplied `x-praxis-*`, `x-ext-protocol-*`, or `x-ext-agent-*`
    headers.
-4. **Max-Forwards handling**: for TRACE or OPTIONS with `Max-Forwards: 0`,
+4. **Connection nominations**: removes the fields the client's `Connection`
+   header names (RFC 9110 Section 7.6.1) and drops those names from
+   `Connection`, keeping only `close` and the standard hop-by-hop names.
+   Filters never see a nominated field, and the upstream hop-by-hop strip
+   cannot remove a header a filter sets later (an injected `Authorization`,
+   an asserted identity header). `Host`, `Content-Length`, `Forwarded` and
+   `x-forwarded-*` are never removed this way.
+5. **Max-Forwards handling**: for TRACE or OPTIONS with `Max-Forwards: 0`,
    responds directly (TRACE echoes safe headers; OPTIONS returns 200).
    Otherwise it decrements the counter.
 
@@ -284,7 +291,8 @@ Rewrites the request headers before they reach the upstream. Runs after
 Pingora connects to the backend.
 
 1. **Hop-by-hop stripping**: removes the RFC 9110 hop-by-hop headers and any
-   custom headers named in `Connection`. Keeps `Upgrade` and `Connection`
+   custom headers named in `Connection`. Admission has already consumed the
+   client's nominations, so a header a filter set is not removed here. Keeps `Upgrade` and `Connection`
    only for WebSocket upgrades; strips them for h2c to prevent smuggling.
 2. **Reserved internal header stripping**: removes `x-praxis-*`,
    `x-ext-protocol-*`, and `x-ext-agent-*` headers.

@@ -214,3 +214,101 @@ fn non_nominated_headers_preserved_in_request() {
         "non-nominated X-Keep-Me must be preserved; body: {body}"
     );
 }
+
+/// Proxy YAML whose `headers` filter sets a credential and an asserted
+/// identity header on the upstream request, as `policy` or
+/// `credential_injection` would.
+fn injected_headers_yaml(proxy_port: u16, backend_port: u16) -> String {
+    format!(
+        r#"
+listeners:
+  - name: proxy
+    address: "127.0.0.1:{proxy_port}"
+    filter_chains:
+      - main
+filter_chains:
+  - name: main
+    filters:
+      - filter: headers
+        request_set:
+          - name: "Authorization"
+            value: "Bearer injected-token"
+          - name: "X-Auth-User-Id"
+            value: "alice"
+      - filter: router
+        routes:
+          - path_prefix: "/"
+            cluster: "backend"
+      - filter: load_balancer
+        clusters:
+          - name: "backend"
+            endpoints:
+              - "127.0.0.1:{backend_port}"
+insecure_options:
+  allow_private_endpoints: true
+"#
+    )
+}
+
+#[test]
+fn connection_nomination_cannot_strip_filter_injected_headers() {
+    let backend = start_header_echo_backend();
+    let proxy_port = free_port();
+    let config = Config::from_yaml(&injected_headers_yaml(proxy_port, backend.port())).unwrap();
+    let proxy = start_proxy(&config);
+
+    for nomination in [
+        "authorization",
+        "X-Auth-User-Id",
+        "keep-alive, Authorization, x-auth-user-id",
+    ] {
+        let raw = http_send(
+            proxy.addr(),
+            &format!(
+                "GET / HTTP/1.1\r\n\
+                 Host: localhost\r\n\
+                 Authorization: Bearer client-token\r\n\
+                 X-Auth-User-Id: mallory\r\n\
+                 Connection: {nomination}, close\r\n\r\n"
+            ),
+        );
+        assert_eq!(parse_status(&raw), 200, "request should succeed for {nomination:?}");
+
+        let body = parse_body(&raw).to_lowercase();
+        assert!(
+            body.contains("authorization: bearer injected-token"),
+            "`Connection: {nomination}` must not remove the injected Authorization; echoed headers: {body}"
+        );
+        assert!(
+            body.contains("x-auth-user-id: alice"),
+            "`Connection: {nomination}` must not remove the injected X-Auth-User-Id; echoed headers: {body}"
+        );
+        assert!(
+            !body.contains("client-token") && !body.contains("mallory"),
+            "the client's nominated values must not reach the upstream; echoed headers: {body}"
+        );
+    }
+}
+
+#[test]
+fn connection_nominated_header_is_absent_from_filters_and_upstream() {
+    let backend = start_header_echo_backend();
+    let proxy_port = free_port();
+    let config = Config::from_yaml(&simple_proxy_yaml(proxy_port, backend.port())).unwrap();
+    let proxy = start_proxy(&config);
+
+    let raw = http_send(
+        proxy.addr(),
+        "GET / HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         Connection: Authorization, close\r\n\
+         Authorization: Bearer hop-only\r\n\r\n",
+    );
+    assert_eq!(parse_status(&raw), 200, "request should succeed");
+
+    let body = parse_body(&raw).to_lowercase();
+    assert!(
+        !body.contains("authorization") && !body.contains("hop-only"),
+        "a Connection-nominated Authorization must not reach the upstream; echoed headers: {body}"
+    );
+}
