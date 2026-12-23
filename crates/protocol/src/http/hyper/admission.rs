@@ -246,6 +246,10 @@ impl AdmissionRequest for PartsAdmission<'_> {
         self.parts.headers.remove(&name);
         self.parts.headers.insert(name, value);
     }
+
+    fn remove_header(&mut self, name: &http::header::HeaderName) {
+        self.parts.headers.remove(name);
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -336,6 +340,31 @@ mod tests {
         assert!(
             validate(&mut parts).is_none(),
             "an HTTP/2 request's :scheme and :authority are not proxy form"
+        );
+    }
+
+    #[test]
+    fn connection_nominated_fields_are_removed_before_filters() {
+        let mut parts = head(
+            Method::GET,
+            &[
+                ("host", "x"),
+                ("connection", "keep-alive, Authorization, x-auth-user-id"),
+                ("connection", "close"),
+                ("authorization", "Bearer client"),
+                ("x-auth-user-id", "mallory"),
+                ("x-keep", "1"),
+            ],
+        );
+
+        assert!(validate(&mut parts).is_none(), "a nominating request is admitted");
+        assert!(!parts.headers.contains_key("authorization"), "nominated field removed");
+        assert!(!parts.headers.contains_key("x-auth-user-id"), "nominated field removed");
+        assert_eq!(parts.headers.get("x-keep").unwrap(), "1", "other fields are kept");
+        assert_eq!(
+            parts.headers.get_all("connection").iter().collect::<Vec<_>>(),
+            ["keep-alive, close"],
+            "only connection options stay nominated"
         );
     }
 

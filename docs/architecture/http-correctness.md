@@ -40,7 +40,11 @@ The pinned renamed Pingora 0.11.4 fork handles these at the framework level:
   Stripping is applied on both request
   (`upstream_request_filter`) and response
   (`response_filter`) paths per
-  [RFC 9110 Section 7.6.1].
+  [RFC 9110 Section 7.6.1]. On the request path,
+  inbound admission removes the fields the client
+  nominates before any filter runs, so a client
+  cannot use `Connection` to strip a header a filter
+  injects, such as `Authorization`.
 - **Host header validation**: The pinned Pingora parser
   rejects multiple `Host` fields on H1 and H2 ingress
   (400), even when their values match. Praxis also

@@ -87,7 +87,6 @@ plugins:
       # Required for IdP calls.
       - perform_http
       - read_inbound_credentials
-      - write_delegated_tokens
     config:
       token_endpoint: "http://localhost:8081/realms/cpex-demo/protocol/openid-connect/token"
       insecure_http: true   # localhost dev — never production
@@ -161,7 +160,6 @@ plugins:
       # Required for IdP calls.
       - perform_http
       - read_inbound_credentials
-      - write_delegated_tokens
     config:
       token_endpoint: "http://localhost:8081/realms/cpex-demo/protocol/openid-connect/token"
       insecure_http: true

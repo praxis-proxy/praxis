@@ -116,6 +116,8 @@ pub(super) struct RequestView {
     headers: HashMap<String, String>,
     /// Redaction markers for secret headers a request assertion applied.
     secret_headers: SecretHeaderProvenance,
+    /// The resolved `session_id_header` value, when one was configured.
+    asserted_session: Option<String>,
 }
 
 impl RequestView {
@@ -129,7 +131,19 @@ impl RequestView {
             facts,
             headers,
             secret_headers,
+            asserted_session: None,
         }
+    }
+
+    /// This view with the resolved `session_id_header` value.
+    pub(super) fn with_asserted_session(mut self, asserted_session: Option<String>) -> Self {
+        self.asserted_session = asserted_session;
+        self
+    }
+
+    /// The resolved `session_id_header` value, for `agent.asserted_session_id`.
+    pub(super) fn asserted_session(&self) -> Option<&str> {
+        self.asserted_session.as_deref()
     }
 
     /// The client address in the normalized form `http.client_address`

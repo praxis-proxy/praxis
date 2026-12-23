@@ -89,8 +89,8 @@ The read adds a session taint label, and the email route denies the call when
 the label is present, even if the email has no recognizable sensitive
 pattern. A persistent session store keeps the label across requests and
 proxy restarts. The session follows the signed `session_id` token claim, else
-the caller's identity; no request header selects it. See the
-[data-flow example][data-flow] and
+the caller's identity; a client header selects it only when the `policy`
+filter's `session_id_header` names one. See the [data-flow example][data-flow] and
 [session taint][taint].
 
 ### Sensitive data in tool arguments
@@ -194,6 +194,13 @@ upstream dispatch after it. For inference, put any body rewriting before
 `policy` so it evaluates the request the backend will receive. The
 [policy-filter reference][filter-reference] covers header/path ordering,
 timeouts, body limits, trusted endpoints, and response behavior.
+
+A denial shows the client its violation code and the policy's own reason.
+When the cause is a dependency, transport, or configuration failure, such as
+an unreachable identity provider, JWKS, Vault, or approval endpoint, or an
+unavailable session store, the reason can name internal URLs and addresses.
+The client then gets fixed text, and the full reason is logged at warn. The
+filter reference lists the codes this covers.
 
 ## Getting started
 

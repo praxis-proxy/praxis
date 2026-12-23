@@ -281,6 +281,44 @@ fn nonblank_environments_load() {
     }
 }
 
+#[cfg(all(
+    any(
+        feature = "policy-builtins",
+        feature = "policy-jwt",
+        feature = "policy-jwt-openssl-fips"
+    ),
+    any(feature = "policy-builtins", feature = "policy-valkey")
+))]
+#[test]
+fn a_valkey_dpop_replay_store_needs_a_valkey_session_store() {
+    let (_dir, path) = write_policy(JWT_POLICY);
+    let error = dpop_replay_error(&path);
+    assert!(error.contains("dpop_replay_store"), "the refusal must name the option");
+    assert!(
+        error.contains("global.session_store"),
+        "the refusal must name the missing Valkey config"
+    );
+}
+
+#[cfg(not(all(
+    any(
+        feature = "policy-builtins",
+        feature = "policy-jwt",
+        feature = "policy-jwt-openssl-fips"
+    ),
+    any(feature = "policy-builtins", feature = "policy-valkey")
+)))]
+#[test]
+fn a_build_without_jwt_and_valkey_refuses_a_valkey_dpop_replay_store() {
+    let (_dir, path) = write_policy(EMPTY_POLICY);
+    let error = dpop_replay_error(&path);
+    assert!(error.contains("dpop_replay_store"), "the refusal must name the option");
+    assert!(
+        error.contains("policy-valkey"),
+        "the refusal must name the features it needs"
+    );
+}
+
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
@@ -322,6 +360,8 @@ pub(super) fn filter_config(config_path: String) -> PolicyFilterConfig {
         max_buffer_bytes: 1_048_576, // 1 MiB
         llm: super::config::LlmOptions::default(),
         context_headers: std::collections::HashMap::default(),
+        dpop_replay_store: super::config::DpopReplayStore::Memory,
+        session_id_header: None,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
     }
@@ -335,6 +375,17 @@ pub(super) fn filter_config(config_path: String) -> PolicyFilterConfig {
 fn construction_error(config_path: String) -> String {
     match PolicyFilter::new(filter_config(config_path), None) {
         Ok(_) => panic!("the policy must fail to load in this build"),
+        Err(error) => error.to_string(),
+    }
+}
+
+/// The construction error for `config_path` with `dpop_replay_store: valkey`.
+fn dpop_replay_error(config_path: &str) -> String {
+    let cfg: PolicyFilterConfig =
+        serde_yaml::from_str(&format!("config_path: {config_path:?}\ndpop_replay_store: valkey"))
+            .expect("the option parses");
+    match PolicyFilter::new(cfg, None) {
+        Ok(_) => panic!("a Valkey replay store must fail to load here"),
         Err(error) => error.to_string(),
     }
 }

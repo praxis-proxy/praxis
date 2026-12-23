@@ -239,6 +239,8 @@ fn config(path: String) -> PolicyFilterConfig {
         max_buffer_bytes: 10_485_760,
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
+        dpop_replay_store: super::config::DpopReplayStore::Memory,
+        session_id_header: None,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
     }

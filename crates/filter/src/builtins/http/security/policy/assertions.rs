@@ -168,6 +168,15 @@ pub(super) fn apply_request_assertions(
     (set, removed)
 }
 
+/// Remove every governed request header present, for an admission no policy
+/// hook rendered. Returns the queued remove count.
+///
+/// Identity-only admission renders no assertion, so a client value under an
+/// asserted or stripped name must not reach the upstream in its place.
+pub(super) fn remove_governed_request_headers(ctx: &mut HttpFilterContext<'_>, governed: &GovernedNames) -> usize {
+    govern_request(ctx, governed, &HashMap::new()).1
+}
+
 /// Collect request header names that assertion patterns may match.
 ///
 /// Inbound names come from the request itself, because the snapshot omits

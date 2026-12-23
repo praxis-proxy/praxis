@@ -165,6 +165,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   the protocol crate also adds UDP fields to `StatsMetricsSnapshot`. Use
   `..Default::default()` in snapshot literals shared across feature sets.
 
+- `policy` filter option `session_id_header` names a request header whose
+  value PPE can use as the policy session, as `X-Session-Id` was before. It is
+  optional and off by default. The value becomes `agent.asserted_session_id`,
+  which PPE uses only when neither a host session nor a verified `session_id`
+  claim is present, keys by the authenticated subject, the calling workload
+  and this gateway, and records in audit with the source `asserted`. A caller
+  that can set the header can leave a tainted session by sending a new value
+  or none, so use it only when a gateway in front of Praxis always sets the
+  header or strips the client's copy; the filter warns at load. Filters inside
+  Praxis cannot reliably control it: a policy with entity or LLM routes or
+  `body_access: read_write` reads it before any filter's `on_request` runs, so
+  `headers` writes and removals do not count. It covers deployments that
+  scoped sessions by `X-Session-Id` (`session_id_header: x-session-id`),
+  though the header now ranks below a verified `session_id` claim and labels
+  stored under the old `agent` session keys are not carried over, and callers
+  whose credentials cannot carry a `session_id` claim, such as one workload
+  identity serving many conversations behind a trusted orchestrator, or API
+  key and service account callers. Set `global.session_store.ttl_seconds` in
+  the policy, since asserted sessions fill a per-subject budget of their own
+  until they expire; the filter warns at load when it is missing. A policy can
+  keep routes where taint matters on verified sessions with
+  `require(session.source != "asserted")`. A Limitador binding that read
+  `agent.session_id` from the header reads `agent.asserted_session_id`
+  instead. The value is read once where `policy` decides, and a client header
+  that arrived on several lines or as non-text bytes is ignored. Setting the
+  option turns head admission off, as `context_headers` does. A value that is
+  not a valid header name, or that names a credential header such as
+  `authorization` or `cookie`, fails the load.
+
 ### Changed
 
 - Comparison benchmarks now default to Envoy 1.40 and use Fortio 1.77.0
@@ -175,16 +204,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   praxis-proxy/policy commit, and `deny.toml` no longer allows a git source.
   See the [PPE 0.9.0 changelog](https://github.com/praxis-proxy/policy/blob/v0.9.0/CHANGELOG.md#090---2026-12-17).
 
+- Update the policy engine from PPE 0.9.0 to 0.10.0. Every policy session key
+  changes, so session taint a Valkey store kept before the upgrade starts clean
+  after it, and many PPE security fixes deny what 0.9.0 allowed. See the
+  [PPE 0.10.0 changelog](https://github.com/praxis-proxy/policy/blob/v0.10.0/CHANGELOG.md#0100---2026-12-22).
+
 - **Breaking:** the `policy` filter no longer fills `agent.session_id` from
   `X-Session-Id`. To keep separate policy sessions, issue verified JWTs with
-  distinct mapped `session_id` claims. Otherwise PPE uses the authenticated
-  identity to derive the session. Calls that resolve to the same policy
+  distinct mapped `session_id` claims, or set the optional, off-by-default
+  `session_id_header` described under Added. Otherwise PPE uses the
+  authenticated identity to derive the session. Calls that resolve to the same policy
   session share its labels. Praxis does not migrate labels from earlier
   session keys. During an upgrade or rollback, keep each active session
   on one version until it ends. Even with a shared store, versions that
   derive different keys cannot see each other's labels.
   Replace direct Limitador bindings to `agent.session_id` with
-  `claim.session_id` after identity resolution. Grant the plugin
+  `claim.session_id` after identity resolution, or with
+  `agent.asserted_session_id` when `session_id_header` is set. Grant the plugin
   `read_claims` and provide the string claim on every matching request
   to avoid HTTP 400.
 
@@ -397,6 +433,82 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   values with bytes that are not visible ASCII were dropped from what policy
   saw but still forwarded. They are now read as UTF-8, invalid bytes
   replaced by U+FFFD, so every header line stays visible to rules.
+- A `policy` request admitted on identity alone, such as an MCP `tools/list`,
+  `initialize` or notification beside entity routes, or an unclassified
+  request under `require_protocol_metadata: false`, now removes every request
+  header that an `assertions.request` entry targets or `strip:` matches. A
+  client could otherwise send a value under an asserted name, such as a forged
+  user header, or a credential listed under `strip:`, and the upstream
+  received it. These requests still set no asserted header and keep their
+  identity-only authorization.
+- A `policy` `tool:`, `prompt:`, `resource:` or `llm:` route whose only
+  declaration is `authentication:`, its own or one inherited from
+  `global.defaults.<entity>` or a group, now runs that authentication. Such a
+  policy installed no entity hook, so the request was admitted on the global
+  resolvers alone, and a route with `replace_inherited: true` accepted the
+  credential it replaced. These policies now buffer and classify the request
+  body, so they need the protocol classifier for MCP routes, and they refuse
+  `authorization:` on an `http:` route at load, as other entity policies do.
+- Inbound admission now removes the fields an HTTP/1 client's `Connection`
+  header nominates, and drops those nominations, before any filter runs
+  (RFC 9110 Section 7.6.1). Before, the nominations were applied only on the
+  upstream hop, after filters, so `Connection: authorization` or
+  `Connection: x-auth-user-id` removed a header that `policy`,
+  `credential_injection` or `headers` had set for the upstream. `close` and
+  the standard hop-by-hop names stay in `Connection`; `Host`,
+  `Content-Length`, `Forwarded` and `x-forwarded-*` are still never removed.
+  Filters no longer see a nominated field, so a credential sent in one is
+  not available to authentication.
+- A `policy` denial no longer sends the client the engine's reason for an
+  internal failure. Dependency, transport and configuration failures
+  (`delegation.*`, `elicitation.*` other than the pending and approved retry
+  signals, `metadata.*`, `session.*`, `gateway.*`, `config.*`, `plugin:*`,
+  `pdp:*`, the `auth.*` codes for an unavailable or misconfigured resolver,
+  and store, crypto and evaluation failures) could carry IdP, JWKS, Vault or
+  approval endpoint URLs, peer addresses and transport errors in the 401
+  body, the JSON-RPC `message` and `data`, the HTTP deny body and the
+  inference error envelope. These now show fixed text, drop `details` unless
+  they carry a `proto_error_code`, and log the full reason at warn. The
+  violation code, policy-authored reasons and `denyWith` are unchanged.
+- The `policy` filter removed only the routed credential's own header from
+  the response, so an upstream that echoed it under another name, or echoed
+  a delegated token or the caller's token, sent it to the client. The
+  response head now loses the header each delegated token was sent in, and
+  every header value that contains the routed secret, a delegated token or a
+  caller token an identity plugin recorded, such as a JWT. Other values
+  under the same name stay. Response bodies are not scanned.
+- A `policy` with entity routes now applies `global` and
+  `global.defaults.<entity>` to a tool, prompt, resource or model that no
+  route names. Before, adding one `tool:` route let every other tool, prompt
+  and resource past `global` authorization unchecked. The request now runs
+  those rules, and under `body_access: read_write` so does the response: an
+  unrouted name's response rules run, an uninspectable response fails closed
+  as on a route, and a model's response is judged where before it passed
+  unread. A policy that left a name unrouted to keep it open now applies
+  `global` to it. A `global.defaults.<entity>` authorization policy now
+  turns on entity evaluation for its protocol, so `global.defaults.tool`
+  with no `tool:`, `prompt:` or `resource:` route, or beside only `llm:`
+  routes, governs every tool call, and `global.defaults.llm` beside only
+  MCP routes governs every model. A policy with only `global:` and `http:`
+  rules keeps authorizing at the HTTP layer. This needs a praxis-policy with
+  `PolicyEngine::has_entity_catchall_for`, whose `has_hooks_for` counts an
+  entity default's catch-all.
+- When a `policy` `delegate(...)` step minted no token and the request still
+  proceeded (`on_error: continue`, or a lenient delegator), the filter
+  forwarded the caller's own credential upstream where a delegated token was
+  expected. The filter now removes the inbound credential the token would
+  have replaced, so the upstream receives neither; one it cannot remove (a
+  query parameter) gets HTTP 500 (`policy.unstrippable_credential`). Routes
+  without a `delegate(...)` step are unchanged. This needs a praxis-policy
+  with `RawCredentialsExtension::delegation_unmet`.
+- The `policy` filter's new `dpop_replay_store: valkey` option records accepted
+  `DPoP` proofs in the Valkey server of the policy's `global.session_store`, so
+  replicas sharing it accept each proof once. The default, `memory`, keeps
+  Policy's per-process store: with several replicas, a captured proof could be
+  replayed once per replica while fresh. The option fails to load without the
+  `policy-valkey` feature and JWT support, without a `kind: valkey` session
+  store, or when a host factory replaces `identity/jwt`. A proof Valkey cannot
+  record is denied with `auth.dpop_replay_unavailable`.
 
 ## [0.9.0-beta] - 2026-12-14
 

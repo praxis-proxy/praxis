@@ -205,6 +205,7 @@ Options are in
 | [policy-request-context.yaml](configs/security/policy-request-context.yaml) | Supplies request and trace identifiers, a timestamp, and the deployment environment to policy rules in both request and response phases |
 | [policy-routed-credential.yaml](configs/security/policy-routed-credential.yaml) | Sends each inference request the API key of the provider its router chose |
 | [policy-secret-refresh.yaml](configs/security/policy-secret-refresh.yaml) | Re-reads the policy's declared secret values in the background, so requests after a successful refresh send a rotated credential upstream without a restart or config reload |
+| [policy-session-header.yaml](configs/security/policy-session-header.yaml) | Opts in to `session_id_header`, so the `X-Session-Id` a trusted gateway sets selects the policy session that holds a caller's taint: the same subject and value share labels, and another value or another subject starts clean |
 | [policy.yaml](configs/security/policy.yaml) | Embeds the Praxis Policy Engine in-process to enforce multi-source identity, APL route policy, RFC 8693 OAuth 2.0 token exchange, field redaction, session taint, audit emission, and (under `body_access: read_write`) request / response body rewriting |
 
 ### Traffic Management
