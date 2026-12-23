@@ -388,6 +388,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   values with bytes that are not visible ASCII were dropped from what policy
   saw but still forwarded. They are now read as UTF-8, invalid bytes
   replaced by U+FFFD, so every header line stays visible to rules.
+- A `policy` request admitted on identity alone, such as an MCP `tools/list`,
+  `initialize` or notification beside entity routes, or an unclassified
+  request under `require_protocol_metadata: false`, now removes every request
+  header that an `assertions.request` entry targets or `strip:` matches. A
+  client could otherwise send a value under an asserted name, such as a forged
+  user header, or a credential listed under `strip:`, and the upstream
+  received it. These requests still set no asserted header and keep their
+  identity-only authorization.
+- A `policy` `tool:`, `prompt:`, `resource:` or `llm:` route whose only
+  declaration is `authentication:`, its own or one inherited from
+  `global.defaults.<entity>` or a group, now runs that authentication. Such a
+  policy installed no entity hook, so the request was admitted on the global
+  resolvers alone, and a route with `replace_inherited: true` accepted the
+  credential it replaced. These policies now buffer and classify the request
+  body, so they need the protocol classifier for MCP routes, and they refuse
+  `authorization:` on an `http:` route at load, as other entity policies do.
+- Inbound admission now removes the fields an HTTP/1 client's `Connection`
+  header nominates, and drops those nominations, before any filter runs
+  (RFC 9110 Section 7.6.1). Before, the nominations were applied only on the
+  upstream hop, after filters, so `Connection: authorization` or
+  `Connection: x-auth-user-id` removed a header that `policy`,
+  `credential_injection` or `headers` had set for the upstream. `close` and
+  the standard hop-by-hop names stay in `Connection`; `Host`,
+  `Content-Length`, `Forwarded` and `x-forwarded-*` are still never removed.
+  Filters no longer see a nominated field, so a credential sent in one is
+  not available to authentication.
 
 ## [0.9.0-beta] - 2026-12-14
 

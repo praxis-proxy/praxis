@@ -25,7 +25,7 @@ use ppe::{
                 HOOK_CMF_RESOURCE_PRE_FETCH, HOOK_CMF_TOOL_POST_INVOKE, HOOK_CMF_TOOL_PRE_INVOKE,
             },
         },
-        config::{PolicyConfig, RouteEntry},
+        config::{PolicyConfig, PolicyGroup, RouteEntry, route_bundle_names, route_entity_identity},
         context::PluginContextTable,
         delegation::HOOK_TOKEN_DELEGATE,
         engine::PolicyEngine,
@@ -48,8 +48,8 @@ use praxis_core::{connectivity::CidrRange, subrequest::SubRequestConnector};
 
 use super::{
     assertions::{
-        GovernedNames, apply_request_assertions, apply_response_assertions, snapshot_response_headers,
-        unreachable_response_levels,
+        GovernedNames, apply_request_assertions, apply_response_assertions, remove_governed_request_headers,
+        snapshot_response_headers, unreachable_response_levels,
     },
     common_message_format::{entity_for_protocol_method, entity_for_protocol_method_post, mcp_entity_extension},
     config::{BodyAccessMode, PolicyFilterConfig},
@@ -749,7 +749,10 @@ pub(super) enum ResponseCustomState {
 /// with `require_protocol_metadata: false` still admit unclassified requests
 /// on identity alone and warn when HTTP rules or request assertions exist. Classified non-entity MCP methods
 /// also retain their identity-only admission, unless a route opts in to a routed
-/// credential, when they use the `http:` routes as described above.
+/// credential, when they use the `http:` routes as described above. An
+/// identity-only admission sets no asserted header, but still removes every
+/// request header that any `assertions.request` entry targets or `strip:`
+/// matches, so no client value under those names reaches the upstream.
 ///
 /// On a policy with `llm:` routes, any request body without `mcp.method`
 /// metadata that repeats a key within one JSON object, at any depth,
@@ -896,6 +899,11 @@ pub(super) enum ResponseCustomState {
 /// Policies with MCP entity routes cannot declare `authorization:` on an
 /// `http:` route. Use `global` for shared authorization; route-scoped
 /// `authentication:` remains supported.
+///
+/// A `tool:`, `prompt:`, `resource:` or `llm:` route is an entity route even
+/// when its only declaration is `authentication:`, its own or one inherited
+/// from `global.defaults.<entity>` or a group. The request body is buffered
+/// and classified, and that route's resolvers judge the caller.
 ///
 /// Response-body hooks are awaited on the worker, for at most twice the
 /// engine's per-plugin timeout (`engine_settings.plugin_timeout`, so 60
@@ -1279,10 +1287,17 @@ impl PolicyFilter {
         let mcp_post_resource = mgr.has_hooks_for(HOOK_CMF_RESOURCE_POST_FETCH);
         let mcp_post_prompt_resource = mcp_post_prompt || mcp_post_resource;
         let mcp_post = mcp_post_tool || mcp_post_prompt_resource;
-        // A route whose only declaration is a credential registers no hook, but
-        // its entity still has to be evaluated.
+        // A route whose only declaration is a credential or authentication
+        // registers no hook, but its entity still has to be evaluated: only
+        // the body names the route whose resolvers decide.
         let opted_in = credential.as_ref().is_some_and(CredentialContract::opted_in);
-        let mcp_routes = mcp_pre || mcp_post || (opted_in && policy_config.routes.iter().any(selects_mcp_entity));
+        let unhooked = |route: &RouteEntry| opted_in || route_authenticates(&policy_config, route);
+        let mcp_routes = mcp_pre
+            || mcp_post
+            || policy_config
+                .routes
+                .iter()
+                .any(|route| selects_mcp_entity(route) && unhooked(route));
         let llm_post = mgr.has_hooks_for(HOOK_CMF_LLM_OUTPUT);
         let limit_llm_input = mgr.has_hooks_for(HOOK_RATELIMIT_LLM_INPUT);
         let limit_llm_output = mgr.has_hooks_for(HOOK_RATELIMIT_LLM_OUTPUT);
@@ -1292,7 +1307,10 @@ impl PolicyFilter {
         let llm_routes = mgr.has_hooks_for(HOOK_CMF_LLM_INPUT)
             || llm_post
             || limit_llm_input
-            || (opted_in && policy_config.routes.iter().any(|route| route.llm.is_some()));
+            || policy_config
+                .routes
+                .iter()
+                .any(|route| route.llm.is_some() && unhooked(route));
         let entity_routes = mcp_routes || llm_routes;
 
         let dispatch_timeout = response_dispatch_timeout(policy_config.engine_settings.plugin_timeout);
@@ -2387,7 +2405,8 @@ impl PolicyFilter {
     }
 
     /// Finish an identity-only admission after classification establishes that
-    /// no entity-specific resolver can apply.
+    /// no entity-specific resolver can apply. No hook renders assertions here,
+    /// so every asserted and stripped request header is removed.
     #[expect(
         clippy::large_stack_frames,
         reason = "PPE identity resolution carries large async payloads"
@@ -2403,6 +2422,10 @@ impl PolicyFilter {
         }
         self.publish_authenticated_identity(ctx, &identity);
         Self::store_identity(ctx, identity);
+        let removed = remove_governed_request_headers(ctx, &self.request_assertions);
+        if removed > 0 {
+            tracing::debug!(target: "policy.filter", removed, "removed governed request headers (identity only)");
+        }
         Self::mark_admission_complete(ctx);
         Ok(FilterAction::BodyDone)
     }
@@ -3839,6 +3862,21 @@ fn selects_mcp_entity(route: &RouteEntry) -> bool {
     route.tool.is_some() || route.prompt.is_some() || route.resource.is_some()
 }
 
+/// Whether an entity route stacks `authentication:` beyond `global:`: its own
+/// block, its entity default's, or a joined group's.
+fn route_authenticates(policy: &PolicyConfig, route: &RouteEntry) -> bool {
+    let Some((entity_type, _)) = route_entity_identity(route) else {
+        return false;
+    };
+    let declares = |group: Option<&PolicyGroup>| group.is_some_and(|group| group.authentication.is_some());
+    // Parsing moves top-level `groups:` into `global.bundles`; read both.
+    route.authentication.is_some()
+        || declares(policy.global.defaults.get(entity_type))
+        || route_bundle_names(route)
+            .iter()
+            .any(|name| declares(policy.global.bundles.get(name)) || declares(policy.groups.get(name)))
+}
+
 /// Whether an inference selector is the bare `*` catch-all.
 fn selector_matches_any_model(selector: &ppe::praxis_policy_core::config::StringOrList) -> bool {
     matches!(
@@ -4930,7 +4968,7 @@ fn delegation_failed_rejection() -> Rejection {
 }
 
 /// Startup warnings for fallbacks that admit on identity alone, skipping the
-/// policy's HTTP rules and request assertions.
+/// policy's HTTP rules and rendering no request assertion.
 pub(super) fn identity_only_fallback_warnings(
     cfg: &PolicyFilterConfig,
     mcp_routes: bool,
@@ -4939,7 +4977,8 @@ pub(super) fn identity_only_fallback_warnings(
     let unclassified = (mcp_routes && !llm_routes && !cfg.require_protocol_metadata).then_some(
         "policy declares HTTP rules or request assertions alongside `require_protocol_metadata: \
          false`: an unclassified request is admitted on identity alone, without HTTP \
-         authorization, delegation or request assertions",
+         authorization or delegation; asserted and stripped request headers are removed, \
+         not set",
     );
     unclassified.into_iter().collect()
 }
