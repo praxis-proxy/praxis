@@ -43,6 +43,7 @@ extend-ignore-re = [
     # The path.rs tests contain percent-encoded UTF-8 paths.
     '/caf%c3%a9',
     'caf%c3%a9',
+    '/caf\\xE9',
 ]
 
 [default.extend-identifiers]
