@@ -599,6 +599,40 @@ global:
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_response_that_echoes_a_delegated_or_inbound_token_loses_it() {
+    let (_dir, filter) = api_key_filter(HEADER_CREDENTIAL, AUTHENTICATED);
+    let req = request("/widgets", &[("x-api-key", TEST_API_KEY)]);
+    let mut ctx = make_filter_context(&req);
+    let action = filter.on_request(&mut ctx).await.expect("the filter runs");
+    assert!(matches!(action, FilterAction::Continue), "{action:?}");
+    let source = "X-Api-Key".to_owned();
+    let ext = delegation_extensions(ppe::praxis_policy_core::extensions::Credential::Header { name: source });
+    attach_delegated_tokens(&mut ctx, Some(&ext)).expect("delegation attaches");
+    let mut response = crate::test_utils::make_response();
+    for (name, value) in [
+        ("authorization", "Bearer something-else"),
+        ("x-echo-token", "delegated-secret"),
+        ("x-echo-key", "key=sk-test-alice"),
+        ("vary", "accept"),
+    ] {
+        response.headers.insert(name, HeaderValue::from_static(value));
+    }
+    ctx.response_header = Some(&mut response);
+
+    let (action, logs) = capture_logs(|| {
+        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(filter.on_response(&mut ctx)))
+    });
+
+    assert!(matches!(action, Ok(FilterAction::Continue)), "{action:?}");
+    assert!(ctx.response_headers_modified, "the host must rewrite the headers");
+    let names: Vec<_> = response.headers.keys().map(http::HeaderName::as_str).collect();
+    assert_eq!(names, ["vary"], "the delegated header and every echo go");
+    for secret in ["delegated-secret", TEST_API_KEY] {
+        assert!(!logs.contains(secret), "the logs must not carry a credential");
+    }
+}
+
 #[test]
 fn a_query_credential_beside_delegation_is_refused_at_construction() {
     let yaml = API_KEY_POLICY

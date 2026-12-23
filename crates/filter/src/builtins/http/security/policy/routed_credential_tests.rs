@@ -325,6 +325,42 @@ async fn a_response_that_echoes_the_credential_loses_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_response_that_echoes_the_credential_under_another_name_loses_it() {
+    let policy = policy(HTTP_ROUTE);
+    let req = caller_request(Method::GET);
+    let mut ctx = context(&req);
+    publish(&mut ctx, openai("openai"));
+    let bound = policy.filter.on_request(&mut ctx).await.expect("bind must not error");
+    assert!(matches!(bound, FilterAction::Continue), "{bound:?}");
+    let mut upstream = make_response();
+    for (name, value) in [
+        ("x-echo-authorization", "Bearer sk-openai"),
+        ("x-debug", "key=sk-openai;"),
+        ("x-debug", "trace=1"),
+        ("server", "upstream"),
+    ] {
+        upstream.headers.append(name, HeaderValue::from_static(value));
+    }
+    ctx.response_header = Some(&mut upstream);
+
+    let action = policy.filter.on_response(&mut ctx).await;
+
+    assert!(matches!(action, Ok(FilterAction::Continue)), "{action:?}");
+    assert!(ctx.response_headers_modified, "the host must rewrite the headers");
+    let mut left: Vec<_> = upstream
+        .headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.to_str().expect("text")))
+        .collect();
+    left.sort_unstable();
+    assert_eq!(
+        left,
+        [("server", "upstream"), ("x-debug", "trace=1")],
+        "the provider key must not reach the client under any name; other values stay"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_response_hook_runs_after_the_bind() {
     let response = "    assertions:\n      request: { credential: { allow: [openai_secret] } }\n      response: { strip: [server] }\n";
     let policy = policy(&format!("routes:\n  - http: {{ path_prefix: / }}\n{response}"));

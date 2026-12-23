@@ -8,7 +8,11 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use ppe::praxis_policy_core::{context::PluginContextTable, extensions::RequestExtension, identity::IdentityPayload};
+use ppe::praxis_policy_core::{
+    context::PluginContextTable,
+    extensions::{RequestExtension, raw_credentials::RawCredentialsExtension},
+    identity::IdentityPayload,
+};
 
 use super::{request_facts::RequestFacts, routed_credential::CredentialState};
 use crate::filter::HttpFilterContext;
@@ -38,6 +42,9 @@ pub(super) struct RequestState {
     pub(super) inference_response_kind: InferenceResponseKind,
     /// The routed provider credential between evaluation and routing.
     pub(super) credential: CredentialState,
+    /// The credentials behind the delegated tokens attached upstream, kept to
+    /// remove their echoes from the response head.
+    pub(super) delegated: Option<Arc<RawCredentialsExtension>>,
     /// Upstream response headers captured after this filter's header-phase work.
     pub(super) response_headers: HashMap<String, String>,
     /// Upstream response status captured with [`Self::response_headers`].
