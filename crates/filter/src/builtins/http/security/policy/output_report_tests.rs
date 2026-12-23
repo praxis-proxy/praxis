@@ -298,10 +298,7 @@ async fn a_read_only_report_falls_back_to_the_whole_body_under_a_neighbors_strea
     let mut req = request(Some("alice"));
     req.uri = "/v1/chat/completions".parse().unwrap();
     let mut ctx = context(&req, 1);
-    admit(&policy, &mut ctx).await;
-    ctx.upstream_reached = true;
-    ctx.response_header = Some(&mut response);
-    let _head = policy.on_response(&mut ctx).await.unwrap();
+    admit_with_success_head(&policy, &mut ctx, &mut response).await;
 
     ctx.response_body_mode = BodyMode::StreamBuffer { max_bytes: None };
     let (first, _rest) = WITH_USAGE.split_at(WITH_USAGE.find("\"usage\"").unwrap());
@@ -323,10 +320,6 @@ async fn a_read_only_report_falls_back_to_the_whole_body_under_a_neighbors_strea
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[expect(
-    clippy::too_many_lines,
-    reason = "linear setup + the per-chunk streaming loop + the end-of-stream report"
-)]
 async fn a_read_only_scan_reassembles_usage_split_across_stream_chunks() {
     let (_dir, path, calls) = recorded_policy("test/or-eos-read-only-split", &token_policy("{}"));
     let policy = PolicyFilter::new(filter_config(path), None).unwrap();
@@ -334,10 +327,7 @@ async fn a_read_only_scan_reassembles_usage_split_across_stream_chunks() {
     let mut req = request(Some("alice"));
     req.uri = "/v1/chat/completions".parse().unwrap();
     let mut ctx = context(&req, 1);
-    admit(&policy, &mut ctx).await;
-    ctx.upstream_reached = true;
-    ctx.response_header = Some(&mut response);
-    let _head = policy.on_response(&mut ctx).await.unwrap();
+    admit_with_success_head(&policy, &mut ctx, &mut response).await;
 
     let (head, rest) = WITH_USAGE.split_at(30);
     let (middle, tail) = rest.split_at(94 - 30);
@@ -360,6 +350,69 @@ async fn a_read_only_scan_reassembles_usage_split_across_stream_chunks() {
         ["tokens=60 status=200"],
         "the scan reassembled `usage` from chunks that cut inside its key name and \
          inside the total_tokens value, as a streaming socket would"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_only_usage_that_is_not_json_reports_no_tokens() {
+    let cases = [
+        ("not JSON", r#"{"model":"m1","choices":[],"usage":nope}"#),
+        ("a number", r#"{"model":"m1","choices":[],"usage":5}"#),
+        ("null", r#"{"model":"m1","choices":[],"usage":null}"#),
+        ("an empty object", r#"{"model":"m1","choices":[],"usage":{}}"#),
+    ];
+    for (label, body) in cases {
+        let (_dir, path, calls) = recorded_policy("test/or-eos-read-only-unusable", &token_policy("{}"));
+        let policy = PolicyFilter::new(filter_config(path), None).unwrap();
+        let mut response = Head::json(200).response();
+        let mut req = request(Some("alice"));
+        req.uri = "/v1/chat/completions".parse().unwrap();
+        let mut ctx = context(&req, 1);
+        admit_with_success_head(&policy, &mut ctx, &mut response).await;
+
+        let mut chunk = Some(Bytes::from_static(body.as_bytes()));
+        let action = policy.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
+        assert!(matches!(action, FilterAction::Continue), "{action:?}");
+        let mut end = Some(Bytes::new());
+        let action = policy.on_response_body(&mut ctx, &mut end, true).await.unwrap();
+        assert!(matches!(action, FilterAction::Continue), "{action:?}");
+        assert_eq!(
+            reports(&calls),
+            ["tokens=none status=200"],
+            "{label}: a captured `usage` that holds no token counts is reported as absent, \
+             so the limiter applies its own charge"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_only_report_keeps_scanning_after_a_neighbor_releases_mid_stream() {
+    let (_dir, path, calls) = recorded_policy("test/or-eos-read-only-release", &token_policy("{}"));
+    let policy = PolicyFilter::new(filter_config(path), None).unwrap();
+    let mut response = Head::json(200).response();
+    let mut req = request(Some("alice"));
+    req.uri = "/v1/chat/completions".parse().unwrap();
+    let mut ctx = context(&req, 1);
+    admit_with_success_head(&policy, &mut ctx, &mut response).await;
+
+    ctx.response_body_mode = BodyMode::StreamBuffer { max_bytes: None };
+    let (held, streamed) = WITH_USAGE.split_at(30);
+    let mut chunk = Some(Bytes::from_static(held.as_bytes()));
+    let action = policy.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
+    assert!(matches!(action, FilterAction::Continue), "{action:?}");
+
+    ctx.response_body_mode = BodyMode::Stream;
+    let mut chunk = Some(Bytes::from_static(streamed.as_bytes()));
+    let action = policy.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
+    assert!(matches!(action, FilterAction::Continue), "{action:?}");
+    let mut end = Some(Bytes::new());
+    let action = policy.on_response_body(&mut ctx, &mut end, true).await.unwrap();
+    assert!(matches!(action, FilterAction::Continue), "{action:?}");
+    assert_eq!(
+        reports(&calls),
+        ["tokens=60 status=200"],
+        "the Release that ended the neighbor's buffering left the scan holding every chunk \
+         it saw across the mode change, and the end-of-stream report resolved the split usage"
     );
 }
 
@@ -722,6 +775,19 @@ async fn admit(filter: &PolicyFilter, ctx: &mut HttpFilterContext<'_>) {
     assert!(matches!(gate, FilterAction::Continue), "gate: {gate:?}");
     let mut body = Some(Bytes::from_static(br#"{"model":"m1","messages":[]}"#));
     let _verdict = filter.on_request_body(ctx, &mut body, true).await.unwrap();
+}
+
+/// [`admit`], then deliver a 2xx head the upstream produced, leaving a report
+/// owed and armed, with the scan beside it under `read_only`.
+async fn admit_with_success_head<'a>(
+    policy: &PolicyFilter,
+    ctx: &mut HttpFilterContext<'a>,
+    response: &'a mut crate::context::Response,
+) {
+    admit(policy, ctx).await;
+    ctx.upstream_reached = true;
+    ctx.response_header = Some(response);
+    let _head = policy.on_response(ctx).await.unwrap();
 }
 
 /// Deliver `tail` as the end of the response body, leaving what the filter did
