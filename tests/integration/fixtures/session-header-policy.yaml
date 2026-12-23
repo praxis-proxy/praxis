@@ -1,0 +1,38 @@
+# Policy fixture for the session header example. `record-marker` labels the
+# session and `check-marker` is denied once the session carries the label, so
+# a denial shows which requests share a session. Use an operator-supplied JWT
+# verifier in deployed policies.
+plugins:
+  - name: jwt-user
+    kind: identity/jwt
+    hooks: [identity.resolve]
+    mode: sequential
+    on_error: fail
+    config:
+      header: Authorization
+      trusted_issuers:
+        - issuer: "https://idp.example.com"
+          audiences: ["praxis-policy-example"]
+          algorithms: ["HS256"]
+          decoding_key:
+            kind: secret
+            secret: "REPLACE-WITH-A-PROPERLY-RANDOM-SHARED-SECRET-DO-NOT-COMMIT"
+          leeway_seconds: 60
+      claim_mapper: standard
+
+global:
+  authentication:
+    - jwt-user
+  session_store:
+    kind: memory
+    ttl_seconds: 3600
+
+routes:
+  - tool: record-marker
+    authorization:
+      pre_invocation:
+        - "taint(marked, session)"
+  - tool: check-marker
+    authorization:
+      pre_invocation:
+        - "security.labels contains \"marked\": deny('session already marked', 'session_marked')"

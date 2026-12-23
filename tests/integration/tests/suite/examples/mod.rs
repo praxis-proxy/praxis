@@ -156,6 +156,8 @@ mod policy_request_context;
 mod policy_routed_credential;
 #[cfg(feature = "policy-builtins")]
 mod policy_secret_refresh;
+#[cfg(feature = "policy-builtins")]
+mod policy_session_header;
 mod priority_lb;
 mod process_logging;
 mod protocol_examples;

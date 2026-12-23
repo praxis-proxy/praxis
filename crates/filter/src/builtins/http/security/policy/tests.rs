@@ -20,7 +20,7 @@ use tempfile::TempDir;
 use super::{
     config::{BodyAccessMode, ContextField, ContextMetaConfig, PolicyFilterConfig, SecretRefreshConfig},
     context::{PolicyResponseContext, PolicyResponseOutput},
-    filter::{PolicyFilter, ResponseCustomState},
+    filter::{HeadAdmission, PolicyFilter, ResponseCustomState},
 };
 use crate::{
     AuthenticatedIdentity, BodyAccess, BodyMode, FilterAction, FilterEntry, FilterFactory, FilterPipeline,
@@ -519,6 +519,21 @@ async fn dispatch_tool_session(
     tool: &str,
     session_header: Option<&str>,
 ) -> FilterAction {
+    dispatch_tool_session_after(filter, token, tool, session_header, |_ctx| {}).await
+}
+
+/// Like [`dispatch_tool_session`], with `earlier` standing in for header
+/// writes queued before `policy` reads the session. In a pipeline, an entity
+/// route reads it during the body pre-read, so only writers that run before
+/// that, such as body hooks, reach it; see
+/// `a_headers_filter_cannot_set_the_session_for_an_entity_route`.
+async fn dispatch_tool_session_after(
+    filter: &PolicyFilter,
+    token: &str,
+    tool: &str,
+    session_header: Option<&str>,
+    earlier: impl FnOnce(&mut crate::filter::HttpFilterContext<'_>),
+) -> FilterAction {
     let mut req = make_request(Method::POST, "/");
     req.headers.insert(
         "Authorization",
@@ -529,6 +544,7 @@ async fn dispatch_tool_session(
             .insert("X-Session-Id", HeaderValue::from_str(value).expect("session header"));
     }
     let mut ctx = make_filter_context(&req);
+    earlier(&mut ctx);
     ctx.filter_metadata
         .insert("mcp.method", "tools/call")
         .expect("entry must fit in the filter's metadata");
@@ -1019,6 +1035,7 @@ fn build_filter_with_meta(config_path: String, context_meta: ContextMetaConfig) 
             llm: super::config::LlmOptions::default(),
             context_headers: HashMap::default(),
             dpop_replay_store: super::config::DpopReplayStore::Memory,
+            session_id_header: None,
             context_meta,
             secrets: SecretRefreshConfig::default(),
         },
@@ -1144,6 +1161,7 @@ fn build_filter_with_context(
             llm: super::config::LlmOptions::default(),
             context_headers,
             dpop_replay_store: super::config::DpopReplayStore::Memory,
+            session_id_header: None,
             context_meta,
             secrets: SecretRefreshConfig::default(),
         },
@@ -1469,6 +1487,7 @@ fn filter_config(config_path: String) -> PolicyFilterConfig {
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
         dpop_replay_store: super::config::DpopReplayStore::Memory,
+        session_id_header: None,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
     }
@@ -1708,6 +1727,7 @@ fn rejects_zero_max_buffer_bytes() {
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
         dpop_replay_store: super::config::DpopReplayStore::Memory,
+        session_id_header: None,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
     };
@@ -1733,6 +1753,7 @@ fn rejects_oversized_max_buffer_bytes() {
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
         dpop_replay_store: super::config::DpopReplayStore::Memory,
+        session_id_header: None,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
     };
@@ -2978,6 +2999,7 @@ async fn missing_protocol_metadata_passes_when_not_required() {
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
         dpop_replay_store: super::config::DpopReplayStore::Memory,
+        session_id_header: None,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
     };
@@ -4324,6 +4346,429 @@ async fn issuer_session_claim_selects_the_session_for_the_subject() {
     }
 }
 
+/// A filter that maps `X-Session-Id` into `agent.session_id`.
+fn build_session_header_filter(config_path: String) -> PolicyFilter {
+    let cfg = PolicyFilterConfig {
+        session_id_header: Some("X-Session-Id".into()),
+        ..filter_config(config_path)
+    };
+    PolicyFilter::new(cfg, None).expect("filter should construct")
+}
+
+/// With `session_id_header` set, the header selects the session: a label
+/// recorded under one value is seen under that value only, and the same value
+/// under another subject is a separate session.
+#[tokio::test(flavor = "multi_thread")]
+async fn session_id_header_selects_the_session_when_configured() {
+    let (_dir, path) = write_taint_config();
+    let filter = build_session_header_filter(path);
+    let first = mint_jwt(&standard_claims("test-user"));
+    let second = mint_jwt(&standard_claims("other-user"));
+
+    let taint = dispatch_tool_session(&filter, &first, "record-marker", Some("conversation-one")).await;
+    assert!(matches!(taint, FilterAction::BodyDone), "{taint:?}");
+
+    let marked = dispatch_tool_session(&filter, &first, "check-marker", Some("conversation-one")).await;
+    assert!(
+        matches!(&marked, FilterAction::Reject(rejection) if has_header(rejection, "x-policy-violation", "session_marked")),
+        "expected the marker in the header's session; got {marked:?}"
+    );
+
+    for (token, header) in [
+        (&first, Some("conversation-two")),
+        (&first, None),
+        (&second, Some("conversation-one")),
+    ] {
+        let clean = dispatch_tool_session(&filter, token, "check-marker", header).await;
+        assert!(
+            matches!(clean, FilterAction::BodyDone),
+            "header {header:?} should be a separate session; got {clean:?}"
+        );
+    }
+}
+
+/// A verified `session_id` claim takes precedence over a configured header,
+/// so the header cannot split a verified login.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_session_claim_takes_precedence_over_session_id_header() {
+    let (_dir, path) = write_taint_config();
+    let filter = build_session_header_filter(path);
+    let mut claims = standard_claims("test-user");
+    claims["session_id"] = json!("issuer-session-one");
+    let token = mint_jwt(&claims);
+
+    let taint = dispatch_tool_session(&filter, &token, "record-marker", Some("conversation-one")).await;
+    assert!(matches!(taint, FilterAction::BodyDone), "{taint:?}");
+
+    for header in [Some("conversation-two"), None] {
+        let marked = dispatch_tool_session(&filter, &token, "check-marker", header).await;
+        assert!(
+            matches!(&marked, FilterAction::Reject(rejection) if has_header(rejection, "x-policy-violation", "session_marked")),
+            "the claim's session holds the marker whatever the header says ({header:?}); got {marked:?}"
+        );
+    }
+}
+
+/// The header's session follows writes queued before the read, not the
+/// client's value: an overwrite selects the written session, a removal leaves
+/// the identity-derived session, and a set alone selects the written session.
+#[tokio::test(flavor = "multi_thread")]
+#[expect(clippy::too_many_lines, reason = "one scenario across four requests")]
+async fn session_id_header_follows_earlier_filter_writes() {
+    let (_dir, path) = write_taint_config();
+    let filter = build_session_header_filter(path);
+    let token = mint_jwt(&standard_claims("test-user"));
+    let set = |value: &'static str| {
+        move |ctx: &mut crate::filter::HttpFilterContext<'_>| {
+            ctx.request_headers_to_set.push((
+                http::header::HeaderName::from_static("x-session-id"),
+                HeaderValue::from_static(value),
+            ));
+        }
+    };
+
+    let taint = dispatch_tool_session_after(
+        &filter,
+        &token,
+        "record-marker",
+        Some("from-client"),
+        set("from-gateway"),
+    )
+    .await;
+    assert!(matches!(taint, FilterAction::BodyDone), "{taint:?}");
+
+    let client = dispatch_tool_session(&filter, &token, "check-marker", Some("from-client")).await;
+    assert!(
+        matches!(client, FilterAction::BodyDone),
+        "the client's overwritten value never held the marker; got {client:?}"
+    );
+
+    let written = dispatch_tool_session_after(&filter, &token, "check-marker", None, set("from-gateway")).await;
+    assert!(
+        matches!(&written, FilterAction::Reject(rejection) if has_header(rejection, "x-policy-violation", "session_marked")),
+        "the gateway-written session holds the marker; got {written:?}"
+    );
+
+    let removed = dispatch_tool_session_after(&filter, &token, "check-marker", Some("from-gateway"), |ctx| {
+        ctx.request_headers_to_remove
+            .push(http::header::HeaderName::from_static("x-session-id"));
+    })
+    .await;
+    assert!(
+        matches!(removed, FilterAction::BodyDone),
+        "a removed header leaves the identity session; got {removed:?}"
+    );
+}
+
+/// Entity routes read the header at the end of the body, so a body-hook
+/// writer that writes it only on the last chunk still decides the session.
+#[tokio::test(flavor = "multi_thread")]
+#[expect(clippy::too_many_lines, reason = "one request delivered in two chunks")]
+async fn a_session_id_header_written_on_the_last_chunk_decides_the_session() {
+    let (_dir, path) = write_taint_config();
+    let filter = build_session_header_filter(path);
+    let token = mint_jwt(&standard_claims("test-user"));
+    let gateway_set = |ctx: &mut crate::filter::HttpFilterContext<'_>| {
+        ctx.request_headers_to_set.push((
+            http::header::HeaderName::from_static("x-session-id"),
+            HeaderValue::from_static("from-gateway"),
+        ));
+    };
+
+    let taint = dispatch_tool_session_after(&filter, &token, "record-marker", None, gateway_set).await;
+    assert!(matches!(taint, FilterAction::BodyDone), "{taint:?}");
+
+    let mut req = make_request(Method::POST, "/");
+    req.headers.insert(
+        "Authorization",
+        HeaderValue::from_str(&format!("Bearer {token}")).expect("header value"),
+    );
+    req.headers
+        .insert("X-Session-Id", HeaderValue::from_static("from-client"));
+    let mut ctx = make_filter_context(&req);
+    ctx.filter_metadata
+        .insert("mcp.method", "tools/call")
+        .expect("entry must fit in the filter's metadata");
+    ctx.filter_metadata
+        .insert("mcp.name", "check-marker")
+        .expect("entry must fit in the filter's metadata");
+    let body =
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "check-marker", "arguments": {}}})
+            .to_string();
+    // The pipeline buffers entity bodies, so the last call carries the whole body.
+    let (first, _) = body.split_at(body.len() / 2);
+    let partial = filter
+        .on_request_body(&mut ctx, &mut Some(bytes::Bytes::from(first.to_owned())), false)
+        .await
+        .expect("filter ran");
+    assert!(matches!(partial, FilterAction::Continue), "{partial:?}");
+
+    gateway_set(&mut ctx);
+    let action = filter
+        .on_request_body(&mut ctx, &mut Some(bytes::Bytes::from(body.clone())), true)
+        .await
+        .expect("filter ran");
+    assert!(
+        matches!(&action, FilterAction::Reject(rejection) if has_header(rejection, "x-policy-violation", "session_marked")),
+        "the session written on the last chunk holds the marker; got {action:?}"
+    );
+}
+
+/// A request that sends the header on two lines gets no asserted session, so
+/// policy and the upstream cannot read different values.
+#[tokio::test(flavor = "multi_thread")]
+#[expect(clippy::too_many_lines, reason = "inline request with two header lines")]
+async fn a_session_id_header_on_two_lines_is_ignored() {
+    let (_dir, path) = write_taint_config();
+    let filter = build_session_header_filter(path);
+    let token = mint_jwt(&standard_claims("test-user"));
+
+    let taint = dispatch_tool_session(&filter, &token, "record-marker", None).await;
+    assert!(matches!(taint, FilterAction::BodyDone), "{taint:?}");
+
+    let mut req = make_request(Method::POST, "/");
+    req.headers.insert(
+        "Authorization",
+        HeaderValue::from_str(&format!("Bearer {token}")).expect("header value"),
+    );
+    req.headers.append("X-Session-Id", HeaderValue::from_static("first"));
+    req.headers.append("X-Session-Id", HeaderValue::from_static("second"));
+    let mut ctx = make_filter_context(&req);
+    ctx.filter_metadata
+        .insert("mcp.method", "tools/call")
+        .expect("entry must fit in the filter's metadata");
+    ctx.filter_metadata
+        .insert("mcp.name", "check-marker")
+        .expect("entry must fit in the filter's metadata");
+    let body = bytes::Bytes::from(
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "check-marker", "arguments": {}}})
+            .to_string(),
+    );
+    let doubled = filter
+        .on_request_body(&mut ctx, &mut Some(body), true)
+        .await
+        .expect("filter ran");
+    assert!(
+        matches!(&doubled, FilterAction::Reject(rejection) if has_header(rejection, "x-policy-violation", "session_marked")),
+        "two lines fall back to the identity session, which holds the marker; got {doubled:?}"
+    );
+}
+
+/// A write queued before the read decides the session even when the client
+/// sent the header on two lines, so duplicate lines cannot shed it.
+#[tokio::test(flavor = "multi_thread")]
+#[expect(clippy::too_many_lines, reason = "inline request with two header lines")]
+async fn a_written_session_id_header_outranks_duplicate_client_lines() {
+    let (_dir, path) = write_taint_config();
+    let filter = build_session_header_filter(path);
+    let token = mint_jwt(&standard_claims("test-user"));
+
+    let taint = dispatch_tool_session_after(&filter, &token, "record-marker", None, |ctx| {
+        ctx.request_headers_to_set.push((
+            http::header::HeaderName::from_static("x-session-id"),
+            HeaderValue::from_static("from-gateway"),
+        ));
+    })
+    .await;
+    assert!(matches!(taint, FilterAction::BodyDone), "{taint:?}");
+
+    let mut req = make_request(Method::POST, "/");
+    req.headers.insert(
+        "Authorization",
+        HeaderValue::from_str(&format!("Bearer {token}")).expect("header value"),
+    );
+    req.headers.append("X-Session-Id", HeaderValue::from_static("first"));
+    req.headers.append("X-Session-Id", HeaderValue::from_static("second"));
+    let mut ctx = make_filter_context(&req);
+    ctx.request_headers_to_set.push((
+        http::header::HeaderName::from_static("x-session-id"),
+        HeaderValue::from_static("from-gateway"),
+    ));
+    ctx.filter_metadata
+        .insert("mcp.method", "tools/call")
+        .expect("entry must fit in the filter's metadata");
+    ctx.filter_metadata
+        .insert("mcp.name", "check-marker")
+        .expect("entry must fit in the filter's metadata");
+    let body = bytes::Bytes::from(
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "check-marker", "arguments": {}}})
+            .to_string(),
+    );
+    let action = filter
+        .on_request_body(&mut ctx, &mut Some(body), true)
+        .await
+        .expect("filter ran");
+    assert!(
+        matches!(&action, FilterAction::Reject(rejection) if has_header(rejection, "x-policy-violation", "session_marked")),
+        "the gateway-written session still holds the marker; got {action:?}"
+    );
+}
+
+/// Like `context_headers`, `session_id_header` turns head admission off, so
+/// the session is read after earlier head filters' writes apply.
+#[test]
+fn session_id_header_turns_head_admission_off() {
+    let (_dir, path) = write_taint_config();
+    let cfg = PolicyFilterConfig {
+        session_id_header: Some("x-session-id".into()),
+        ..filter_config(path)
+    };
+    assert_eq!(HeadAdmission::for_policy(&cfg, None), HeadAdmission::Off);
+}
+
+#[test]
+fn a_session_id_header_outside_the_reserved_prefixes_warns_at_load() {
+    let (_dir, path) = write_taint_config();
+    let logs = capture_warnings(|| drop(build_session_header_filter(path)));
+    assert!(
+        logs.contains("session_id_header `x-session-id` is not a reserved name")
+            && logs.contains("a gateway in front of Praxis must set or strip it"),
+        "a plain name must warn that a gateway controls it; got {logs}",
+    );
+}
+
+#[test]
+fn a_reserved_session_id_header_warns_about_the_read_order() {
+    let (_dir, path) = write_taint_config();
+    let cfg = PolicyFilterConfig {
+        session_id_header: Some("x-praxis-session-id".into()),
+        ..filter_config(path)
+    };
+    let logs = capture_warnings(|| drop(PolicyFilter::new(cfg, None).expect("filter should construct")));
+    assert!(
+        logs.contains("session_id_header `x-praxis-session-id` is a reserved name")
+            && logs.contains("before any filter's `on_request` runs")
+            && logs.contains("json_body_field"),
+        "a reserved name must warn which writers count; got {logs}",
+    );
+}
+
+/// A credential header would become a readable session id, so it fails
+/// construction, whether it is a well-known one or the one a resolver reads.
+#[test]
+fn a_credential_session_id_header_is_refused() {
+    let (_dir, path) = write_taint_config();
+    for name in ["Authorization", "proxy-authorization", "Cookie", "set-cookie"] {
+        let cfg = PolicyFilterConfig {
+            session_id_header: Some(name.into()),
+            ..filter_config(path.clone())
+        };
+        let Err(err) = PolicyFilter::new(cfg, None) else {
+            panic!("session_id_header `{name}` must fail construction");
+        };
+        assert!(
+            err.to_string().contains("carries a credential"),
+            "`{name}` must be refused as a credential header"
+        );
+    }
+}
+
+/// Run a `tools/call` through `pipeline` in `StreamBuffer` order, every body
+/// hook before any `on_request`, and report whether policy found the marker.
+#[expect(clippy::too_many_lines, reason = "one request built and run through both phases")]
+async fn pipeline_tool_call_marked(pipeline: &FilterPipeline, token: &str, tool: &str, session: &str) -> bool {
+    let mut req = make_request(Method::POST, "/");
+    req.headers.insert(
+        "Authorization",
+        HeaderValue::from_str(&format!("Bearer {token}")).expect("header value"),
+    );
+    req.headers
+        .insert("X-Session-Id", HeaderValue::from_str(session).expect("session header"));
+    let mut ctx = make_filter_context(&req);
+    ctx.filter_metadata
+        .insert("mcp.method", "tools/call")
+        .expect("entry must fit in the filter's metadata");
+    ctx.filter_metadata
+        .insert("mcp.name", tool)
+        .expect("entry must fit in the filter's metadata");
+    let body = bytes::Bytes::from(
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": {}}})
+            .to_string(),
+    );
+    let marked = |action: &FilterAction| matches!(action, FilterAction::Reject(rejection) if has_header(rejection, "x-policy-violation", "session_marked"));
+    let body_action = pipeline
+        .execute_http_request_body(&mut ctx, &mut Some(body), true)
+        .await
+        .expect("body phase ran");
+    if marked(&body_action) {
+        return true;
+    }
+    let request_action = pipeline
+        .execute_http_request(&mut ctx)
+        .await
+        .expect("request phase ran");
+    marked(&request_action)
+}
+
+/// An entity route reads the session during the body pre-read, before any
+/// filter's `on_request`, so a `headers` filter's write never reaches it and
+/// the client's value picks the session. The documentation says so: a gateway
+/// in front of Praxis must set or strip the header.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_headers_filter_cannot_set_the_session_for_an_entity_route() {
+    let (_dir, path) = write_taint_config();
+    let yaml = format!(
+        "- filter: headers\n  request_set:\n    - name: x-session-id\n      value: gw-conv-1\n\
+         - filter: policy\n  config_path: {path}\n  session_id_header: x-session-id\n"
+    );
+    let mut entries: Vec<FilterEntry> = serde_yaml::from_str(&yaml).expect("pipeline yaml");
+    let pipeline = FilterPipeline::build(&mut entries, &FilterRegistry::with_builtins()).expect("pipeline builds");
+    let token = mint_jwt(&standard_claims("test-user"));
+
+    assert!(!pipeline_tool_call_marked(&pipeline, &token, "record-marker", "client-1").await);
+    assert!(
+        !pipeline_tool_call_marked(&pipeline, &token, "check-marker", "client-2").await,
+        "the `headers` write would have put both calls in `gw-conv-1`"
+    );
+    assert!(
+        pipeline_tool_call_marked(&pipeline, &token, "check-marker", "client-1").await,
+        "the client's first value holds the marker"
+    );
+}
+
+/// Without `ttl_seconds`, asserted sessions never expire, so the filter warns
+/// that a subject's asserted budget fills until restart; with it, no warning.
+#[test]
+fn a_session_id_header_without_a_session_ttl_warns_at_load() {
+    let (_dir, path) = write_taint_config();
+    let logs = capture_warnings(|| drop(build_session_header_filter(path.clone())));
+    assert!(
+        logs.contains("has no `ttl_seconds`, so asserted sessions never expire"),
+        "a policy without a session TTL must warn; got {logs}",
+    );
+
+    let yaml = std::fs::read_to_string(&path).expect("read policy");
+    let with_ttl = yaml.replacen(
+        "global:\n",
+        "global:\n  session_store:\n    kind: memory\n    ttl_seconds: 3600\n",
+        1,
+    );
+    assert_ne!(yaml, with_ttl, "the fixture has a `global:` block");
+    std::fs::write(&path, with_ttl).expect("write policy");
+    let logs = capture_warnings(|| drop(build_session_header_filter(path)));
+    assert!(
+        !logs.contains("ttl_seconds"),
+        "a policy with a session TTL must not warn; got {logs}",
+    );
+}
+
+/// A `session_id_header` that is not a valid header name fails construction.
+#[test]
+fn invalid_session_id_header_is_refused() {
+    let (_dir, path) = write_taint_config();
+    let cfg = PolicyFilterConfig {
+        session_id_header: Some("x session".into()),
+        ..filter_config(path)
+    };
+    let Err(err) = PolicyFilter::new(cfg, None) else {
+        panic!("an invalid session_id_header must fail construction");
+    };
+    assert!(
+        err.to_string().contains("session_id_header"),
+        "the refusal must name the option"
+    );
+}
+
 /// A non-entity policy behind a `StreamBuffer` downstream must reject
 /// unauthenticated traffic on its FIRST body chunk — before the downstream body
 /// consumer ever executes. Proves the pre-read admission path rejects (not just
@@ -4432,6 +4877,7 @@ async fn response_phase_without_request_identity_fails_closed() {
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
         dpop_replay_store: super::config::DpopReplayStore::Memory,
+        session_id_header: None,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
     };
@@ -5009,6 +5455,7 @@ fn try_build_filter_allowing_private(
             llm: super::config::LlmOptions::default(),
             context_headers: HashMap::default(),
             dpop_replay_store: super::config::DpopReplayStore::Memory,
+            session_id_header: None,
             context_meta: ContextMetaConfig::default(),
             secrets: SecretRefreshConfig::default(),
         },
@@ -6518,6 +6965,7 @@ routes:
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
         dpop_replay_store: super::config::DpopReplayStore::Memory,
+        session_id_header: None,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
     };
@@ -7123,6 +7571,7 @@ fn build_filter_with_llm(config_path: String, llm: super::config::LlmOptions) ->
             llm,
             context_headers: HashMap::default(),
             dpop_replay_store: super::config::DpopReplayStore::Memory,
+            session_id_header: None,
             context_meta: ContextMetaConfig::default(),
             secrets: SecretRefreshConfig::default(),
         },
@@ -7673,6 +8122,7 @@ pub(super) fn build_read_write_filter(config_path: String) -> PolicyFilter {
             llm: super::config::LlmOptions::default(),
             context_headers: HashMap::default(),
             dpop_replay_store: super::config::DpopReplayStore::Memory,
+            session_id_header: None,
             context_meta: ContextMetaConfig::default(),
             secrets: SecretRefreshConfig::default(),
         },
@@ -7701,6 +8151,7 @@ fn build_hook_read_write_filter(config_path: String) -> PolicyFilter {
             llm,
             context_headers: HashMap::default(),
             dpop_replay_store: super::config::DpopReplayStore::Memory,
+            session_id_header: None,
             context_meta: ContextMetaConfig::default(),
             secrets: SecretRefreshConfig::default(),
         },
@@ -10045,6 +10496,7 @@ async fn a_compressed_body_on_an_unclassified_mcp_policy_is_refused() {
             llm: super::config::LlmOptions::default(),
             context_headers: HashMap::default(),
             dpop_replay_store: super::config::DpopReplayStore::Memory,
+            session_id_header: None,
             context_meta: ContextMetaConfig::default(),
             secrets: SecretRefreshConfig::default(),
         },
@@ -12188,6 +12640,7 @@ fn an_http_route_beside_entity_routes_fails_filter_construction() {
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
         dpop_replay_store: super::config::DpopReplayStore::Memory,
+        session_id_header: None,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
     };
@@ -12397,6 +12850,7 @@ fn minimal_cfg() -> PolicyFilterConfig {
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
         dpop_replay_store: super::config::DpopReplayStore::Memory,
+        session_id_header: None,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
     }
@@ -12447,6 +12901,7 @@ fn policy_filter_new_rejects_non_reserved_context_header() {
         llm: super::config::LlmOptions::default(),
         context_headers,
         dpop_replay_store: super::config::DpopReplayStore::Memory,
+        session_id_header: None,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
     };

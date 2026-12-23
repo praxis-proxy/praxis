@@ -53,7 +53,7 @@ fn uncovered_headers(policy: &PolicyConfig) -> BTreeSet<String> {
 }
 
 /// Collect headers of resolvers reached by hooks or named in authentication steps.
-fn resolver_headers(policy: &PolicyConfig) -> BTreeSet<String> {
+pub(super) fn resolver_headers(policy: &PolicyConfig) -> BTreeSet<String> {
     let plugins = policy.plugins.iter().filter(|plugin| {
         plugin.kind.starts_with("identity/")
             || (plugin.kind == "oauth/introspection" && plugin.hooks.iter().any(|hook| hook == HOOK_IDENTITY_RESOLVE))

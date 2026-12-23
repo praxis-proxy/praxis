@@ -31,6 +31,10 @@ pub(super) struct RequestState {
     pub(super) head_request: OnceLock<Option<Arc<RequestExtension>>>,
     /// The request as this instance's first callback saw it.
     pub(super) facts: Option<Arc<RequestFacts>>,
+    /// The `session_id_header` value resolved at this instance's first
+    /// request callback, `None` inside when the header was absent, empty,
+    /// removed or ambiguous. Later phases reuse it.
+    pub(super) asserted_session: OnceLock<Option<String>>,
     /// How far admission has progressed.
     admission: Admission,
     /// The full identity the final resolution admitted, reused by the

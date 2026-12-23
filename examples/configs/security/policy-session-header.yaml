@@ -1,0 +1,48 @@
+# Policy Session Header
+#
+# Opts in to `session_id_header`, so the `X-Session-Id` a trusted gateway sets
+# selects the policy session that holds a caller's taint: the same subject and
+# value share labels, and another value or another subject starts clean.
+#
+# A caller that can set the header picks its own session, so use this only
+# when a gateway in front of Praxis always sets the header or strips the
+# client's copy. A verified `session_id` token claim still takes precedence.
+# With entity routes, policy reads the header before any filter's `on_request`
+# runs, so a `headers` filter inside Praxis cannot set or strip it. Set
+# `global.session_store.ttl_seconds` in the policy so asserted sessions expire.
+#
+# In praxis-ai, place the MCP classifier before policy and set config_path
+# to your policy file. The tests below supply a classifier and load
+# tests/integration/fixtures/session-header-policy.yaml.
+#
+# Usage:
+#   cargo test -p praxis-tests-integration --test suite policy_session_header
+
+listeners:
+  - name: default
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+
+filter_chains:
+  - name: main
+    filters:
+      # Place the protocol classifier here.
+      - filter: policy
+        # Point this at the policy file you deploy alongside the proxy.
+        config_path: /etc/praxis/session-header-policy.yaml
+        # The gateway in front of Praxis owns this header.
+        session_id_header: x-session-id
+
+      - filter: router
+        routes:
+          - path_prefix: "/"
+            cluster: backend
+
+      - filter: load_balancer
+        clusters:
+          - name: backend
+            endpoints:
+              - "127.0.0.1:3000"
+
+insecure_options:
+  allow_private_endpoints: true # example proxies to local backends
