@@ -269,7 +269,8 @@ pub(crate) struct PolicyFilterConfig {
     /// It suits deployments that scoped sessions by `X-Session-Id`, and callers whose
     /// credentials cannot carry a `session_id` claim, such as one workload identity
     /// serving many conversations behind a trusted orchestrator, or API key and
-    /// service account callers.
+    /// service account callers. A value that is not a valid header name fails
+    /// the load.
     ///
     /// ```yaml
     /// session_id_header: x-session-id
