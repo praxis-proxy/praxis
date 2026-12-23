@@ -2813,6 +2813,49 @@ allow_destinations:
         assert!(!is_success(407));
     }
 
+    #[cfg(feature = "path-normalization")]
+    #[tokio::test]
+    async fn a_routed_absolute_form_path_goes_on_only_when_canonical_and_utf8() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let (mut client, server) = tokio::io::duplex(65_536);
+        client
+            .write_all(b"GET http://a.example/a/b HTTP/1.1\r\nHost: a.example\r\n\r\n")
+            .await
+            .unwrap();
+        let mut session = Session::new_h1(Box::new(server));
+        assert!(session.read_request().await.unwrap(), "the request head must parse");
+        let canonical = routed_ctx(Some(praxis_core::path::CanonicalPaths::default()));
+        let none = routed_ctx(None);
+
+        assert!(
+            !routed_path_is_refused(&session, &canonical),
+            "a canonical path goes on"
+        );
+        for target in [b"http://a.example/a//b".as_slice(), b"http://a.example/a/b?q=caf\xE9"] {
+            session.req_header_mut().set_raw_path(target).unwrap();
+            assert!(
+                routed_path_is_refused(&session, &canonical),
+                "{target:?} is refused on a canonical listener"
+            );
+            assert!(
+                !routed_path_is_refused(&session, &none),
+                "{target:?} goes on from a listener that keeps paths as received"
+            );
+        }
+    }
+
+    /// A request context pinned to a pipeline whose path handling is `paths`.
+    #[cfg(feature = "path-normalization")]
+    fn routed_ctx(paths: Option<praxis_core::path::CanonicalPaths>) -> PingoraRequestCtx {
+        let mut pipeline = pipeline("");
+        pipeline.set_canonical_paths(paths);
+        PingoraRequestCtx {
+            pinned_pipeline: Some(Arc::new(pipeline)),
+            ..PingoraRequestCtx::default()
+        }
+    }
+
     /// Build a filter pipeline from YAML filter entries (empty for none).
     fn pipeline(entries: &str) -> FilterPipeline {
         let mut entries: Vec<praxis_filter::FilterEntry> = if entries.is_empty() {

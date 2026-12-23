@@ -215,6 +215,25 @@ mod tests {
         assert_eq!(refused.map(|rejection| rejection.status), Some(400));
     }
 
+    #[cfg(feature = "pingora")]
+    #[tokio::test]
+    async fn session_refuses_a_target_that_is_not_utf8_and_others_keep_it() {
+        let mut refused = non_utf8_session().await;
+        let mut kept = non_utf8_session().await;
+
+        assert_eq!(
+            canonicalize_session(&mut refused, &ctx(Some(EscapedSlashes::Reject))).map(|rejection| rejection.status),
+            Some(400),
+            "a target with no single spelling is refused"
+        );
+        assert!(canonicalize_session(&mut kept, &ctx(None)).is_none());
+        assert_eq!(
+            kept.req_header().raw_path(),
+            b"/caf\xE9",
+            "a listener without the setting forwards the target as received"
+        );
+    }
+
     // -------------------------------------------------------------------------
     // Test Utilities
     // -------------------------------------------------------------------------
@@ -237,6 +256,17 @@ mod tests {
         client.write_all(raw.as_bytes()).await.unwrap();
         let mut session = Session::new_h1(Box::new(server));
         assert!(session.read_request().await.unwrap(), "the session parses the head");
+        session
+    }
+
+    /// A Pingora session whose target is `/caf\xE9`, which is not UTF-8.
+    /// The HTTP/1 parser refuses such a byte on the wire, so the target is
+    /// set after parsing.
+    #[cfg(feature = "pingora")]
+    async fn non_utf8_session() -> Session {
+        let mut session = session_for("GET /cafe HTTP/1.1\r\nHost: a.example\r\n\r\n").await;
+        session.req_header_mut().set_raw_path(b"/caf\xE9").unwrap();
+        assert!(!session.req_header().raw_path_is_utf8(), "the target is not UTF-8");
         session
     }
 

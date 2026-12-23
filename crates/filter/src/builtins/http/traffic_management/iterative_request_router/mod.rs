@@ -545,6 +545,28 @@ impl HttpFilter for IterativeRequestRouterFilter {
             .collect()
     }
 
+    /// The selectors of the filters in every step, each keyed by its step and
+    /// filter. The pipeline walk does not enter step pipelines, and a step's
+    /// first exchange carries the downstream path. Every step is reported,
+    /// reachable or not, as the chain config check does.
+    #[cfg(feature = "path-normalization")]
+    fn request_path_selectors(&self) -> Vec<crate::RequestPathSelector> {
+        let mut steps: Vec<_> = self.step_pipelines.iter().collect();
+        steps.sort_by_key(|&(name, _)| name);
+        steps
+            .into_iter()
+            .flat_map(|(step, pipeline)| {
+                pipeline
+                    .request_path_selectors()
+                    .into_iter()
+                    .map(move |(filter, selector)| crate::RequestPathSelector {
+                        key: format!("step '{step}', filter '{filter}', {}", selector.key),
+                        ..selector
+                    })
+            })
+            .collect()
+    }
+
     fn request_body_access(&self) -> crate::body::BodyAccess {
         crate::body::BodyAccess::ReadOnly(crate::BodyRequirement::Required)
     }

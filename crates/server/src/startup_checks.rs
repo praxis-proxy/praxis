@@ -63,13 +63,19 @@ pub(crate) fn warn_kept_path_parameters(config: &Config) {
             && listener.path_parameters() == PathParameters::Keep
     });
     for listener in kept {
-        tracing::warn!(
-            listener = %listener.name,
-            "listener '{}' sets path_parameters: keep; a servlet upstream (Tomcat, Spring) strips \
-             ; parameters, so a rule on /admin does not cover /admin;x/users",
-            listener.name
-        );
+        warn_kept_path_parameter_listener(&listener.name, "");
     }
+}
+
+/// Warn that the `canonical` listener `name` is set to `path_parameters: keep`,
+/// ending the message with `note`.
+#[cfg(feature = "path-normalization")]
+pub(crate) fn warn_kept_path_parameter_listener(name: &str, note: &str) {
+    tracing::warn!(
+        listener = %name,
+        "listener '{name}' sets path_parameters: keep; a servlet upstream (Tomcat, Spring) strips \
+         ; parameters, so a rule on /admin does not cover /admin;x/users{note}"
+    );
 }
 
 /// Warn for each `path_normalization: canonical` listener set to

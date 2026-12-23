@@ -678,6 +678,48 @@ filter_chains:
         build("/%61dmin", "none").expect("a listener that keeps paths as received checks nothing");
     }
 
+    #[cfg(all(
+        feature = "path-normalization",
+        feature = "policy-builtins",
+        feature = "iterative-request-router"
+    ))]
+    #[test]
+    fn resolve_pipelines_refuses_a_policy_route_in_an_iterative_router_step() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let policy = dir.path().join("policy.yaml");
+        std::fs::write(&policy, "plugins: []\nroutes:\n  - http: { path_prefix: /%61dmin }\n")?;
+        let config = Config::from_yaml(&format!(
+            "listeners:\n  - name: web\n    address: \"127.0.0.1:8080\"\n    filter_chains: [main]\n    \
+             path_normalization: canonical\nfilter_chains:\n  - name: main\n    filters:\n      \
+             - filter: iterative_request_router\n        initial_step: gate\n        steps:\n          \
+             - name: gate\n            filters:\n              - filter: policy\n                \
+             config_path: \"{}\"\n              - filter: static_response\n                status: 200\n            \
+             on_result:\n              - default: true\n                done: true\n",
+            policy.display()
+        ))?;
+
+        let err = resolve_pipelines(
+            &config,
+            &FilterRegistry::with_builtins(),
+            &empty_health_registry(),
+            &empty_kv_stores(),
+            &empty_session_stores(),
+            &empty_subrequest_client(),
+        )
+        .err()
+        .ok_or("a non-canonical policy route inside an iterative-router step loaded")?
+        .to_string();
+        assert!(
+            err.contains(
+                "listener 'web', filter 'iterative_request_router', step 'gate', filter 'policy', \
+                 routes[0].http.path_prefix: rule path '/%61dmin' is not canonical; use '/admin' instead"
+            ),
+            "the refusal names the step, the policy route and its fix: {err}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn resolve_pipelines_rejects_http_filter_on_tcp_listener() {
         let config = Config::from_yaml(
