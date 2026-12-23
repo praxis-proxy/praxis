@@ -25,7 +25,7 @@ use ppe::{
                 HOOK_CMF_RESOURCE_PRE_FETCH, HOOK_CMF_TOOL_POST_INVOKE, HOOK_CMF_TOOL_PRE_INVOKE,
             },
         },
-        config::{PolicyConfig, RouteEntry},
+        config::{PolicyConfig, PolicyGroup, RouteEntry, route_bundle_names, route_entity_identity},
         context::PluginContextTable,
         delegation::HOOK_TOKEN_DELEGATE,
         engine::PolicyEngine,
@@ -48,8 +48,8 @@ use praxis_core::{connectivity::CidrRange, subrequest::SubRequestConnector};
 
 use super::{
     assertions::{
-        GovernedNames, apply_request_assertions, apply_response_assertions, snapshot_response_headers,
-        unreachable_response_levels,
+        GovernedNames, apply_request_assertions, apply_response_assertions, remove_governed_request_headers,
+        snapshot_response_headers, unreachable_response_levels,
     },
     common_message_format::{entity_for_protocol_method, entity_for_protocol_method_post, mcp_entity_extension},
     config::{BodyAccessMode, PolicyFilterConfig},
@@ -58,6 +58,8 @@ use super::{
         refuse_forwarded_query_credentials, require_dpop_external_base_url, require_file_secret_base_dir,
     },
     context::{PolicyResponseContext, PolicyResponseOutput},
+    credential_echo,
+    dpop_replay::DpopReplay,
     error::{
         VIOLATION_HEADER, auth_rejection, deny_with_body, json_rpc_error_envelope_bytes, json_rpc_error_rejection,
         llm_deny_rejection, llm_error_envelope_bytes_within, rate_limit_json_rpc_rejection, rate_limit_rejection,
@@ -555,6 +557,27 @@ pub(super) enum ResponseCustomState {
 /// Each IPv6 /64 is one address key, so pair a per-address limit with a
 /// coarser one.
 ///
+/// Every other denial shows the client its violation code and the policy's
+/// own reason, such as an APL `deny` or a PDP or plugin verdict, except for
+/// internal failures: dependency, transport and configuration faults whose
+/// reasons can name internal URLs, peer addresses and paths. For those the
+/// client gets fixed text, `details` are dropped unless the violation carries
+/// a `proto_error_code`, and the full reason is logged at warn. They are the
+/// `delegation.*`, `elicitation.*` (except the `elicitation.pending` and
+/// `elicitation.approved` retry signals), `metadata.*`, `session.*`,
+/// `gateway.*`, `config.*`, `parallel.*`, `plugin:*` and `pdp:*` codes;
+/// `auth.condition_error`, `auth.config_error`, `auth.directory_unavailable`,
+/// `auth.dpop_replay_unavailable`, `auth.introspection_unavailable`,
+/// `auth.jwks_unavailable`, `auth.mapping_failed`, `auth.misconfigured`,
+/// `auth.no_algorithms`, `auth.resolver_unavailable` and
+/// `auth.revocation_unavailable`; `cedar.evaluation_error`,
+/// `credential.bind_unavailable`, `credential.secret_unavailable`,
+/// `identity.post_phase_unavailable`, `policy.crypto_failed`,
+/// `policy.envelope_replaced`, `policy.restrict_conflict`,
+/// `quota.backend_unavailable`, `quota.egress_denied` and
+/// `quota.unsettled_debit`. A route's `denyWith` status, body and headers
+/// still apply.
+///
 /// `ratelimit.llm_input` runs once per inference request, after
 /// `cmf.llm_input` allows it and before the upstream call, on the same LLM
 /// extensions, so a request the content policy denies is never counted by
@@ -599,6 +622,16 @@ pub(super) enum ResponseCustomState {
 /// (`policy.unstrippable_credential`). A delegation none of whose tokens
 /// forms a valid upstream header receives HTTP 500
 /// (`policy.delegation_failed`) rather than forwarding the inbound one.
+/// When a `delegate(...)` step mints nothing and the request still proceeds
+/// (`on_error: continue`), the filter removes the inbound credential the
+/// token would have replaced, so the upstream receives neither.
+///
+/// Credentials the filter handled do not reach the client in the response
+/// head. It removes the header each delegated token and a routed credential
+/// were sent in, and each response header value that contains a delegated
+/// token, the routed secret or a caller token an identity plugin recorded,
+/// such as a JWT (`identity/api-key` records none). Other values under the
+/// same name stay. Response bodies are not scanned.
 ///
 /// Vault delegation is separate from the policy's `secrets:` registry.
 /// The filter registers the `env` and `file` secret providers, `vault` (Vault
@@ -688,7 +721,7 @@ pub(super) enum ResponseCustomState {
 /// level opts in and the policy has entity routes, the filter buffers every
 /// request body, so requests are decided before the credential is bound. Each bind or refusal logs the reference, the
 /// secret's name and the outcome under the `policy.filter` target, never the value. A response
-/// header that echoes the credential is removed.
+/// header that echoes the credential is removed, under any name.
 ///
 /// Request-phase MCP entity rules can read the classifier-selected name or URI
 /// as `mcp.tool.name` for `tools/call`, `mcp.prompt.name` for `prompts/get`, or
@@ -749,7 +782,10 @@ pub(super) enum ResponseCustomState {
 /// with `require_protocol_metadata: false` still admit unclassified requests
 /// on identity alone and warn when HTTP rules or request assertions exist. Classified non-entity MCP methods
 /// also retain their identity-only admission, unless a route opts in to a routed
-/// credential, when they use the `http:` routes as described above.
+/// credential, when they use the `http:` routes as described above. An
+/// identity-only admission sets no asserted header, but still removes every
+/// request header that any `assertions.request` entry targets or `strip:`
+/// matches, so no client value under those names reaches the upstream.
 ///
 /// On a policy with `llm:` routes, any request body without `mcp.method`
 /// metadata that repeats a key within one JSON object, at any depth,
@@ -854,6 +890,15 @@ pub(super) enum ResponseCustomState {
 /// response-only route adds no request-phase route rule; identity checks and
 /// `global` policy still apply.
 ///
+/// A tool, prompt, resource or model no route names still runs `global` and
+/// `global.defaults.<entity>`, as a route stacks them: on its request, and
+/// under `read_write` on its response, where an uninspectable response fails
+/// closed as on a route. A `global.defaults.<entity>` authorization policy
+/// turns on entity evaluation for its protocol as a route does, even with no
+/// route of its type: `global.defaults.tool` alone, or beside only `llm:`
+/// routes, still governs every tool call. `global` alone does not, so a policy
+/// with only `global:` and `http:` rules keeps authorizing at the HTTP layer.
+///
 /// `result.<field>` rules apply to `tool:`, `prompt:`, and `resource:` routes.
 /// On a `resource:` route, `result.content` (the entry's `text`) and
 /// `result.mime_type` (`mimeType`) can be changed or removed; `uri` and `blob`
@@ -896,6 +941,11 @@ pub(super) enum ResponseCustomState {
 /// Policies with MCP entity routes cannot declare `authorization:` on an
 /// `http:` route. Use `global` for shared authorization; route-scoped
 /// `authentication:` remains supported.
+///
+/// A `tool:`, `prompt:`, `resource:` or `llm:` route is an entity route even
+/// when its only declaration is `authentication:`, its own or one inherited
+/// from `global.defaults.<entity>` or a group. The request body is buffered
+/// and classified, and that route's resolvers judge the caller.
 ///
 /// Response-body hooks are awaited on the worker, for at most twice the
 /// engine's per-plugin timeout (`engine_settings.plugin_timeout`, so 60
@@ -1187,9 +1237,11 @@ impl PolicyFilter {
             format!("policy: failed to read config_path {}: {e}", cfg.config_path).into()
         })?;
 
+        let replay = DpopReplay::from_config(cfg.dpop_replay_store, &yaml)?;
         let session_store: Arc<dyn ppe::SessionStore> = Arc::new(ppe::MemorySessionStore::new());
         let mgr = Arc::new(PolicyEngine::default());
         Self::install_plugins(&mgr, Arc::clone(&session_store));
+        replay.install(&mgr);
 
         // The lazy connection pool must not bind to the temporary init runtime.
         let transport = Self::http_transport(
@@ -1218,6 +1270,7 @@ impl PolicyFilter {
         // would fail the reload with "no factory registered" for a config that
         // had been serving traffic.
         let builtin_jwt = !host.plugins.iter().any(|(kind, _)| kind == "identity/jwt");
+        replay.require_builtin_jwt(builtin_jwt)?;
         Self::register_host_plugins(&mgr, &host.plugins);
 
         // Parsed separately because the engine does not retain the document.
@@ -1274,16 +1327,22 @@ impl PolicyFilter {
         // Split by entity: each post hook evaluates with the content
         // projected from its response (`ToolResult`, `PromptResult`,
         // `Resource`), and an uninspectable response fails closed.
-        let mcp_post_tool = mgr.has_hooks_for(HOOK_CMF_TOOL_POST_INVOKE);
-        let mcp_post_prompt = mgr.has_hooks_for(HOOK_CMF_PROMPT_POST_INVOKE);
-        let mcp_post_resource = mgr.has_hooks_for(HOOK_CMF_RESOURCE_POST_FETCH);
-        let mcp_post_prompt_resource = mcp_post_prompt || mcp_post_resource;
-        let mcp_post = mcp_post_tool || mcp_post_prompt_resource;
-        // A route whose only declaration is a credential registers no hook, but
-        // its entity still has to be evaluated.
+        let mut mcp_post_tool = mgr.has_hooks_for(HOOK_CMF_TOOL_POST_INVOKE);
+        let mut mcp_post_prompt = mgr.has_hooks_for(HOOK_CMF_PROMPT_POST_INVOKE);
+        let mut mcp_post_resource = mgr.has_hooks_for(HOOK_CMF_RESOURCE_POST_FETCH);
+        let mcp_post = mcp_post_tool || mcp_post_prompt || mcp_post_resource;
+        // A route whose only declaration is a credential or authentication
+        // registers no hook, but its entity still has to be evaluated: only
+        // the body names the route whose resolvers decide.
         let opted_in = credential.as_ref().is_some_and(CredentialContract::opted_in);
-        let mcp_routes = mcp_pre || mcp_post || (opted_in && policy_config.routes.iter().any(selects_mcp_entity));
-        let llm_post = mgr.has_hooks_for(HOOK_CMF_LLM_OUTPUT);
+        let unhooked = |route: &RouteEntry| opted_in || route_authenticates(&policy_config, route);
+        let mcp_routes = mcp_pre
+            || mcp_post
+            || policy_config
+                .routes
+                .iter()
+                .any(|route| selects_mcp_entity(route) && unhooked(route));
+        let mut llm_post = mgr.has_hooks_for(HOOK_CMF_LLM_OUTPUT);
         let limit_llm_input = mgr.has_hooks_for(HOOK_RATELIMIT_LLM_INPUT);
         let limit_llm_output = mgr.has_hooks_for(HOOK_RATELIMIT_LLM_OUTPUT);
         Self::refuse_read_only_report(&cfg, limit_llm_output)?;
@@ -1292,8 +1351,22 @@ impl PolicyFilter {
         let llm_routes = mgr.has_hooks_for(HOOK_CMF_LLM_INPUT)
             || llm_post
             || limit_llm_input
-            || (opted_in && policy_config.routes.iter().any(|route| route.llm.is_some()));
+            || policy_config
+                .routes
+                .iter()
+                .any(|route| route.llm.is_some() && unhooked(route));
         let entity_routes = mcp_routes || llm_routes;
+        // A name no route matches runs a catch-all built from `global` and
+        // `global.defaults.<entity>`. `has_hooks_for` above counts one that
+        // carries an entity default, which runs nowhere else, and leaves out a
+        // `global`-only one, which `http.request` already runs. Once entity
+        // hooks dispatch, judge an unrouted name's response by its catch-all,
+        // `global` response rules included.
+        mcp_post_tool |= mcp_routes && mgr.has_entity_catchall_for(HOOK_CMF_TOOL_POST_INVOKE);
+        mcp_post_prompt |= mcp_routes && mgr.has_entity_catchall_for(HOOK_CMF_PROMPT_POST_INVOKE);
+        mcp_post_resource |= mcp_routes && mgr.has_entity_catchall_for(HOOK_CMF_RESOURCE_POST_FETCH);
+        llm_post |= llm_routes && mgr.has_entity_catchall_for(HOOK_CMF_LLM_OUTPUT);
+        let mcp_post_prompt_resource = mcp_post_prompt || mcp_post_resource;
 
         let dispatch_timeout = response_dispatch_timeout(policy_config.engine_settings.plugin_timeout);
         let stream_response_policy = if llm_post {
@@ -1312,6 +1385,7 @@ impl PolicyFilter {
                             .then(|| (init_key(&cfg.config_path, &yaml, "response"), cfg.init_timeout_secs)),
                         Arc::clone(&session_store),
                         &host,
+                        &replay,
                     )
                 })
                 .transpose()?
@@ -1470,9 +1544,11 @@ impl PolicyFilter {
         init: Option<(u64, u64)>,
         session_store: Arc<dyn ppe::SessionStore>,
         host: &super::HostRegistrations,
+        replay: &DpopReplay,
     ) -> Result<Arc<PolicyEngine>, FilterError> {
         let manager = Arc::new(PolicyEngine::default());
         Self::install_plugins(&manager, session_store);
+        replay.install(&manager);
         if !manager.set_secret_providers(secret_provider_registry(&transport, &host.secret_providers)?) {
             tracing::warn!(
                 target: "policy.filter",
@@ -1736,9 +1812,9 @@ impl PolicyFilter {
         }
         tracing::warn!(
             target: "policy.filter",
-            "policy declares `global.defaults.llm` but no `llm:` route: the defaults layer only \
-             stacks onto routes, so no inference call is evaluated. Add an `llm:` route (a \
-             catch-all `llm: \"*\"` at minimum) for the defaults to apply to.",
+            "policy declares `global.defaults.llm` but neither it nor an `llm:` route has an \
+             inference rule, so no inference call is evaluated and the default does not apply. \
+             Add an `authorization:` rule to the default, or an `llm:` route.",
         );
     }
 
@@ -2387,7 +2463,8 @@ impl PolicyFilter {
     }
 
     /// Finish an identity-only admission after classification establishes that
-    /// no entity-specific resolver can apply.
+    /// no entity-specific resolver can apply. No hook renders assertions here,
+    /// so every asserted and stripped request header is removed.
     #[expect(
         clippy::large_stack_frames,
         reason = "PPE identity resolution carries large async payloads"
@@ -2403,6 +2480,10 @@ impl PolicyFilter {
         }
         self.publish_authenticated_identity(ctx, &identity);
         Self::store_identity(ctx, identity);
+        let removed = remove_governed_request_headers(ctx, &self.request_assertions);
+        if removed > 0 {
+            tracing::debug!(target: "policy.filter", removed, "removed governed request headers (identity only)");
+        }
         Self::mark_admission_complete(ctx);
         Ok(FilterAction::BodyDone)
     }
@@ -3174,11 +3255,12 @@ impl PolicyFilter {
                 result.violation.as_ref(),
             )));
         }
+        // Reuse the admitted identity so mid-exchange token expiry cannot cause a late deny.
+        // Stored first: an unmet delegation strips the credentials it recorded.
+        Self::store_identity(ctx, identity);
         if let Some(rejection) = self.apply_http_grants(ctx, &result) {
             return Ok(FilterAction::Reject(rejection));
         }
-        // Reuse the admitted identity so mid-exchange token expiry cannot cause a late deny.
-        Self::store_identity(ctx, identity);
         Self::hold_plan(ctx, &mut result);
         tracing::trace!(target: "policy.filter", "http authz allow");
         Ok(FilterAction::Continue)
@@ -3333,8 +3415,8 @@ impl PolicyFilter {
         routed_credential::log_audit(ctx.route_decision(), &result.audit);
         match result.outcome {
             Ok(binding) => {
-                let header = routed_credential::apply(ctx, &binding)?;
-                state_mut(ctx).credential.header = header;
+                let bound = routed_credential::apply(ctx, &binding)?;
+                state_mut(ctx).credential.bound = bound;
                 Ok(())
             },
             Err(violation) => Err(Box::new(violation)),
@@ -3659,9 +3741,7 @@ impl PolicyFilter {
 
     /// Enforce stream admission before a generic HTTP response hook can fail open.
     fn admit_response_head(&self, ctx: &mut HttpFilterContext<'_>) -> Result<bool, Rejection> {
-        if let Some(header) = state(ctx).and_then(|state| state.credential.header.clone()) {
-            routed_credential::strip_echo(ctx, &header);
-        }
+        credential_echo::strip_echoes(ctx);
         let event_stream = InferenceResponseHead::is_event_stream(ctx);
         if event_stream && let Some(rejection) = self.record_final_inference_response(ctx, true) {
             return Err(rejection);
@@ -3837,6 +3917,21 @@ fn share_config(
 /// Whether a route selects a tool, prompt or resource.
 fn selects_mcp_entity(route: &RouteEntry) -> bool {
     route.tool.is_some() || route.prompt.is_some() || route.resource.is_some()
+}
+
+/// Whether an entity route stacks `authentication:` beyond `global:`: its own
+/// block, its entity default's, or a joined group's.
+fn route_authenticates(policy: &PolicyConfig, route: &RouteEntry) -> bool {
+    let Some((entity_type, _)) = route_entity_identity(route) else {
+        return false;
+    };
+    let declares = |group: Option<&PolicyGroup>| group.is_some_and(|group| group.authentication.is_some());
+    // Parsing moves top-level `groups:` into `global.bundles`; read both.
+    route.authentication.is_some()
+        || declares(policy.global.defaults.get(entity_type))
+        || route_bundle_names(route)
+            .iter()
+            .any(|name| declares(policy.global.bundles.get(name)) || declares(policy.groups.get(name)))
 }
 
 /// Whether an inference selector is the bare `*` catch-all.
@@ -4755,16 +4850,23 @@ fn missing_protocol_metadata_rejection() -> Rejection {
 /// the count attached (0 when no delegation ran). Each token's
 /// `outbound_header` decides where it goes; the value is its
 /// `outbound_prefix` followed by the token. Delegated headers replace existing
-/// values.
+/// values. The request state keeps the credentials, so the response phase can
+/// remove their echoes.
+///
+/// A `delegate` step that minted nothing (denied, failed, or stepped over by
+/// `on_error: continue`) leaves the request allowed but undelegated. The
+/// inbound credentials are then stripped as on success, so the upstream
+/// never receives the caller's credential in the delegated one's place.
 ///
 /// # Errors
 ///
 /// Returns a rejection, attaching nothing, when a token would be forwarded
 /// while an inbound credential sits where it cannot be stripped (a query
 /// parameter, or a location this build does not know): the upstream would
-/// receive the caller's credential beside the delegated one. Also rejects
-/// when delegation ran but no token forms a valid header, so the inbound
-/// credential is never forwarded in the delegated one's place.
+/// receive the caller's credential beside the delegated one. The same holds
+/// for an unmet delegation. Also rejects when delegation ran but no token
+/// forms a valid header, so the inbound credential is never forwarded in the
+/// delegated one's place.
 pub(super) fn attach_delegated_tokens(
     ctx: &mut HttpFilterContext<'_>,
     extensions: Option<&Extensions>,
@@ -4775,6 +4877,9 @@ pub(super) fn attach_delegated_tokens(
     let outbound = delegated_headers(raw);
     if outbound.is_empty() {
         if raw.delegated_tokens.is_empty() {
+            if raw.delegation_unmet {
+                strip_undelegated_inbound(ctx, raw)?;
+            }
             return Ok(0);
         }
         tracing::warn!(
@@ -4785,6 +4890,7 @@ pub(super) fn attach_delegated_tokens(
         return Err(delegation_failed_rejection());
     }
     refuse_unstrippable_inbound(raw)?;
+    state_mut(ctx).delegated = Some(Arc::clone(raw));
     let attached: std::collections::HashSet<http::header::HeaderName> =
         outbound.iter().map(|(name, _)| name.clone()).collect();
     let count = outbound.len();
@@ -4795,6 +4901,67 @@ pub(super) fn attach_delegated_tokens(
         strip_inbound_header(ctx, &inbound.source, &attached);
     }
     Ok(count)
+}
+
+/// Strip the inbound credentials a `delegate` step meant to replace but
+/// minted nothing for: those in `raw` and those the admitted identity
+/// recorded, since the engine's extensions may not carry them. Logs the
+/// count only.
+///
+/// # Errors
+///
+/// Returns [`unstrippable_credential_rejection`] when one cannot be
+/// stripped.
+///
+/// [`unstrippable_credential_rejection`]: unstrippable_credential_rejection
+fn strip_undelegated_inbound(
+    ctx: &mut HttpFilterContext<'_>,
+    raw: &ppe::praxis_policy_core::extensions::raw_credentials::RawCredentialsExtension,
+) -> Result<(), Rejection> {
+    let sources = undelegated_sources(ctx, raw);
+    if let Some(source) = sources.iter().find(|source| inbound_source_header(source).is_none()) {
+        tracing::warn!(
+            target: "policy.filter",
+            source = %source,
+            "refusing to forward the request: delegation minted no token and the inbound \
+             credential cannot be stripped from the upstream request",
+        );
+        return Err(unstrippable_credential_rejection());
+    }
+    let none = std::collections::HashSet::new();
+    for source in &sources {
+        strip_inbound_header(ctx, source, &none);
+    }
+    if !sources.is_empty() {
+        tracing::debug!(
+            target: "policy.filter",
+            count = sources.len(),
+            "delegation minted no token; stripped the inbound credential it would replace",
+        );
+    }
+    Ok(())
+}
+
+/// The distinct locations of the inbound credentials in `raw` and in the
+/// admitted identity.
+fn undelegated_sources(
+    ctx: &HttpFilterContext<'_>,
+    raw: &ppe::praxis_policy_core::extensions::raw_credentials::RawCredentialsExtension,
+) -> Vec<Credential> {
+    let admitted = state(ctx)
+        .and_then(|state| state.identity.as_ref())
+        .and_then(|identity| identity.raw_credentials.as_ref());
+    let mut sources: Vec<Credential> = Vec::new();
+    for inbound in raw
+        .inbound_tokens
+        .values()
+        .chain(admitted.into_iter().flat_map(|raw| raw.inbound_tokens.values()))
+    {
+        if !sources.contains(&inbound.source) {
+            sources.push(inbound.source.clone());
+        }
+    }
+    sources
 }
 
 /// Refuse delegation while an inbound credential in `raw` sits where it
@@ -4930,7 +5097,7 @@ fn delegation_failed_rejection() -> Rejection {
 }
 
 /// Startup warnings for fallbacks that admit on identity alone, skipping the
-/// policy's HTTP rules and request assertions.
+/// policy's HTTP rules and rendering no request assertion.
 pub(super) fn identity_only_fallback_warnings(
     cfg: &PolicyFilterConfig,
     mcp_routes: bool,
@@ -4939,7 +5106,8 @@ pub(super) fn identity_only_fallback_warnings(
     let unclassified = (mcp_routes && !llm_routes && !cfg.require_protocol_metadata).then_some(
         "policy declares HTTP rules or request assertions alongside `require_protocol_metadata: \
          false`: an unclassified request is admitted on identity alone, without HTTP \
-         authorization, delegation or request assertions",
+         authorization or delegation; asserted and stripped request headers are removed, \
+         not set",
     );
     unclassified.into_iter().collect()
 }

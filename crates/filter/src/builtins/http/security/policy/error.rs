@@ -49,6 +49,87 @@ const FALLBACK_LLM_DENY_ENVELOPE: &[u8] =
     br#"{"error":{"message":"denied by gateway","type":"policy_violation","code":"gateway.unknown"}}"#;
 
 // -----------------------------------------------------------------------------
+// Internal failure reasons
+// -----------------------------------------------------------------------------
+
+/// Client text for an internal failure with no more specific text.
+const INTERNAL_FAILURE_TEXT: &str = "the gateway could not complete the request";
+
+/// Code prefixes of dependency, transport and configuration failures, with
+/// the fixed text a client sees in place of the engine's reason.
+const INTERNAL_FAILURE_PREFIXES: [(&str, &str); 9] = [
+    ("config.", INTERNAL_FAILURE_TEXT),
+    ("delegation.", "the upstream credential could not be obtained"),
+    ("elicitation.", "the approval could not be completed"),
+    ("gateway.", INTERNAL_FAILURE_TEXT),
+    ("metadata.", "request metadata could not be fetched"),
+    ("parallel.", INTERNAL_FAILURE_TEXT),
+    ("pdp:", "the policy decision could not be evaluated"),
+    ("plugin:", "a policy plugin failed"),
+    ("session.", "session state is unavailable"),
+];
+
+/// Retry signals under an internal prefix. Their reasons are built from
+/// the bundle in `details`, which the client needs.
+const RETRY_SIGNALS: [&str; 2] = ["elicitation.pending", "elicitation.approved"];
+
+/// The fixed client text for `code` when it names an internal failure,
+/// whose reason can carry endpoints, peer addresses, paths or error text.
+///
+/// Any other code, including every policy-authored one, returns `None`: APL
+/// `deny` and PDP codes are an open namespace the operator chooses.
+fn internal_failure_text(code: &str) -> Option<&'static str> {
+    if RETRY_SIGNALS.contains(&code) {
+        return None;
+    }
+    let text = match code {
+        "auth.condition_error"
+        | "auth.config_error"
+        | "auth.directory_unavailable"
+        | "auth.dpop_replay_unavailable"
+        | "auth.introspection_unavailable"
+        | "auth.jwks_unavailable"
+        | "auth.mapping_failed"
+        | "auth.misconfigured"
+        | "auth.no_algorithms"
+        | "auth.resolver_unavailable"
+        | "auth.revocation_unavailable" => "authentication is unavailable",
+        "cedar.evaluation_error" => "the policy decision could not be evaluated",
+        "credential.bind_unavailable" | "credential.secret_unavailable" => "the upstream credential is unavailable",
+        "quota.backend_unavailable" | "quota.egress_denied" | "quota.unsettled_debit" => "quota is unavailable",
+        "identity.post_phase_unavailable"
+        | "policy.crypto_failed"
+        | "policy.envelope_replaced"
+        | "policy.restrict_conflict" => INTERNAL_FAILURE_TEXT,
+        _ => {
+            return INTERNAL_FAILURE_PREFIXES
+                .iter()
+                .find(|(prefix, _)| code.starts_with(prefix))
+                .map(|(_, text)| *text);
+        },
+    };
+    Some(text)
+}
+
+/// The reason `violation` shows a client: its own, or fixed text for an
+/// internal failure.
+fn client_reason(violation: &PluginViolation) -> &str {
+    internal_failure_text(&violation.code).unwrap_or(&violation.reason)
+}
+
+/// Log the reason of an internal failure, which the client does not see.
+fn log_withheld_reason(violation: Option<&PluginViolation>) {
+    if let Some(v) = violation.filter(|v| internal_failure_text(&v.code).is_some()) {
+        tracing::warn!(
+            target: "policy.filter",
+            code = %v.code,
+            reason = %v.reason,
+            "policy denial for an internal failure; reason withheld from the client",
+        );
+    }
+}
+
+// -----------------------------------------------------------------------------
 // auth_rejection (transport-level deny — HTTP 401)
 // -----------------------------------------------------------------------------
 
@@ -57,7 +138,8 @@ const FALLBACK_LLM_DENY_ENVELOPE: &[u8] =
 /// failures are reported as HTTP 401
 /// with a `WWW-Authenticate` header — clients are expected to react
 /// to the status + header, not parse the body. The body is included
-/// only as a short human-readable diagnostic.
+/// only as a short human-readable diagnostic, with fixed text in place of
+/// an internal failure's reason (see [`internal_failure_text`]).
 ///
 /// The violation's `code` is also surfaced via the
 /// [`VIOLATION_HEADER`] response header so middleware (audit, logging,
@@ -74,9 +156,10 @@ const FALLBACK_LLM_DENY_ENVELOPE: &[u8] =
 ///
 /// [`VIOLATION_HEADER`]: VIOLATION_HEADER
 pub(super) fn auth_rejection(violation: Option<&PluginViolation>) -> Rejection {
+    log_withheld_reason(violation);
     let (code, reason) = match violation {
-        Some(v) => (v.code.clone(), v.reason.clone()),
-        None => ("auth.unknown".to_owned(), "authentication required".to_owned()),
+        Some(v) => (v.code.clone(), client_reason(v)),
+        None => ("auth.unknown".to_owned(), "authentication required"),
     };
     let body = format!("{code}: {reason}");
     let challenge = violation.and_then(auth_challenge).unwrap_or("Bearer").to_owned();
@@ -121,7 +204,7 @@ fn auth_challenge(violation: &PluginViolation) -> Option<&str> {
 ///   "id": "<request id, preserving original type>",
 ///   "error": {
 ///     "code": -32001,
-///     "message": "<human reason from the violation>",
+///     "message": "<the violation's reason, or fixed text for an internal failure>",
 ///     "data": { "violation": "<violation code>", "...": "<violation details>" }
 ///   }
 /// }
@@ -134,7 +217,10 @@ fn auth_challenge(violation: &PluginViolation) -> Option<&str> {
 /// carries `violation` (the canonical classifier code) and additionally
 /// every entry of the violation's `details` map — for a pending
 /// elicitation, the bundle of `elicitation_id` / `approver` /
-/// `expires_at` / `channel` the client needs to retry.
+/// `expires_at` / `channel` the client needs to retry. An internal
+/// failure (see [`internal_failure_text`]) shows fixed text and keeps its
+/// `details` only when it carries a `proto_error_code`; its reason is
+/// logged at warn.
 pub(super) fn json_rpc_error_rejection(
     violation: Option<&PluginViolation>,
     request_id: &serde_json::Value,
@@ -157,9 +243,10 @@ pub(super) fn json_rpc_error_envelope_bytes(
     violation: Option<&PluginViolation>,
     request_id: &serde_json::Value,
 ) -> Bytes {
+    log_withheld_reason(violation);
     let (violation_code, reason) = match violation {
-        Some(v) => (v.code.clone(), v.reason.clone()),
-        None => ("gateway.unknown".to_owned(), "denied by gateway".to_owned()),
+        Some(v) => (v.code.clone(), client_reason(v)),
+        None => ("gateway.unknown".to_owned(), "denied by gateway"),
     };
     // Most denials share the single `GATEWAY_DENIED_CODE` (the specific rule
     // is in `data.violation`). But a violation MAY carry a `proto_error_code`
@@ -171,8 +258,10 @@ pub(super) fn json_rpc_error_envelope_bytes(
     let code = violation
         .and_then(|v| v.proto_error_code)
         .unwrap_or(GATEWAY_DENIED_CODE);
+    // An internal failure's details can carry what its reason does, so only
+    // a retry bundle (marked by its `proto_error_code`) survives.
     let mut data = serde_json::Map::new();
-    if let Some(v) = violation {
+    if let Some(v) = violation.filter(|v| v.proto_error_code.is_some() || internal_failure_text(&v.code).is_none()) {
         for (key, val) in &v.details {
             data.insert(key.clone(), val.clone());
         }
@@ -210,10 +299,12 @@ pub(super) fn json_rpc_error_envelope_bytes(
 ///
 /// Consumes the transpiled `denyWith` carried on the violation's `details`
 /// map: `http.status` (default 403), `http.body` (default
-/// `"<code>: <reason>"`), and `http.headers`. Header names/values
+/// `"<code>: <reason>"`, with fixed text for an internal failure's reason),
+/// and `http.headers`. Header names/values
 /// containing control characters are dropped as defense-in-depth against
 /// response splitting. Always stamps `VIOLATION_HEADER`.
 pub(super) fn http_authz_rejection(violation: Option<&PluginViolation>) -> Rejection {
+    log_withheld_reason(violation);
     let (code, reason) = deny_identity(violation);
     let default_body = Bytes::from(format!("{code}: {reason}").into_bytes());
     deny_with_rejection(&code, violation.map(|v| &v.details), default_body, None)
@@ -244,6 +335,7 @@ pub(super) fn llm_deny_rejection(violation: Option<&PluginViolation>) -> Rejecti
 /// Violations with a protocol error code use `policy_pending` and include
 /// their details for retrying suspended approvals.
 pub(super) fn llm_error_envelope_bytes(violation: Option<&PluginViolation>) -> Bytes {
+    log_withheld_reason(violation);
     let (code, reason) = deny_identity(violation);
     let pending = violation.is_some_and(|v| v.proto_error_code.is_some());
     let details = pending
@@ -342,11 +434,11 @@ pub(super) fn deny_with_body(violation: Option<&PluginViolation>) -> Option<Byte
         .map(|body| Bytes::from(body.to_owned().into_bytes()))
 }
 
-/// The violation's `(code, reason)`, or the generic deny pair.
+/// The violation's code and client reason, or the generic deny pair.
 fn deny_identity(violation: Option<&PluginViolation>) -> (String, String) {
     violation.map_or_else(
         || ("policy.deny".to_owned(), "access denied".to_owned()),
-        |v| (v.code.clone(), v.reason.clone()),
+        |v| (v.code.clone(), client_reason(v).to_owned()),
     )
 }
 
@@ -686,6 +778,135 @@ mod tests {
         let v = PluginViolation::new("apl.policy", "denied").with_details(details);
         let env = envelope(&v);
         assert_eq!(env["error"]["data"]["violation"], "apl.policy");
+    }
+
+    // -----------------------------------------------------------------------
+    // Internal failure reasons
+    // -----------------------------------------------------------------------
+
+    /// Failures whose engine reasons name internal endpoints or peers.
+    fn internal_failures() -> Vec<PluginViolation> {
+        let leaky = "token exchange to https://keycloak.internal:8443/t never reached the IdP: \
+                     circuit open for peer 10.0.0.1:443";
+        let details = HashMap::from([("endpoint".to_owned(), serde_json::json!("https://keycloak.internal"))]);
+        [
+            "delegation.idp_unreachable",
+            "delegation.egress_denied",
+            "elicitation.op_unreachable",
+            "metadata.timeout",
+            "auth.jwks_unavailable",
+            "auth.introspection_unavailable",
+            "auth.resolver_unavailable",
+            "credential.secret_unavailable",
+            "session.load_failed",
+            "plugin:audit",
+            "pdp:Opa",
+        ]
+        .into_iter()
+        .map(|code| PluginViolation::new(code, leaky).with_details(details.clone()))
+        .collect()
+    }
+
+    /// Every client-facing rendering of `v`: bodies and header values.
+    fn client_views(v: &PluginViolation) -> Vec<String> {
+        let rejections = [
+            auth_rejection(Some(v)),
+            json_rpc_error_rejection(Some(v), &serde_json::json!(1)),
+            http_authz_rejection(Some(v)),
+            llm_deny_rejection(Some(v)),
+        ];
+        let mut views: Vec<String> = rejections
+            .iter()
+            .map(|r| {
+                format!(
+                    "{:?} {}",
+                    r.headers,
+                    String::from_utf8_lossy(r.body.as_deref().unwrap_or_default())
+                )
+            })
+            .collect();
+        views.push(String::from_utf8_lossy(&llm_error_envelope_bytes_within(Some(v), 64)).into_owned());
+        views
+    }
+
+    #[test]
+    fn internal_failure_reasons_are_withheld_from_clients() {
+        for v in internal_failures() {
+            for view in client_views(&v) {
+                assert!(
+                    !view.contains("keycloak.internal") && !view.contains("10.0.0.1"),
+                    "{}: internal detail reached the client: {view}",
+                    v.code
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn internal_failures_keep_their_violation_code() {
+        for v in internal_failures() {
+            let env = envelope(&v);
+            assert_eq!(env["error"]["data"]["violation"], v.code.as_str());
+            assert_eq!(env["error"]["code"], GATEWAY_DENIED_CODE);
+            assert!(!env["error"]["message"].as_str().unwrap().is_empty());
+            let auth = auth_rejection(Some(&v));
+            assert_eq!(header(&auth, VIOLATION_HEADER), Some(v.code.as_str()));
+            let body = String::from_utf8(auth.body.unwrap().to_vec()).unwrap();
+            assert!(body.starts_with(&format!("{}: ", v.code)), "{body}");
+            assert_eq!(llm_envelope_json(Some(&v))["error"]["code"], v.code.as_str());
+            let http = http_authz_rejection(Some(&v));
+            assert_eq!(header(&http, VIOLATION_HEADER), Some(v.code.as_str()));
+        }
+    }
+
+    #[test]
+    fn policy_authored_reasons_reach_clients_unchanged() {
+        for code in [
+            "role.hr_required",
+            "route.pre_invocation[0]",
+            "cel.policy",
+            "apl.policy",
+            "pii.detected",
+        ] {
+            let v = PluginViolation::new(code, "only HR may read salaries");
+            assert_eq!(envelope(&v)["error"]["message"], "only HR may read salaries", "{code}");
+            assert_eq!(
+                llm_envelope_json(Some(&v))["error"]["message"],
+                "only HR may read salaries"
+            );
+            let http = http_authz_rejection(Some(&v));
+            assert_eq!(
+                http.body.as_deref(),
+                Some(format!("{code}: only HR may read salaries").as_bytes())
+            );
+        }
+    }
+
+    #[test]
+    fn a_retry_signal_keeps_its_bundle_but_not_an_internal_reason() {
+        let details = HashMap::from([("elicitation_id".to_owned(), serde_json::json!("e-9"))]);
+        let v = PluginViolation::new(
+            "elicitation.store_unavailable",
+            "elicitation lookup failed: redis://valkey.internal:6379 refused",
+        )
+        .with_proto_error_code(-32122)
+        .with_details(details);
+        let env = envelope(&v);
+        assert_eq!(env["error"]["code"], -32122);
+        assert_eq!(env["error"]["data"]["elicitation_id"], "e-9");
+        assert!(!env.to_string().contains("valkey.internal"), "{env}");
+    }
+
+    #[test]
+    fn a_policy_deny_with_body_still_applies_to_an_internal_failure() {
+        let details = HashMap::from([
+            ("http.status".to_owned(), serde_json::json!(503)),
+            ("http.body".to_owned(), serde_json::json!("try later")),
+        ]);
+        let v = PluginViolation::new("session.load_failed", "valkey.internal down").with_details(details);
+        let rejection = http_authz_rejection(Some(&v));
+        assert_eq!(rejection.status, 503);
+        assert_eq!(rejection.body.as_deref(), Some(b"try later".as_slice()));
     }
 
     // -----------------------------------------------------------------------

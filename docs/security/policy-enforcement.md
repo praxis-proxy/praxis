@@ -195,6 +195,13 @@ upstream dispatch after it. For inference, put any body rewriting before
 [policy-filter reference][filter-reference] covers header/path ordering,
 timeouts, body limits, trusted endpoints, and response behavior.
 
+A denial shows the client its violation code and the policy's own reason.
+When the cause is a dependency, transport, or configuration failure, such as
+an unreachable identity provider, JWKS, Vault, or approval endpoint, or an
+unavailable session store, the reason can name internal URLs and addresses.
+The client then gets fixed text, and the full reason is logged at warn. The
+filter reference lists the codes this covers.
+
 ## Getting started
 
 1. Choose a scenario in [PPE use cases][use-cases].
