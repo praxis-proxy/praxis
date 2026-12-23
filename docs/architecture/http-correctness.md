@@ -48,6 +48,14 @@ The pinned renamed Pingora 0.11.4 fork handles these at the framework level:
   canonicalizes identical duplicates as a defensive
   fallback. Missing `Host` on HTTP/1.1 is rejected per
   [RFC 9112](https://datatracker.ietf.org/doc/html/rfc9112).
+- **Request path normalization**: neither backend
+  normalizes request paths. With the experimental
+  `path-normalization` feature, a
+  `path_normalization: canonical` listener rewrites
+  each path to one canonical form before the filters
+  run, and refuses with 400 a path it cannot give one
+  (see [Request Path Normalization]). Other listeners
+  forward the path as received.
 - **Proxy headers**: Pingora adds no `X-Forwarded-For`,
   `X-Forwarded-Proto`, or similar headers. Praxis
   injects these with configurable trust boundaries
@@ -99,3 +107,5 @@ QUERY unless it is listed in `safe_methods`. See the
 - [Architecture Overview](overview.md)
 - [Connection Lifecycle](connection-lifecycle.md)
 - [RFC Conformance conventions](../developing/conventions.md#rfc-conformance)
+
+[Request Path Normalization]: ../operating/configuration.md#request-path-normalization

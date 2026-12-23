@@ -441,21 +441,19 @@ upstream applies to the same resource. If path rules enforce access control,
 set `path_normalization: canonical` on the listener.
 
 A `canonical` listener also checks its rule paths: router `path` and
-`path_prefix`, `head_classifier` rule `path_prefix`, and `when`/`unless`
-`path` and `path_prefix` in every chain the listener reaches, including branch
-chains and iterative-router steps, plus each managed-WebSocket reservation,
-the `path` and `path_prefix` of each policy `http:` route, and each
-`access_log` `conditions.paths` prefix. A rule
-path fails when it is not already in the canonical form of
-`praxis_core::path::canonicalize_path` under the listener's `escaped_slashes`
-setting, when it contains `;` under `path_parameters: reject`, since no
-request with it is ever delivered, or when it contains `?`. The error names the listener, the chain
-(or the filter, for a reservation, policy route or access-log path), the key
-and the path, and
-gives the spelling to use. A `path_prefix` whose canonical form
-would match more requests gets no single suggestion: `/assets//` matches only
-`/assets/` and `/assets//...`, so the error offers `path: '/assets/'` and
-`path_prefix: '/assets'` instead.
+`path_prefix`, `head_classifier` rule `path_prefix`, and `when`/`unless` `path`
+and `path_prefix` in every chain the listener reaches, including branch chains
+and iterative-router steps, plus each managed-WebSocket reservation, the `path`
+and `path_prefix` of each policy `http:` route, and each `access_log`
+`conditions.paths` prefix. A rule path fails when it is not already in the
+canonical form of `praxis_core::path::canonicalize_path` under the listener's
+`escaped_slashes` setting, when it contains `;` under `path_parameters: reject`,
+since no request with it is ever delivered, or when it contains `?`. The error
+names the listener, the chain (or the filter, for a reservation, policy route or
+access-log path), the key and the path, and gives the spelling to use. A
+`path_prefix` whose canonical form would match more requests gets no single
+suggestion: `/assets//` matches only `/assets/` and `/assets//...`, so the error
+offers `path: '/assets/'` and `path_prefix: '/assets'` instead.
 
 If any reachable chain contains `path_rewrite` or `url_rewrite`, validation
 skips all router paths on that listener. A router can match the rewritten

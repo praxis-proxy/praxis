@@ -116,6 +116,13 @@ and saves state for later hooks.
 4. **Max-Forwards handling**: for TRACE or OPTIONS with `Max-Forwards: 0`,
    responds directly (TRACE echoes safe headers; OPTIONS returns 200).
    Otherwise it decrements the counter.
+5. **Path canonicalization** (experimental `path-normalization` feature): on
+   a `path_normalization: canonical` listener, rewrites the request path to
+   its canonical form, keeping the query as received, and answers a path the
+   listener refuses with 400. It runs before WebSocket admission and the
+   filters, so the router, conditions, filters and upstream all see one
+   spelling. Forward-proxy `CONNECT` and absolute-form requests skip it. See
+   [Request Path Normalization].
 
 **Client info capture**: client IP (IPv4-mapped IPv6 normalized), HTTP
 version (for the Via header), TLS digest and peer identity (for mTLS
@@ -490,3 +497,5 @@ Source: `context.rs` (`pin_pipeline`, `pipeline`)
   body access and StreamBuffer
 - [Security Hardening](../operating/security-hardening.md):
   Pingora boundary details
+
+[Request Path Normalization]: ../operating/configuration.md#request-path-normalization

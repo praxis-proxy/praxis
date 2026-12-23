@@ -127,7 +127,7 @@ mod managed {
 
     #[cfg(feature = "path-normalization")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn canonical_listener_admits_any_spelling_of_the_reserved_path() {
+    async fn canonical_listener_admits_any_spelling_of_the_reserved_path() -> Result<(), Box<dyn std::error::Error>> {
         let (backend, _requests) = start_request_counting_backend("origin");
         let port = free_port();
         let mut config = super::super::load_example_config(
@@ -138,18 +138,24 @@ mod managed {
         config.listeners[0].path_normalization = Some(praxis_core::config::PathNormalization::Canonical);
         config.filter_chains[0]
             .filters
-            .insert(0, serde_yaml::from_str("filter: managed_echo").unwrap());
+            .insert(0, serde_yaml::from_str("filter: managed_echo")?);
         let proxy = start_proxy_with_registry(&config, &registry_with("managed_echo", || Box::new(Echo)));
 
-        let (mut socket, _) = connect_async(format!("ws://{}//%65cho", proxy.addr())).await.unwrap();
-        socket.send(Message::text("hello")).await.unwrap();
-        assert_eq!(socket.next().await.unwrap().unwrap(), Message::text("hello"));
-        socket.close(None).await.unwrap();
+        let (mut socket, _) = connect_async(format!("ws://{}//%65cho", proxy.addr())).await?;
+        socket.send(Message::text("hello")).await?;
+        assert_eq!(
+            socket.next().await.ok_or("the socket closed before echoing")??,
+            Message::text("hello"),
+            "//%65cho reaches the claimant reserving /echo"
+        );
+        socket.close(None).await?;
+        Ok(())
     }
 
     #[cfg(feature = "path-normalization")]
     #[test]
-    fn canonical_listener_refuses_a_reservation_it_would_never_deliver() {
+    fn canonical_listener_refuses_a_reservation_it_would_never_deliver()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         /// A claimant reserving a path no canonical request carries.
         struct Spelled;
 
@@ -172,29 +178,30 @@ mod managed {
             }
         }
 
-        // The subrequest client needs a rustls provider; a lone test process has none.
         praxis_test_utils::ensure_crypto_provider();
         let mut config = super::super::load_example_config("protocols/websocket.yaml", free_port(), HashMap::new());
         config.listeners[0].path_normalization = Some(praxis_core::config::PathNormalization::Canonical);
         config.filter_chains[0]
             .filters
-            .insert(0, serde_yaml::from_str("filter: managed_spelled").unwrap());
+            .insert(0, serde_yaml::from_str("filter: managed_spelled")?);
         let err = praxis::resolve_pipelines(
             &config,
             &registry_with("managed_spelled", || Box::new(Spelled)),
             &praxis_core::health::build_health_registry(&config.clusters),
             &praxis_core::kv::KvStoreRegistry::new(),
             &std::sync::Arc::new(praxis_filter::SessionStoreRegistry::new()),
-            &praxis::build_subrequest_client(&config).unwrap(),
+            &praxis::build_subrequest_client(&config)?,
         )
         .err()
-        .expect("a reservation the listener never delivers is refused")
+        .ok_or("a reservation the listener never delivers loaded")?
         .to_string();
         assert!(
             err.contains("filter 'managed_spelled', managed WebSocket path: rule path '/%65cho' is not canonical; use '/echo' instead"),
             "the refusal names the reservation and its fix: {err}"
         );
+        Ok(())
     }
+
     #[cfg(feature = "chain-binding")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn required_response_body_policy_rejects_managed_upgrade() {

@@ -66,7 +66,10 @@ pub(in crate::http) fn canonical_target(uri: &Uri, paths: CanonicalPaths) -> Res
     }
     match paths.canonicalize(path) {
         Ok(Cow::Borrowed(_)) => Ok(None),
-        Ok(Cow::Owned(canonical)) => with_path(uri, &canonical).map(Some),
+        Ok(Cow::Owned(canonical)) => {
+            debug!("rewriting request path to its canonical form");
+            with_path(uri, &canonical).map(Some)
+        },
         Err(err) => {
             debug!(%err, "rejecting request path the listener refuses");
             Err(Rejection::status(400))
