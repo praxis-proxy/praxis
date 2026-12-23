@@ -3353,9 +3353,9 @@ dependencies = [
 
 [[package]]
 name = "praxis-policy"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c395aa68e4c08d20f5c17f83c925d3d347d2688bd1c9daa7792f78536dd55a9"
+checksum = "f3413e1a58de12a7714b5192a176105294e1a60bdeb0f8c5749b3d2a48e44883"
 dependencies = [
  "praxis-policy-apl-cmf",
  "praxis-policy-apl-core",
@@ -3367,21 +3367,22 @@ dependencies = [
 
 [[package]]
 name = "praxis-policy-apl-cmf"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c2b39d4d69c868d80c07dc6c318bbc2026ec58aa1dfe5a58a8f2e131a7395fe"
+checksum = "d4eaddbb3635b1c9032de6d8319f48089050313394a9538747465fac53a050e3"
 dependencies = [
  "chrono",
  "praxis-policy-apl-core",
  "praxis-policy-core",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
 name = "praxis-policy-apl-core"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd34d73e185bf6079ac62d1b271d8896264002d84fa1dc475a3bd026823f0716"
+checksum = "2c66ab6446d730f72718663d39fd3cd06bbb530d58fe6e9dbfdb8e3e0dfadbbf"
 dependencies = [
  "async-trait",
  "futures",
@@ -3396,9 +3397,9 @@ dependencies = [
 
 [[package]]
 name = "praxis-policy-apl-runtime"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88dcaea8f0c5ad8e23e0f10e24033b1b157eb368cfc0356f08844a9bfaa47b61"
+checksum = "985af3cba608014b72bf6731e4aad8566b8b6d56effb25029c385fbb6ccad1ea"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3414,10 +3415,11 @@ dependencies = [
 
 [[package]]
 name = "praxis-policy-builtins"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f56971d755d6fd39fe91b82a15b3f407f458d9b34d64176971ea3c166511a28"
+checksum = "b4953e17aa5cbd4f138a94df0e3eaeb3b9e85a027f9a4eb6fe90e1be853a5457"
 dependencies = [
+ "anyhow",
  "arc-swap",
  "argon2",
  "async-trait",
@@ -3460,12 +3462,13 @@ dependencies = [
 
 [[package]]
 name = "praxis-policy-core"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c19deb5c4b9624d60bd4b90be82c57e3f14f8c3a90fda85e1f30050c4593aa5"
+checksum = "c24a68db55af6c537e1fdb63ad36d749690335f56e086b426be8d581943403ec"
 dependencies = [
  "arc-swap",
  "async-trait",
+ "base64 0.23.1",
  "bytes",
  "cap-std",
  "chrono",
@@ -3493,9 +3496,9 @@ dependencies = [
 
 [[package]]
 name = "praxis-policy-orchestration"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82a2206d0f93330be6406800946a5e9fe6611b87fad332e40a88f9f667923ca4"
+checksum = "1cf6be2d9562fc17eb90850415da49134ddc187782ceeca322c817773094708f"
 dependencies = [
  "futures",
  "tokio",

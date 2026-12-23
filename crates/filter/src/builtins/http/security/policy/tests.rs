@@ -59,12 +59,12 @@ fn hs256(claims: &serde_json::Value, secret: &[u8]) -> String {
 }
 
 /// Mint an HS256 JWT signed with [`TEST_SECRET`].
-fn mint_jwt(claims: &serde_json::Value) -> String {
+pub(super) fn mint_jwt(claims: &serde_json::Value) -> String {
     hs256(claims, TEST_SECRET.as_bytes())
 }
 
 /// Standard token claims: test issuer + audience, fresh `exp`.
-fn standard_claims(subject: &str) -> serde_json::Value {
+pub(super) fn standard_claims(subject: &str) -> serde_json::Value {
     json!({
         "iss": TEST_ISSUER,
         "aud": TEST_AUDIENCE,
@@ -1018,6 +1018,7 @@ fn build_filter_with_meta(config_path: String, context_meta: ContextMetaConfig) 
             max_buffer_bytes: 10_485_760,
             llm: super::config::LlmOptions::default(),
             context_headers: HashMap::default(),
+            dpop_replay_store: super::config::DpopReplayStore::Memory,
             context_meta,
             secrets: SecretRefreshConfig::default(),
         },
@@ -1142,6 +1143,7 @@ fn build_filter_with_context(
             max_buffer_bytes: 10_485_760,
             llm: super::config::LlmOptions::default(),
             context_headers,
+            dpop_replay_store: super::config::DpopReplayStore::Memory,
             context_meta,
             secrets: SecretRefreshConfig::default(),
         },
@@ -1466,6 +1468,7 @@ fn filter_config(config_path: String) -> PolicyFilterConfig {
         max_buffer_bytes: 10_485_760,
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
+        dpop_replay_store: super::config::DpopReplayStore::Memory,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
     }
@@ -1704,6 +1707,7 @@ fn rejects_zero_max_buffer_bytes() {
         max_buffer_bytes: 0,
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
+        dpop_replay_store: super::config::DpopReplayStore::Memory,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
     };
@@ -1728,6 +1732,7 @@ fn rejects_oversized_max_buffer_bytes() {
         max_buffer_bytes: praxis_core::config::MAX_BUFFER_BYTES + 1,
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
+        dpop_replay_store: super::config::DpopReplayStore::Memory,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
     };
@@ -2972,6 +2977,7 @@ async fn missing_protocol_metadata_passes_when_not_required() {
         max_buffer_bytes: 10_485_760,
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
+        dpop_replay_store: super::config::DpopReplayStore::Memory,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
     };
@@ -4425,6 +4431,7 @@ async fn response_phase_without_request_identity_fails_closed() {
         max_buffer_bytes: 10_485_760,
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
+        dpop_replay_store: super::config::DpopReplayStore::Memory,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
     };
@@ -5001,6 +5008,7 @@ fn try_build_filter_allowing_private(
             max_buffer_bytes: 10_485_760,
             llm: super::config::LlmOptions::default(),
             context_headers: HashMap::default(),
+            dpop_replay_store: super::config::DpopReplayStore::Memory,
             context_meta: ContextMetaConfig::default(),
             secrets: SecretRefreshConfig::default(),
         },
@@ -6509,6 +6517,7 @@ routes:
         max_buffer_bytes: 10_485_760,
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
+        dpop_replay_store: super::config::DpopReplayStore::Memory,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
     };
@@ -6944,7 +6953,7 @@ async fn apply_inference_response_body(
 }
 
 /// Build a final JSON response head for policy boundary tests.
-fn json_response() -> crate::context::Response {
+pub(super) fn json_response() -> crate::context::Response {
     let mut response = crate::test_utils::make_response();
     response
         .headers
@@ -7113,6 +7122,7 @@ fn build_filter_with_llm(config_path: String, llm: super::config::LlmOptions) ->
             max_buffer_bytes: 10_485_760,
             llm,
             context_headers: HashMap::default(),
+            dpop_replay_store: super::config::DpopReplayStore::Memory,
             context_meta: ContextMetaConfig::default(),
             secrets: SecretRefreshConfig::default(),
         },
@@ -7510,22 +7520,12 @@ fn the_lower_ceiling_binds_when_both_apply() {
     let (_dir, path) = write_llm_route_config();
     let filter = PolicyFilter::new(
         PolicyFilterConfig {
-            environment: None,
-            config_path: path,
-            allow_private_idp: false,
-            trusted_private_endpoints: vec![],
-            trusted_proxies: vec![],
             body_access: BodyAccessMode::ReadWrite,
-            require_protocol_metadata: true,
-            init_timeout_secs: 30,
-            max_buffer_bytes: 10_485_760,
             llm: super::config::LlmOptions {
                 max_request_bytes: 4096,
                 ..Default::default()
             },
-            context_headers: HashMap::default(),
-            context_meta: ContextMetaConfig::default(),
-            secrets: SecretRefreshConfig::default(),
+            ..filter_config(path)
         },
         None,
     )
@@ -7658,7 +7658,7 @@ async fn inference_request_without_a_token_is_rejected_by_identity() {
 }
 
 /// Build a read-write inference policy filter.
-fn build_read_write_filter(config_path: String) -> PolicyFilter {
+pub(super) fn build_read_write_filter(config_path: String) -> PolicyFilter {
     PolicyFilter::new(
         PolicyFilterConfig {
             environment: None,
@@ -7672,6 +7672,7 @@ fn build_read_write_filter(config_path: String) -> PolicyFilter {
             max_buffer_bytes: 10_485_760,
             llm: super::config::LlmOptions::default(),
             context_headers: HashMap::default(),
+            dpop_replay_store: super::config::DpopReplayStore::Memory,
             context_meta: ContextMetaConfig::default(),
             secrets: SecretRefreshConfig::default(),
         },
@@ -7699,6 +7700,7 @@ fn build_hook_read_write_filter(config_path: String) -> PolicyFilter {
             max_buffer_bytes: 10_485_760,
             llm,
             context_headers: HashMap::default(),
+            dpop_replay_store: super::config::DpopReplayStore::Memory,
             context_meta: ContextMetaConfig::default(),
             secrets: SecretRefreshConfig::default(),
         },
@@ -7728,7 +7730,7 @@ const INFERENCE_REQUEST: &[u8] = br#"{"model":"gpt-4o","messages":[{"role":"user
 const WITHIN_BUDGET_RESPONSE: &str = r#"{"model":"gpt-4o","usage":{"prompt_tokens":5,"completion_tokens":5,"total_tokens":10},"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"hi"}}]}"#;
 
 /// Return a completion over the token budget.
-const OVER_BUDGET_RESPONSE: &str = r#"{"model":"gpt-4o","usage":{"prompt_tokens":5000,"completion_tokens":4999,"total_tokens":9999},"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"a long answer"}}]}"#;
+pub(super) const OVER_BUDGET_RESPONSE: &str = r#"{"model":"gpt-4o","usage":{"prompt_tokens":5000,"completion_tokens":4999,"total_tokens":9999},"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"a long answer"}}]}"#;
 
 /// Return a short completion over the token budget.
 const TINY_OVER_BUDGET_RESPONSE: &str = r#"{"usage":{"total_tokens":9999}}"#;
@@ -10042,6 +10044,7 @@ async fn a_compressed_body_on_an_unclassified_mcp_policy_is_refused() {
             max_buffer_bytes: 10_485_760,
             llm: super::config::LlmOptions::default(),
             context_headers: HashMap::default(),
+            dpop_replay_store: super::config::DpopReplayStore::Memory,
             context_meta: ContextMetaConfig::default(),
             secrets: SecretRefreshConfig::default(),
         },
@@ -10220,7 +10223,7 @@ async fn an_ambiguous_body_is_rejected_before_structured_policy_runs() {
 // -----------------------------------------------------------------------------
 
 /// Write a policy with the standard JWT preamble and the supplied routes.
-fn write_entity_config_with_routes(routes: &str) -> (TempDir, String) {
+pub(super) fn write_entity_config_with_routes(routes: &str) -> (TempDir, String) {
     let dir = TempDir::new().expect("create tempdir");
     let cfg_path = dir.path().join("cpex.yaml");
     let yaml = format!(
@@ -10581,7 +10584,7 @@ fn write_tool_result_pipeline_config() -> (TempDir, String) {
 }
 
 /// A tool result long enough to hold a replacement deny envelope.
-const ROOMY_MCP_RESPONSE: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok, and long enough that a replacement error envelope fits inside the committed content length without being trimmed"}]}}"#;
+pub(super) const ROOMY_MCP_RESPONSE: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok, and long enough that a replacement error envelope fits inside the committed content length without being trimmed"}]}}"#;
 
 #[test]
 fn a_post_only_tool_route_is_an_entity_route() {
@@ -10748,7 +10751,7 @@ const RESOURCE_REQUEST: &[u8] =
 
 /// Run a post-only entity exchange with `response` as the upstream body.
 /// Returns the served body, or the response phase's error when it fails closed.
-async fn post_only_exchange(
+pub(super) async fn post_only_exchange(
     path: String,
     method: &str,
     name: &str,
@@ -12184,6 +12187,7 @@ fn an_http_route_beside_entity_routes_fails_filter_construction() {
         max_buffer_bytes: 10_485_760,
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
+        dpop_replay_store: super::config::DpopReplayStore::Memory,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
     };
@@ -12238,7 +12242,7 @@ async fn a_global_block_does_authorize_classified_mcp_traffic() {
 
 /// Preamble variant that puts the rule in the `global` authorization block
 /// rather than on an `http:` route.
-fn write_entity_config_with_global_authz(routes: &str) -> (TempDir, String) {
+pub(super) fn write_entity_config_with_global_authz(routes: &str) -> (TempDir, String) {
     let dir = TempDir::new().expect("create tempdir");
     let cfg_path = dir.path().join("cpex.yaml");
     let yaml = format!(
@@ -12392,6 +12396,7 @@ fn minimal_cfg() -> PolicyFilterConfig {
         trusted_proxies: vec![],
         llm: super::config::LlmOptions::default(),
         context_headers: HashMap::default(),
+        dpop_replay_store: super::config::DpopReplayStore::Memory,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
     }
@@ -12441,6 +12446,7 @@ fn policy_filter_new_rejects_non_reserved_context_header() {
         max_buffer_bytes: 10_485_760,
         llm: super::config::LlmOptions::default(),
         context_headers,
+        dpop_replay_store: super::config::DpopReplayStore::Memory,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
     };

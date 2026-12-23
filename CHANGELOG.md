@@ -166,6 +166,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   praxis-proxy/policy commit, and `deny.toml` no longer allows a git source.
   See the [PPE 0.9.0 changelog](https://github.com/praxis-proxy/policy/blob/v0.9.0/CHANGELOG.md#090---2026-12-17).
 
+- Update the policy engine from PPE 0.9.0 to 0.10.0. Every policy session key
+  changes, so session taint a Valkey store kept before the upgrade starts clean
+  after it, and many PPE security fixes deny what 0.9.0 allowed. See the
+  [PPE 0.10.0 changelog](https://github.com/praxis-proxy/policy/blob/v0.10.0/CHANGELOG.md#0100---2026-12-22).
+
 - **Breaking:** the `policy` filter no longer fills `agent.session_id` from
   `X-Session-Id`. To keep separate policy sessions, issue verified JWTs with
   distinct mapped `session_id` claims. Otherwise PPE uses the authenticated
@@ -432,6 +437,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   every header value that contains the routed secret, a delegated token or a
   caller token an identity plugin recorded, such as a JWT. Other values
   under the same name stay. Response bodies are not scanned.
+- A `policy` with entity routes now applies `global` and
+  `global.defaults.<entity>` to a tool, prompt, resource or model that no
+  route names. Before, adding one `tool:` route let every other tool, prompt
+  and resource past `global` authorization unchecked. The request now runs
+  those rules, and under `body_access: read_write` so does the response: an
+  unrouted name's response rules run, an uninspectable response fails closed
+  as on a route, and a model's response is judged where before it passed
+  unread. A policy that left a name unrouted to keep it open now applies
+  `global` to it. A `global.defaults.<entity>` authorization policy now
+  turns on entity evaluation for its protocol, so `global.defaults.tool`
+  with no `tool:`, `prompt:` or `resource:` route, or beside only `llm:`
+  routes, governs every tool call, and `global.defaults.llm` beside only
+  MCP routes governs every model. A policy with only `global:` and `http:`
+  rules keeps authorizing at the HTTP layer. This needs a praxis-policy with
+  `PolicyEngine::has_entity_catchall_for`, whose `has_hooks_for` counts an
+  entity default's catch-all.
+- When a `policy` `delegate(...)` step minted no token and the request still
+  proceeded (`on_error: continue`, or a lenient delegator), the filter
+  forwarded the caller's own credential upstream where a delegated token was
+  expected. The filter now removes the inbound credential the token would
+  have replaced, so the upstream receives neither; one it cannot remove (a
+  query parameter) gets HTTP 500 (`policy.unstrippable_credential`). Routes
+  without a `delegate(...)` step are unchanged. This needs a praxis-policy
+  with `RawCredentialsExtension::delegation_unmet`.
+- The `policy` filter's new `dpop_replay_store: valkey` option records accepted
+  `DPoP` proofs in the Valkey server of the policy's `global.session_store`, so
+  replicas sharing it accept each proof once. The default, `memory`, keeps
+  Policy's per-process store: with several replicas, a captured proof could be
+  replayed once per replica while fresh. The option fails to load without the
+  `policy-valkey` feature and JWT support, without a `kind: valkey` session
+  store, or when a host factory replaces `identity/jwt`. A proof Valkey cannot
+  record is denied with `auth.dpop_replay_unavailable`.
 
 ## [0.9.0-beta] - 2026-12-14
 

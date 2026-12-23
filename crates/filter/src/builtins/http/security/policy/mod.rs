@@ -317,6 +317,7 @@ mod construction;
 mod context;
 mod credential_echo;
 mod credential_warning;
+mod dpop_replay;
 mod error;
 #[cfg(test)]
 #[expect(clippy::expect_used, clippy::panic, reason = "tests")]
@@ -506,6 +507,11 @@ mod secret_refresh_tests;
 #[cfg(all(test, feature = "policy-crypto-fips"))]
 #[expect(clippy::expect_used, clippy::panic, reason = "tests")]
 mod fips_startup_tests;
+
+#[cfg(test)]
+#[cfg(feature = "policy-builtins")]
+#[expect(clippy::expect_used, reason = "tests")]
+mod unrouted_entity_tests;
 
 #[cfg(test)]
 #[cfg(feature = "policy-builtins")]

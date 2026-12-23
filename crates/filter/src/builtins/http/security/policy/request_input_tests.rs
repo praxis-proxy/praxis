@@ -490,6 +490,138 @@ fn delegation_beside_a_header_credential_strips_it() {
 }
 
 #[test]
+fn an_unmet_delegation_strips_the_inbound_credential() {
+    use ppe::praxis_policy_core::extensions::Credential;
+
+    let mut ext = unmet_delegation_extensions(Credential::Header {
+        name: "X-Api-Key".to_owned(),
+    });
+    let req = make_request(Method::GET, "/widgets");
+    let mut ctx = make_filter_context(&req);
+    let (attached, logs) = capture_logs(|| attach_delegated_tokens(&mut ctx, Some(&ext)));
+    assert_eq!(attached.expect("an unmet delegation strips"), 0);
+    assert_eq!(
+        ctx.request_headers_to_remove
+            .iter()
+            .map(http::HeaderName::as_str)
+            .collect::<Vec<_>>(),
+        ["x-api-key"],
+        "the caller's credential must not stand in for the delegated one"
+    );
+    assert!(ctx.request_headers_to_set.is_empty(), "nothing is attached");
+    assert!(!logs.contains(TEST_API_KEY), "the logs must not carry the inbound key");
+
+    let raw = Arc::make_mut(ext.raw_credentials.as_mut().expect("raw credentials"));
+    raw.delegation_unmet = false;
+    let mut ctx = make_filter_context(&req);
+    assert_eq!(attached_count(&mut ctx, &ext), 0);
+    assert!(
+        ctx.request_headers_to_remove.is_empty(),
+        "without a delegate step the inbound credential stays"
+    );
+}
+
+#[test]
+fn a_minted_token_beside_an_unmet_step_still_attaches() {
+    use ppe::praxis_policy_core::extensions::Credential;
+
+    let mut ext = delegation_extensions(Credential::Header {
+        name: "X-Api-Key".to_owned(),
+    });
+    let raw = Arc::make_mut(ext.raw_credentials.as_mut().expect("raw credentials"));
+    raw.delegation_unmet = true;
+    let req = make_request(Method::GET, "/widgets");
+    let mut ctx = make_filter_context(&req);
+    assert_eq!(attached_count(&mut ctx, &ext), 1);
+    assert!(
+        matches!(ctx.request_headers_to_set.as_slice(), [(name, value)]
+            if name == "authorization" && value == "Bearer delegated-secret"),
+        "{:?}",
+        ctx.request_headers_to_set
+    );
+    assert_eq!(
+        ctx.request_headers_to_remove
+            .iter()
+            .map(http::HeaderName::as_str)
+            .collect::<Vec<_>>(),
+        ["x-api-key"]
+    );
+}
+
+#[test]
+fn an_unmet_delegation_beside_a_query_credential_is_rejected() {
+    use ppe::praxis_policy_core::extensions::Credential;
+
+    let ext = unmet_delegation_extensions(Credential::QueryParam {
+        name: "api_key".to_owned(),
+    });
+    let req = make_request(Method::GET, "/widgets?api_key=sk-test-alice");
+    let mut ctx = make_filter_context(&req);
+    let rejection = attach_delegated_tokens(&mut ctx, Some(&ext))
+        .expect_err("the query credential cannot be stripped, so the request must fail closed");
+    assert_eq!(violation(&rejection), Some("policy.unstrippable_credential"));
+    assert!(!body_text(&rejection).contains(TEST_API_KEY));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[expect(clippy::too_many_lines, reason = "test fixture: the YAML literal is the bulk")]
+async fn a_continued_delegation_failure_does_not_forward_the_callers_token() {
+    super::register_policy_plugin_factory(
+        "test/unmet-delegate",
+        Arc::new(|| Box::new(super::routed_credential_tests::DelegatorFactory)),
+    );
+    let issuer_key = p256_key();
+    let public = String::from_utf8(issuer_key.public_key_to_pem().expect("public PEM")).expect("utf8 PEM");
+    let delegator = "  - { name: exchanger, kind: test/unmet-delegate }\n";
+    let step = "      - \"delegate(exchanger, target: api, on_error: continue)\"\n";
+    for delegating in [true, false] {
+        let (delegator, step) = if delegating { (delegator, step) } else { ("", "") };
+        let yaml = format!(
+            "plugins:
+  - name: jwt-user
+    kind: identity/jwt
+    hooks: [identity.resolve]
+    on_error: fail
+    capabilities: [read_headers]
+    config:
+      credential: {{ kind: header, name: Authorization }}
+      trusted_issuers:
+        - issuer: \"{DPOP_ISSUER}\"
+          audiences: [api]
+          algorithms: [ES256]
+          decoding_key: {{ kind: pem, pem: {public:?} }}
+      claim_mapper: standard
+{delegator}global:
+  authentication: [jwt-user]
+  authorization:
+    pre_invocation:
+      - \"require(authenticated)\"
+{step}"
+        );
+        let (_dir, path) = write_policy(&yaml);
+        let filter = PolicyFilter::new(filter_config(path), None).expect("the delegating policy builds");
+        let now = now();
+        let claims = json!({
+            "iss": DPOP_ISSUER, "aud": "api", "sub": "alice", "iat": now, "exp": now + 300, "jti": fresh_jti(),
+        });
+        let token = es256(&claims, &issuer_key, "JWT", None);
+        let req = request("/widgets", &[("authorization", &format!("Bearer {token}"))]);
+        let mut ctx = make_filter_context(&req);
+
+        let action = filter.on_request(&mut ctx).await.expect("the filter runs");
+
+        assert!(matches!(action, FilterAction::Continue), "{action:?}");
+        assert!(ctx.request_headers_to_set.is_empty(), "no token was minted");
+        let removed = ctx.request_headers_to_remove.iter().any(|name| name == "authorization");
+        assert_eq!(
+            removed, delegating,
+            "the caller's token goes upstream only without a delegate step: {:?}",
+            ctx.request_headers_to_remove
+        );
+    }
+}
+
+#[test]
 #[expect(clippy::too_many_lines, reason = "delegation and assertion ordering regression")]
 fn ordered_delegation_strips_inbound_and_yields_to_assertions() {
     use http::HeaderName;
@@ -740,6 +872,75 @@ global:
         header_phase(&filter, &bound, true).await.is_none(),
         "a proof for the external base URL verifies whatever Host says"
     );
+}
+
+/// `dpop_replay_store: valkey` records proofs in the session store's Valkey
+/// server. With that server down, the default store still accepts a valid
+/// proof in memory and the request fails later, at the session load; the
+/// Valkey store refuses the proof itself, so the check went to Valkey.
+#[tokio::test(flavor = "multi_thread")]
+#[expect(clippy::too_many_lines, reason = "test fixture: the YAML literal is the bulk")]
+async fn a_valkey_dpop_replay_store_records_proofs_in_valkey() {
+    let issuer_key = p256_key();
+    let client_key = p256_key();
+    let public = String::from_utf8(issuer_key.public_key_to_pem().expect("public PEM")).expect("utf8 PEM");
+    // A port nothing listens on: the pool is refused at once, with no wait.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("a free local port")
+        .port();
+    let yaml = format!(
+        "plugins:
+  - name: jwt-user
+    kind: identity/jwt
+    hooks: [identity.resolve]
+    mode: sequential
+    on_error: fail
+    capabilities: [read_headers]
+    config:
+      credential: {{ kind: header, name: Authorization }}
+      trusted_issuers:
+        - issuer: \"{DPOP_ISSUER}\"
+          audiences: [api]
+          algorithms: [ES256]
+          decoding_key: {{ kind: pem, pem: {public:?} }}
+          dpop: {{ mode: required, algorithms: [ES256], external_base_url: \"{EXTERNAL_BASE_URL}\" }}
+      claim_mapper: standard
+global:
+  authentication: [jwt-user]
+  session_store: {{ kind: valkey, endpoint: \"127.0.0.1:{closed}\" }}
+  authorization:
+    pre_invocation:
+      - \"require(authenticated)\"
+"
+    );
+    let (_dir, path) = write_policy(&yaml);
+    let send = || {
+        let token = es256(&dpop_token_claims(&client_key), &issuer_key, "JWT", None);
+        let proof = dpop_proof(&client_key, &format!("{EXTERNAL_BASE_URL}/widgets"), &token);
+        request(
+            "/widgets",
+            &[("authorization", &format!("DPoP {token}")), ("dpop", &proof)],
+        )
+    };
+
+    let in_memory = PolicyFilter::new(filter_config(path.clone()), None).expect("the DPoP policy builds");
+    let rejection = header_phase(&in_memory, &send(), true)
+        .await
+        .expect("the session store's server is down");
+    assert_eq!(
+        violation(&rejection),
+        Some("session.load_failed"),
+        "the default store accepts the proof in memory; only the later session load fails"
+    );
+
+    let cfg =
+        serde_yaml::from_str(&format!("config_path: {path:?}\ndpop_replay_store: valkey")).expect("the option parses");
+    let shared = PolicyFilter::new(cfg, None).expect("the Valkey store connects lazily, so it builds without a server");
+    let rejection = header_phase(&shared, &send(), true)
+        .await
+        .expect("a proof the shared store cannot record must be denied");
+    assert_eq!(violation(&rejection), Some("auth.dpop_replay_unavailable"));
 }
 
 #[test]
@@ -997,6 +1198,32 @@ fn delegation_extensions_to(
         raw_credentials: Some(Arc::new(creds)),
         ..Default::default()
     }
+}
+
+/// Extensions carrying an inbound credential at `source`, no delegated token,
+/// and a `delegate` step that minted nothing.
+fn unmet_delegation_extensions(source: ppe::praxis_policy_core::extensions::Credential) -> ppe::prelude::Extensions {
+    use ppe::praxis_policy_core::extensions::raw_credentials::{
+        RawCredentialsExtension, RawInboundToken, TokenKind, TokenRole,
+    };
+
+    let mut creds = RawCredentialsExtension::default();
+    creds.inbound_tokens.insert(
+        TokenRole::User,
+        RawInboundToken::new(TEST_API_KEY, source, TokenKind::Opaque),
+    );
+    creds.delegation_unmet = true;
+    ppe::prelude::Extensions {
+        raw_credentials: Some(Arc::new(creds)),
+        ..Default::default()
+    }
+}
+
+/// The tokens [`attach_delegated_tokens`] attaches from `ext`.
+///
+/// [`attach_delegated_tokens`]: attach_delegated_tokens
+fn attached_count(ctx: &mut crate::filter::HttpFilterContext<'_>, ext: &ppe::prelude::Extensions) -> usize {
+    attach_delegated_tokens(ctx, Some(ext)).expect("delegation attaches")
 }
 
 /// Access-token claims bound to `client`.
