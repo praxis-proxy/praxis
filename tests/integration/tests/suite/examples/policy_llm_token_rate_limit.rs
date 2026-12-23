@@ -53,6 +53,9 @@ const REDACTED_NEIGHBOR_TOKENS: &str =
 /// An upstream error body: a response that owes no report.
 const UPSTREAM_ERROR: &str = r#"{"error":"upstream exploded","detail":"boom"}"#;
 
+/// The `body_access` line the example ships, which every variant overrides.
+const BODY_ACCESS: &str = "body_access: read_write";
+
 // -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------
@@ -314,7 +317,6 @@ fn example_yaml_with(fixture: &str, body_access: &str) -> String {
     let policy_path = format!("{}/fixtures/{fixture}", env!("CARGO_MANIFEST_DIR"));
     let raw = std::fs::read_to_string(&example_path).unwrap_or_else(|e| panic!("read {example_path}: {e}"));
     let with_policy = raw.replace("/etc/praxis/llm-token-rate-limit-policy.yaml", &policy_path);
-    const BODY_ACCESS: &str = "body_access: read_write";
     assert_eq!(
         with_policy.matches(BODY_ACCESS).count(),
         1,

@@ -329,8 +329,10 @@ async fn a_read_only_scan_reassembles_usage_split_across_stream_chunks() {
     let mut ctx = context(&req, 1);
     admit_with_success_head(&policy, &mut ctx, &mut response).await;
 
-    let (head, rest) = WITH_USAGE.split_at(30);
-    let (middle, tail) = rest.split_at(94 - 30);
+    let inside_usage_key = WITH_USAGE.find("\"usage\"").unwrap() + 3;
+    let inside_total_value = WITH_USAGE.find("60}").unwrap() + 1;
+    let (head, rest) = WITH_USAGE.split_at(inside_usage_key);
+    let (middle, tail) = rest.split_at(inside_total_value - inside_usage_key);
     for piece in [head, middle, tail] {
         let mut chunk = Some(Bytes::from_static(piece.as_bytes()));
         let action = policy.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
@@ -396,7 +398,8 @@ async fn a_read_only_report_keeps_scanning_after_a_neighbor_releases_mid_stream(
     admit_with_success_head(&policy, &mut ctx, &mut response).await;
 
     ctx.response_body_mode = BodyMode::StreamBuffer { max_bytes: None };
-    let (held, streamed) = WITH_USAGE.split_at(30);
+    let inside_usage_key = WITH_USAGE.find("\"usage\"").unwrap() + 3;
+    let (held, streamed) = WITH_USAGE.split_at(inside_usage_key);
     let mut chunk = Some(Bytes::from_static(held.as_bytes()));
     let action = policy.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
     assert!(matches!(action, FilterAction::Continue), "{action:?}");
