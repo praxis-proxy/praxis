@@ -4656,7 +4656,10 @@ fn a_credential_session_id_header_is_refused() {
         let Err(err) = PolicyFilter::new(cfg, None) else {
             panic!("session_id_header `{name}` must fail construction");
         };
-        assert!(err.to_string().contains("carries a credential"), "{name}: {err}");
+        assert!(
+            err.to_string().contains("carries a credential"),
+            "`{name}` must be refused as a credential header"
+        );
     }
 }
 
@@ -4760,7 +4763,10 @@ fn invalid_session_id_header_is_refused() {
     let Err(err) = PolicyFilter::new(cfg, None) else {
         panic!("an invalid session_id_header must fail construction");
     };
-    assert!(err.to_string().contains("session_id_header"), "{err}");
+    assert!(
+        err.to_string().contains("session_id_header"),
+        "the refusal must name the option"
+    );
 }
 
 /// A non-entity policy behind a `StreamBuffer` downstream must reject
