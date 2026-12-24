@@ -4277,6 +4277,20 @@ fn post_phase_identity_unavailable_violation() -> PluginViolation {
     )
 }
 
+/// Deny an unattributed MCP response without changing the committed body length.
+fn mcp_missing_identity_body(parsed: &ParsedEnvelope, original_len: usize, method: &str, entity_name: &str) -> Bytes {
+    tracing::error!(
+        target: "policy.filter",
+        method = %method,
+        entity = %entity_name,
+        "no request-phase identity stashed; failing closed \
+         (replacing response body with deny envelope)",
+    );
+    let violation = post_phase_identity_unavailable_violation();
+    let envelope = json_rpc_error_envelope_bytes(Some(&violation), &parsed.id_value());
+    fit_to_original_length(envelope, original_len, method, "post-phase identity failure")
+}
+
 #[async_trait]
 impl HttpFilter for PolicyFilter {
     fn referenced_files(&self) -> Vec<std::path::PathBuf> {
@@ -4793,9 +4807,7 @@ impl HttpFilter for PolicyFilter {
 
     #[expect(
         clippy::too_many_lines,
-        clippy::large_stack_frames,
-        reason = "linear response-phase flow (rebuild identity, dispatch, deny/rewrite); splitting obscures it, \
-                  and it awaits several large dispatch futures"
+        reason = "linear response-phase flow (rebuild identity, dispatch, deny/rewrite)"
     )]
     async fn on_response_body(
         &self,
@@ -4868,27 +4880,12 @@ impl HttpFilter for PolicyFilter {
         // request and this (already-served) response can't produce a
         // false deny on a request that was authorized.
         let Some(identity) = Self::admitted_identity(ctx) else {
-            // Fail closed: a response we can no longer attribute to a
-            // request-phase identity must be denied rather than passed
-            // through, which would skip configured response-side
-            // redaction and leak the upstream payload. We can't change
-            // the already-sent status/headers, but we can replace the
-            // body with a deny envelope fitted to the committed length.
-            tracing::error!(
-                target: "policy.filter",
-                method = %method,
-                entity = %entity_name,
-                "no request-phase identity stashed; failing closed \
-                 (replacing response body with deny envelope)",
-            );
-            let request_id = parsed.id_value();
-            let violation = post_phase_identity_unavailable_violation();
-            let envelope = json_rpc_error_envelope_bytes(Some(&violation), &request_id);
-            *body = Some(fit_to_original_length(
-                envelope,
+            // Passing the upstream body through would skip configured redaction.
+            *body = Some(mcp_missing_identity_body(
+                &parsed,
                 body_bytes.len(),
-                method.as_str(),
-                "post-phase identity failure",
+                &method,
+                &entity_name,
             ));
             return Ok(FilterAction::Continue);
         };
