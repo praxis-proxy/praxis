@@ -410,8 +410,11 @@ struct PrepareCtx<'a> {
 pub struct ServiceRegistry {
     /// Executor every instance task and retire task is scheduled onto.
     runtime: ServiceRuntime,
-    /// Every registered service factory, keyed by its `type:` name.
-    factories: ServiceFactoryRegistry,
+    /// Every registered service factory, keyed by its `type:` name, shared
+    /// with the caller that registered them (the server composition keeps
+    /// the same handle for pipeline-side validation, so each factory object
+    /// exists exactly once).
+    factories: Arc<ServiceFactoryRegistry>,
     /// Per-service-name overlap bookkeeping, shared with
     /// [`ServiceOverlapView`] clones so serving-path readers never hold the
     /// registry itself.
@@ -426,6 +429,20 @@ impl ServiceRegistry {
     /// A registry running instance and retire tasks on `runtime`.
     #[must_use]
     pub fn new(runtime: ServiceRuntime, factories: ServiceFactoryRegistry) -> Self {
+        Self::shared(runtime, Arc::new(factories))
+    }
+
+    /// [`Self::new`], sharing `factories` with its caller instead of taking
+    /// exclusive ownership.
+    ///
+    /// The server composition keeps the same [`Arc<ServiceFactoryRegistry>`]
+    /// for pipeline-side `services:` validation while this registry creates
+    /// instances through it, so registered factory objects are never
+    /// duplicated or lost to a move.
+    ///
+    /// [`Arc<ServiceFactoryRegistry>`]: std::sync::Arc
+    #[must_use]
+    pub fn shared(runtime: ServiceRuntime, factories: Arc<ServiceFactoryRegistry>) -> Self {
         Self {
             runtime,
             factories,
