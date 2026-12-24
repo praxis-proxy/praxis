@@ -91,7 +91,7 @@ fn reload_adding_health_checks_restarts_health_tasks() {
         "no health probes should run before reload"
     );
 
-    proxy.write_config(&health_checked_yaml(proxy_port, backend.port()));
+    proxy.write_config(&health_checked_yaml(&addr, None, &[backend.port()]));
     probe_events
         .recv_timeout(Duration::from_secs(15))
         .expect("reload must start the dedicated HTTP health probe");
@@ -105,6 +105,40 @@ fn reload_adding_health_checks_restarts_health_tasks() {
         body, "healthy-backend",
         "the health-checked cluster should keep serving"
     );
+}
+
+#[test]
+fn retained_http_listener_still_probes_for_recovery() {
+    let recovered = Arc::new(AtomicBool::new(false));
+    let ready = Arc::clone(&recovered);
+    let (recovering, _requests) = praxis_test_utils::start_recording_backend(move |request| {
+        if request.request_line.starts_with("GET /_praxis_health_probe ") && !ready.load(Ordering::Relaxed) {
+            return b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        }
+        b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nA".to_vec()
+    });
+    let healthy = start_backend_with_shutdown("B");
+    let web = format!("127.0.0.1:{}", free_port());
+    let legacy = format!("127.0.0.1:{}", free_port());
+    let config = |extra| health_checked_yaml(&web, extra, &[recovering.port(), healthy.port()]);
+    let proxy = PraxisProcess::spawn_with_env(&config(Some(&legacy)), &web, &[("RUST_LOG", "info")]);
+
+    wait_for_process_log(&proxy, "config file watcher started");
+    wait_for_process_log(&proxy, "endpoint transitioned to unhealthy");
+    for addr in [&web, &legacy] {
+        for _ in 0..2 {
+            assert_eq!(http_get(addr, "/", None), (200, "B".to_owned()), "{addr} must skip A");
+        }
+    }
+
+    proxy.write_config(&config(None));
+    wait_for_process_log(&proxy, "config reload complete");
+    recovered.store(true, Ordering::Relaxed);
+
+    for addr in [&web, &legacy] {
+        let response = get_eventually(addr, "/", |status, body| status == 200 && body == "A");
+        assert_eq!(response, (200, "A".to_owned()), "{addr} must detect A's recovery");
+    }
 }
 
 #[test]
@@ -817,20 +851,29 @@ insecure_options:
 }
 
 /// Proxy YAML whose cluster carries an observable HTTP health check.
-fn health_checked_yaml(proxy_port: u16, backend_port: u16) -> String {
+fn health_checked_yaml(web: &str, legacy: Option<&str>, ports: &[u16]) -> String {
+    let extra = legacy.map_or_else(String::new, |addr| {
+        format!("  - name: legacy\n    address: {addr}\n    filter_chains: [main]\n")
+    });
+    let endpoints = ports
+        .iter()
+        .map(|port| format!("127.0.0.1:{port}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
         r#"
+runtime:
+  threads: 2
 listeners:
   - name: default
-    address: "127.0.0.1:{proxy_port}"
+    address: "{web}"
     filter_chains: [main]
-insecure_options:
+{extra}insecure_options:
   allow_private_endpoints: true
   allow_private_health_checks: true
 clusters:
   - name: backend
-    endpoints:
-      - "127.0.0.1:{backend_port}"
+    endpoints: [{endpoints}]
     health_check:
       type: http
       path: /_praxis_health_probe
@@ -848,8 +891,6 @@ filter_chains:
       - filter: load_balancer
         clusters:
           - name: backend
-            endpoints:
-              - "127.0.0.1:{backend_port}"
 "#
     )
 }

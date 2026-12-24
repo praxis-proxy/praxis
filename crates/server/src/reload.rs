@@ -133,7 +133,8 @@ impl ReloadTarget for WatcherReloadTarget {
 /// Validate a new config, rebuild pipelines, and atomically swap them
 /// into the running server.
 ///
-/// On success, cancels old health check tasks and spawns replacements.
+/// On success, starts new health checks and keeps probes for any bound
+/// listeners that continue serving an older pipeline.
 /// On failure, logs the error and returns `Err` without modifying any
 /// live state.
 ///
@@ -252,10 +253,7 @@ pub(crate) fn reload_pipelines(
             session_stores.publish(&candidate_session_stores);
             slow_start_generation.commit();
 
-            // Copy known-down endpoint state into the new registry BEFORE the
-            // swap: afterwards `live` already serves the new pipelines and the
-            // old registry is no longer reachable through them.
-            let carried = carry_over_health_state(live, old_config, new_config, &health_registry);
+            let carried = hand_off_health_state(live, old_config, new_config, &health_registry);
 
             let mut swapped: Vec<&str> = Vec::new();
             let mut skipped: Vec<&str> = Vec::new();
@@ -278,7 +276,7 @@ pub(crate) fn reload_pipelines(
                 new_config,
             )));
 
-            health.commit(health_shutdown);
+            health.commit(health_shutdown, health_lifecycle, live, &new_pipelines);
             Ok((swapped, skipped, carried, retired))
         })
     };
@@ -529,9 +527,8 @@ fn tcp_group_key(listener: &praxis_core::config::Listener) -> TcpGroupKeyRef<'_>
 ///
 /// Only listeners present in the previous config are considered:
 /// `ListenerPipelines` keeps its startup key set forever, so a listener
-/// removed or renamed in an earlier reload still holds an old-generation
-/// pipeline pinned to a registry whose probe tasks were cancelled. Reading
-/// from that frozen registry would carry over stale health verdicts.
+/// removed in an earlier reload may probe different endpoints or use
+/// different thresholds from the previous config.
 fn live_health_registry(live: &ListenerPipelines, old_config: &Config) -> Option<HealthRegistry> {
     old_config
         .listeners
@@ -540,7 +537,8 @@ fn live_health_registry(live: &ListenerPipelines, old_config: &Config) -> Option
         .find_map(|slot| slot.load().health_registry().cloned())
 }
 
-/// Carry endpoint health state from the live registry into the new one.
+/// Retire the previous registry's metrics before publishing new pipelines.
+/// Only the previous config's own registry can seed its replacement.
 ///
 /// The rebuilt registry starts every endpoint healthy, which would route
 /// live traffic to known-down upstreams until the new probe generation
@@ -548,7 +546,7 @@ fn live_health_registry(live: &ListenerPipelines, old_config: &Config) -> Option
 /// unchanged `health_check` config, copy each endpoint's unhealthy flag
 /// by address so known-down endpoints stay out of rotation. Return the number
 /// carried so the caller can log it after releasing the publication lock.
-fn carry_over_health_state(
+fn hand_off_health_state(
     live: &ListenerPipelines,
     old_config: &Config,
     new_config: &Config,
@@ -557,12 +555,14 @@ fn carry_over_health_state(
     let Some(old_registry) = live_health_registry(live, old_config) else {
         return 0;
     };
+    let mut old_by_name = std::collections::HashMap::with_capacity(old_config.clusters.len());
+    for cluster in &old_config.clusters {
+        if let Some(entry) = old_registry.get(&cluster.name) {
+            entry.retire_metrics();
+        }
+        old_by_name.insert(cluster.name.as_ref(), cluster);
+    }
 
-    let old_by_name: std::collections::HashMap<&str, &praxis_core::config::Cluster> = old_config
-        .clusters
-        .iter()
-        .map(|cluster| (cluster.name.as_ref(), cluster))
-        .collect();
     let mut carried: usize = 0;
     for cluster in &new_config.clusters {
         let unchanged_check = old_by_name.get(cluster.name.as_ref()).is_some_and(|old_c| {
@@ -665,14 +665,24 @@ impl PreparedHealth {
     }
 
     /// Replace cancellation state and activate probes only after a successful swap.
-    fn commit(mut self, health_shutdown: &Arc<Mutex<CancellationToken>>) {
+    fn commit(
+        mut self,
+        health_shutdown: &Arc<Mutex<CancellationToken>>,
+        owner: Option<&HealthTaskLifecycle>,
+        live: &ListenerPipelines,
+        candidate: &ListenerPipelines,
+    ) {
         let old = {
             let mut guard = health_shutdown
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::replace(&mut *guard, self.token.clone())
         };
-        old.cancel();
+        if let Some(owner) = owner {
+            owner.retain_probes(old, live, candidate);
+        } else {
+            old.cancel();
+        }
         self.committed = true;
         if let Some(activate) = self.activate.take() {
             let _activated = activate.send(());
@@ -3496,15 +3506,78 @@ filter_chains:
     }
 
     #[test]
-    fn carry_over_ignores_stale_pipeline_of_removed_listener() {
+    fn retained_probes_stop_only_after_the_last_bound_listener_switches() {
+        let endpoint = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut two = health_checked_config_two_listeners();
+        two.clusters[0].endpoints = vec![endpoint.local_addr().unwrap().to_string().into()];
+        let mut one = two.clone();
+        one.listeners.truncate(1);
+        let mut three = two.clone();
+        three.listeners.push(praxis_core::config::Listener {
+            name: "third".to_owned(),
+            address: "127.0.0.1:8082".to_owned(),
+            ..one.listeners[0].clone()
+        });
+        let (live, _, registry, shutdown, meta, cluster_meta) = setup_live_pipelines_from(three.clone());
+        let owner = HealthTaskLifecycle::new();
+        let reload = |next, old| {
+            reload_tcp(
+                next,
+                old,
+                &registry,
+                &live,
+                &meta,
+                &cluster_meta,
+                &shutdown,
+                Some(&owner),
+            )
+            .unwrap();
+        };
+
+        reload(&three, &three);
+        let shared = shutdown.lock().unwrap().clone();
+        let original = live.get("legacy").unwrap().load_full();
+        let old_entry = &original.health_registry().unwrap()["backend"];
+        let publishes = || {
+            let mut published = false;
+            old_entry.publish_metrics(|_, _| published = true);
+            published
+        };
+        assert!(publishes(), "the current registry must publish health metrics");
+
+        reload(&one, &three);
+        assert!(
+            !shared.is_cancelled(),
+            "both omitted listeners must retain their probes"
+        );
+        assert!(!publishes(), "retained probes must stop publishing metrics");
+        let web_only = shutdown.lock().unwrap().clone();
+
+        reload(&two, &one);
+        assert!(
+            web_only.is_cancelled(),
+            "the replaced web pipeline no longer needs its probes"
+        );
+        assert!(
+            !shared.is_cancelled(),
+            "the third listener still needs the original probes"
+        );
+
+        reload(&three, &two);
+        assert!(shared.is_cancelled(), "all bound listeners have moved to new pipelines");
+        shutdown.lock().unwrap().cancel();
+    }
+
+    #[test]
+    fn carry_over_ignores_retained_pipeline_of_removed_listener() {
         let two = health_checked_config_two_listeners();
         let one = health_checked_config();
         let registry = FilterRegistry::with_builtins();
-        let stale_health = build_health_registry(&two.clusters);
+        let retained_health = build_health_registry(&two.clusters);
         let live = resolve_pipelines(
             &two,
             &registry,
-            &stale_health,
+            &retained_health,
             &empty_kv_stores(),
             &empty_session_stores(),
             &empty_subrequest_client(),
@@ -3537,7 +3610,7 @@ filter_chains:
         )
         .unwrap();
 
-        stale_health.get("backend").unwrap().endpoints()[0].mark_unhealthy();
+        retained_health.get("backend").unwrap().endpoints()[0].mark_unhealthy();
 
         reload_pipelines(
             &one,
@@ -3561,7 +3634,7 @@ filter_chains:
         let new_registry = live.get("web").unwrap().load().health_registry().cloned().unwrap();
         assert!(
             new_registry.get("backend").unwrap().endpoints()[0].is_healthy(),
-            "a stale verdict from a removed listener's frozen registry must not be carried over"
+            "a retained listener's independent verdict must not be carried over"
         );
     }
 

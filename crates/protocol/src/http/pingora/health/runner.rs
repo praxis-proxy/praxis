@@ -280,7 +280,7 @@ fn record_probe_result(params: &HealthCheckParams, idx: usize, addr: &str, succe
 
 /// Emit transition logs and counters; aggregate gauges refresh once per
 /// round via [`refresh_endpoint_gauges`] (transitions also refresh them
-/// immediately through `record_health_transition`).
+/// immediately).
 fn publish_probe_metrics(params: &HealthCheckParams, addr: &str, success: bool, transitioned: bool) {
     if !transitioned {
         return;
@@ -292,19 +292,12 @@ fn publish_probe_metrics(params: &HealthCheckParams, addr: &str, success: bool, 
         info!(cluster = %params.cluster_name, endpoint = %addr, "endpoint transitioned to unhealthy");
         crate::http::pingora::metrics::HEALTH_RESULT_UNHEALTHY
     };
-    let cluster = ::metrics::SharedString::from(Arc::clone(&params.cluster_name));
-    let (healthy, total) = crate::http::pingora::metrics::count_healthy_endpoints(&params.state);
-    crate::http::pingora::metrics::record_health_transition(cluster, result, healthy, total);
+    crate::http::pingora::metrics::publish_upstream_health(&params.cluster_name, &params.state, Some(result));
 }
 
 /// Write the cluster's aggregate health gauges from current state.
 fn refresh_endpoint_gauges(params: &HealthCheckParams) {
-    let (healthy, total) = crate::http::pingora::metrics::count_healthy_endpoints(&params.state);
-    crate::http::pingora::metrics::set_upstream_endpoint_gauges(
-        ::metrics::SharedString::from(Arc::clone(&params.cluster_name)),
-        healthy,
-        total,
-    );
+    crate::http::pingora::metrics::publish_upstream_health(&params.cluster_name, &params.state, None);
 }
 
 // -----------------------------------------------------------------------------

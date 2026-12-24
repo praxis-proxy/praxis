@@ -97,7 +97,9 @@ watch exists) is applied on the watcher's first pass.
 - Top-level [`telemetry` settings](tracing.md#configure-otlp-export),
   including values from environment variables
 - `runtime.logging` destination or buffering
-- Listener add, remove, or address rebind
+- Listener add, remove, or address rebind. A removed HTTP listener keeps
+  serving with its previous pipeline and health checks until you restore it
+  in the config or restart the server.
 - Listener `max_connections`, `downstream_read_timeout_ms`, and
   `downstream_keepalive_timeout_ms`
 - Compression module addition
