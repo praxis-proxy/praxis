@@ -165,7 +165,12 @@ subtle = { workspace = true, optional = true }
 thiserror = { workspace = true }
 # Used by `policy-engine` for plugin `initialize()` at filter
 # construction and JWT identity plugins that fetch JWKS at init time.
-tokio = { workspace = true, features = ["rt", "sync", "time", "net"] }
+# `rt-multi-thread` is unconditional: the service registry's owned runtime
+# builds a multi-thread runtime for its dedicated OS thread.
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "net"] }
+# `CancellationToken` and `TaskTracker` for the service registry's
+# cancel-and-drain teardown seam.
+tokio-util = { workspace = true, features = ["rt"] }
 tracing = { workspace = true }
 tower-service = { workspace = true, optional = true }
 tracing-opentelemetry = { workspace = true, optional = true }
