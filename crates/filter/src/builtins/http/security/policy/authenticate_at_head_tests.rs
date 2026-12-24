@@ -238,5 +238,8 @@ fn required_head_authentication_rejects_route_specific_authentication() {
     let mut config = filter_config(dir.path().join("policy.yaml").display().to_string());
     config.authenticate_at_head = AuthenticateAtHead::Required;
     let error = PolicyFilter::new(config, None).err().unwrap().to_string();
-    assert!(error.contains("authenticate_at_head: required"), "{error}");
+    assert!(
+        error.contains("authenticate_at_head: required"),
+        "required head authentication must reject route-specific authentication",
+    );
 }
