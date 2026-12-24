@@ -27,11 +27,16 @@ resolution, see the [architecture overview](../architecture/overview.md).
 via `runs_request_head`. Only top-level filters run it: a filter nested in a
 branch chain never does (a `head_classifier` placed there silently does
 nothing). A head filter inside an `iterative_request_router` step is rejected
-at config build, because the head phase runs once at ingress and never inside
-an iterative exchange, unless it declares `repeats_request_head` (its
+at config build, because a step continues a request whose head phase already
+ran at ingress, unless it declares `repeats_request_head` (its
 `on_request` does the same work). What the head hook publishes (extensions,
 metadata, filter results, trusted header mutations) is visible to a later
 `stream_buffer` pre-read and to the request phase.
+
+A filtered callout is a request of its own, so its
+[outbound chain](../architecture/pipeline-concepts.md#outbound-http-chains)
+runs the head phase once per callout, retries included. A head rejection ends
+the callout before its body hooks run and before anything is dialed.
 
 A filter whose head hook may reject the request, such as an admission check,
 declares `admits_at_request_head`. The pipeline skips that head hook, and the

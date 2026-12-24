@@ -331,14 +331,14 @@ impl IterativeRequestRouterFilter {
             // operator's declared posture — runtime `apply_insecure_options` runs
             // too late to undo a build rejection.
             let pipeline = ctx.build_nested_step_pipeline(&mut entries)?;
-            // The request-head phase runs once at ingress, never inside an
-            // iterative exchange. Reject a step filter that depends on it so the config
+            // A step continues a request whose head phase already ran, so the
+            // phase never runs inside an iterative exchange. Reject a step filter that depends on it so the config
             // fails loudly here instead of the hook silently never firing (the
             // same top-level-only contract branch chains already enforce).
             if pipeline.requires_request_head_phase() {
                 return Err(format!(
                     "iterative_request_router: step '{}' contains a request-head filter; \
-                     the request-head phase runs only at ingress, not inside iterative exchanges",
+                     a step continues a request whose request-head phase already ran",
                     step.name
                 )
                 .into());

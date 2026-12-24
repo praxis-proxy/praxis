@@ -7,6 +7,7 @@
 #
 # Register managed_bridge before building the pipeline, as the integration
 # test does. The filter claims GET /bridge and declares streaming support.
+# Only callouts classified as inference match the outbound route.
 
 listeners:
   - name: web
@@ -25,9 +26,15 @@ filter_chains:
           name: bridge_backend
           filters:
             - filter: request_id
+            - filter: head_classifier
+              rules:
+                - path_prefix: "/inference"
+                  class: inference
             - filter: router
               routes:
                 - path_prefix: "/"
+                  headers:
+                    x-praxis-head-class: inference
                   cluster: backend
             - filter: load_balancer
               clusters:
