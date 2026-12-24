@@ -20,7 +20,7 @@ use std::{
     any::TypeId,
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -44,6 +44,83 @@ use super::{
     runtime::ServiceRuntime,
     stop::{StopContext, StopError, StopOutcome, add_clamped_duration},
 };
+
+// -----------------------------------------------------------------------------
+// Service Metric Events
+// -----------------------------------------------------------------------------
+
+/// Secret-free metric events a registry run reports to an installed
+/// [`ServiceMetricObserver`].
+///
+/// Events carry configured service names, static factory ids, and fixed
+/// outcome tokens — never client input, raw error text, or configuration
+/// values — so an observer can forward them straight to metric labels
+/// (SEC-SECRET-LEAK).
+#[derive(Clone, Copy, Debug)]
+pub enum ServiceMetricEvent<'a> {
+    /// One startup-migration execution finished.
+    Provision {
+        /// The service whose migration ran.
+        service: &'a str,
+        /// The factory's registered `type:` name.
+        factory: &'static str,
+        /// Whether the migration succeeded within its deadline.
+        success: bool,
+        /// Wall-clock duration of the execution, in seconds.
+        duration_secs: f64,
+    },
+    /// One service `create` invocation finished (`result`: `success` |
+    /// `failure` | `cancelled`).
+    Startup {
+        /// The service that was created.
+        service: &'a str,
+        /// The factory's registered `type:` name.
+        factory: &'static str,
+        /// Fixed outcome token.
+        result: &'static str,
+        /// Wall-clock duration of the create, in seconds.
+        duration_secs: f64,
+    },
+    /// A reload reused an unchanged live instance.
+    Reused {
+        /// The reused service.
+        service: &'a str,
+        /// The factory's registered `type:` name.
+        factory: &'static str,
+    },
+    /// A reload was rejected for this service (`reason`: `overlap` |
+    /// `restart_required`).
+    RestartBlocked {
+        /// The blocked service.
+        service: &'a str,
+        /// Fixed rejection-reason token.
+        reason: &'static str,
+    },
+    /// A retirement transition changed a service's overlap counters
+    /// (`draining` / `abandoned` instances).
+    Overlap {
+        /// The service whose counters changed.
+        service: &'a str,
+        /// Old-generation instances currently retiring.
+        draining: usize,
+        /// Instances abandoned by an exhausted stop budget.
+        abandoned: usize,
+    },
+    /// A retirement concluded (`outcome`: `stopped` | `failed` | `timed_out`
+    /// | `cancelled`).
+    Stopped {
+        /// The retired service.
+        service: &'a str,
+        /// Fixed stop-outcome token.
+        outcome: &'static str,
+        /// Fixed stop-reason token; `"none"` unless the stop failed.
+        reason: &'static str,
+    },
+}
+
+/// Observer receiving [`ServiceMetricEvent`]s, installed through
+/// [`ServiceRegistry::set_metric_observer`].
+pub type ServiceMetricObserver = Arc<dyn Fn(&ServiceMetricEvent<'_>) + Send + Sync>;
 
 // -----------------------------------------------------------------------------
 // OverlapTracker, RegistryState
@@ -105,6 +182,11 @@ impl DrainingGuard {
             tracker,
             completed: false,
         }
+    }
+
+    /// The tracker holding this reservation.
+    pub(crate) fn tracker(&self) -> &Arc<OverlapTracker> {
+        &self.tracker
     }
 
     /// Account a concluded retirement and release the reservation.
@@ -423,6 +505,8 @@ pub struct ServiceRegistry {
     /// [`PreparedServiceGeneration`] can spawn its rollback onto the state's
     /// retire task sink when dropped outside a registry method.
     state: Arc<Mutex<RegistryState>>,
+    /// The installed metric observer; the first install wins.
+    metric_observer: OnceLock<ServiceMetricObserver>,
 }
 
 impl ServiceRegistry {
@@ -443,11 +527,41 @@ impl ServiceRegistry {
     /// [`Arc<ServiceFactoryRegistry>`]: std::sync::Arc
     #[must_use]
     pub fn shared(runtime: ServiceRuntime, factories: Arc<ServiceFactoryRegistry>) -> Self {
+        Self::shared_with_overlap(runtime, factories, ServiceOverlapView::default())
+    }
+
+    /// [`Self::shared`], carrying a caller-owned overlap view instead of a
+    /// fresh one.
+    ///
+    /// The server constructs the view before any registry exists, so admin
+    /// endpoints serve it on a services-free server and observe the
+    /// counters the lazily constructed registry then shares with it.
+    #[must_use]
+    pub fn shared_with_overlap(
+        runtime: ServiceRuntime,
+        factories: Arc<ServiceFactoryRegistry>,
+        overlap: ServiceOverlapView,
+    ) -> Self {
         Self {
             runtime,
             factories,
-            overlap: Arc::new(DashMap::new()),
+            overlap: overlap.overlap,
             state: Arc::new(Mutex::new(RegistryState::default())),
+            metric_observer: OnceLock::new(),
+        }
+    }
+
+    /// Install the metric observer; the first call wins and later calls are
+    /// ignored, so repeated wiring from idempotent startup paths cannot
+    /// strand events recorded under an earlier observer.
+    pub fn set_metric_observer(&self, observer: ServiceMetricObserver) {
+        let _existing = self.metric_observer.set(observer);
+    }
+
+    /// Report one metric event when an observer is installed.
+    fn emit_metric(&self, event: ServiceMetricEvent<'_>) {
+        if let Some(observer) = self.metric_observer.get() {
+            observer(&event);
         }
     }
 
@@ -505,7 +619,15 @@ impl ServiceRegistry {
             if self.namespace_provisioned(entry.factory_id, &namespace) {
                 continue;
             }
-            run_migration(self.runtime.handle(), name, entry.policy.startup_deadline, migration).await?;
+            let started = Instant::now();
+            let outcome = run_migration(self.runtime.handle(), name, entry.policy.startup_deadline, migration).await;
+            self.emit_metric(ServiceMetricEvent::Provision {
+                service: name,
+                factory: entry.factory_id,
+                success: outcome.is_ok(),
+                duration_secs: started.elapsed().as_secs_f64(),
+            });
+            outcome?;
             self.mark_provisioned(entry.factory_id, namespace);
         }
         Ok(())
@@ -574,22 +696,39 @@ impl ServiceRegistry {
     /// replaced or removed.
     ///
     /// Disarms the drop rollback first, then swaps the committed generation
-    /// under the state lock. Every instance the candidate replaced (recorded
-    /// in `prepared.retired_on_commit`) and every name that left the serving
-    /// generation entirely then starts its drain-gated retirement on the
-    /// retire task sink: the overlap counter marks it draining synchronously
-    /// (so an immediately following [`Self::prepare`] sees the overlap), its
-    /// lease tracker retires, and the spawned task waits for the last handle
-    /// to drop before running the stop hook inside the instance's stop
-    /// budget. A replaced instance's own dependencies stay live until its
-    /// payload clears, so retirements drain in reverse topological order
-    /// without a topological pass here.
+    /// under the state lock. Reuse is recorded here — for every candidate
+    /// entry that was not restarted and was already live — so a failed or
+    /// rolled-back reload never increments the reuse metric. Every committed
+    /// service's overlap counts are published, then every instance the
+    /// candidate replaced (recorded in `prepared.retired_on_commit`) and
+    /// every name that left the serving generation entirely starts its
+    /// drain-gated retirement on the retire task sink: the overlap counter
+    /// marks it draining synchronously (so an immediately following
+    /// [`Self::prepare`] sees the overlap), its lease tracker retires, and
+    /// the spawned task waits for the last handle to drop before running the
+    /// stop hook inside the instance's stop budget. A replaced instance's
+    /// own dependencies stay live until its payload clears, so retirements
+    /// drain in reverse topological order without a topological pass here.
     pub fn commit_and_retire(&self, mut prepared: PreparedServiceGeneration) {
         prepared.committed = true;
         let replaced = std::mem::take(&mut prepared.retired_on_commit);
         let old = self.swap_committed(Arc::clone(&prepared.candidate));
         let retiring = retiring_instances(replaced, old.as_deref(), &prepared.candidate);
         let (mut waiters, mut senders) = retirement_channels(&retiring, old.as_deref());
+        for (name, entry) in prepared.candidate.iter() {
+            if old.as_ref().is_some_and(|generation| generation.contains(name)) && !prepared.restarted.contains(name) {
+                self.emit_metric(ServiceMetricEvent::Reused {
+                    service: name,
+                    factory: entry.factory_id(),
+                });
+            }
+            let (draining, abandoned) = self.overlap_counts(name);
+            self.emit_metric(ServiceMetricEvent::Overlap {
+                service: name,
+                draining,
+                abandoned,
+            });
+        }
         for (name, instance, policy) in retiring {
             let waiters = waiters.remove(&name).unwrap_or_default();
             let done = senders.remove(&name).unwrap_or_default();
@@ -629,6 +768,10 @@ impl ServiceRegistry {
 
     /// Prepare one service: guards, classification against the committed
     /// generation, and (re)creation.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the guard snapshot, metric emission, and classification stay in one linear path"
+    )]
     async fn prepare_one(
         &self,
         ctx: &mut PrepareCtx<'_>,
@@ -636,10 +779,11 @@ impl ServiceRegistry {
         entry: ValidatedEntry,
     ) -> Result<(), ServiceError> {
         let factory = self.factory_for(&entry)?;
-        migration_guard(&ctx.provisioned, name, &entry, factory)?;
+        migration_guard(&ctx.provisioned, name, &entry, factory)
+            .inspect_err(|_| self.emit_restart_blocked(name, "restart_required"))?;
         let tracker = self.tracker_for(name);
         let (abandoned, draining) = tracker.snapshot();
-        Self::abandoned_guard(name, entry.policy, abandoned)?;
+        self.abandoned_guard(name, entry.policy, abandoned)?;
         let old = ctx
             .committed
             .as_ref()
@@ -655,13 +799,19 @@ impl ServiceRegistry {
             return Ok(());
         }
         if old.is_some() {
-            retained_guard(ctx.retained_closure, name)?;
+            retained_guard(ctx.retained_closure, name)
+                .inspect_err(|_| self.emit_restart_blocked(name, "restart_required"))?;
         }
-        Self::overlap_guard(name, entry.policy, usize::from(old.is_some()), draining)?;
+        self.overlap_guard(name, entry.policy, usize::from(old.is_some()), draining)?;
         let policy = entry.policy;
         let instance = self.create_instance(name, entry, &ctx.candidate, ctx.cancel).await?;
         record_created(ctx, name, (instance, policy, tracker), old.as_ref());
         Ok(())
+    }
+
+    /// Report a blocked reload for `name` with the fixed `reason` token.
+    fn emit_restart_blocked(&self, service: &str, reason: &'static str) {
+        self.emit_metric(ServiceMetricEvent::RestartBlocked { service, reason });
     }
 
     /// Build one service instance, racing the factory against the policy's
@@ -708,6 +858,7 @@ impl ServiceRegistry {
         };
         let deadline = entry.policy.startup_deadline;
         let create_fut = factory.create_erased(entry.config.as_ref(), ctx);
+        let started = Instant::now();
         let outcome = tokio::select! {
             biased;
             () = poll_on_runtime(self.runtime.handle(), cancel.cancelled()) => {
@@ -728,12 +879,23 @@ impl ServiceRegistry {
         if outcome.is_ok() {
             cleanup_guard.cleanup = None;
         }
+        self.emit_metric(ServiceMetricEvent::Startup {
+            service: name,
+            factory: entry.factory_id,
+            result: match &outcome {
+                Ok(_) => "success",
+                Err(ServiceError::Cancelled) => "cancelled",
+                Err(_) => "failure",
+            },
+            duration_secs: started.elapsed().as_secs_f64(),
+        });
         outcome
     }
 
     /// Reject a service whose abandoned instances reached the configured cap.
-    fn abandoned_guard(name: &str, policy: ServicePolicy, abandoned: usize) -> Result<(), ServiceError> {
+    fn abandoned_guard(&self, name: &str, policy: ServicePolicy, abandoned: usize) -> Result<(), ServiceError> {
         if abandoned >= policy.max_abandoned_instances {
+            self.emit_restart_blocked(name, "restart_required");
             return Err(ServiceError::RestartRequired {
                 reason: format!("service '{name}' is at max_abandoned_instances ({abandoned})"),
             });
@@ -744,13 +906,21 @@ impl ServiceRegistry {
     /// Enforce the overlap bound before constructing a new instance of
     /// `name`, where `live` counts the instance still serving in the
     /// committed generation.
-    fn overlap_guard(name: &str, policy: ServicePolicy, live: usize, draining: usize) -> Result<(), ServiceError> {
+    fn overlap_guard(
+        &self,
+        name: &str,
+        policy: ServicePolicy,
+        live: usize,
+        draining: usize,
+    ) -> Result<(), ServiceError> {
         if live == 1 && policy.max_overlapping_instances == 1 {
+            self.emit_restart_blocked(name, "restart_required");
             return Err(ServiceError::RestartRequired {
                 reason: format!("service '{name}' allows one instance; a live restart needs a process restart"),
             });
         }
         if live + draining >= policy.max_overlapping_instances {
+            self.emit_restart_blocked(name, "overlap");
             return Err(ServiceError::OverlapLimit {
                 name: name.to_owned(),
                 max: policy.max_overlapping_instances,
@@ -816,7 +986,8 @@ impl ServiceRegistry {
     /// retirement, which waits for leases unbounded).
     #[expect(
         clippy::too_many_arguments,
-        reason = "the retirement task carries its ordering edges and deadline"
+        clippy::too_many_lines,
+        reason = "the retirement task carries its ordering edges, cleanup guard, deadline, and observer"
     )]
     fn spawn_retire(
         &self,
@@ -829,9 +1000,15 @@ impl ServiceRegistry {
         let (waiters, done) = order;
         let tracker = self.tracker_for(name);
         tracker.draining_instances.fetch_add(1, Ordering::SeqCst);
+        self.emit_metric(ServiceMetricEvent::Overlap {
+            service: name,
+            draining: tracker.draining_instances.load(Ordering::SeqCst),
+            abandoned: tracker.abandoned_instances.load(Ordering::SeqCst),
+        });
         let draining = DrainingGuard::new(tracker);
         let cleanup_guard = CleanupAbortGuard::new(&instance.cleanup);
         instance.tracker.retire();
+        let observer = self.metric_observer.get().cloned();
         let handle = self.runtime.handle().clone();
         let name = name.to_owned();
         self.state.lock().retire_tasks.spawn_on(
@@ -846,7 +1023,16 @@ impl ServiceRegistry {
                         let _waited = waiter.await;
                     }
                 }
-                retire::retire_with_accounting(name, instance, policy, draining, outer_ceiling, cleanup_guard).await;
+                retire::retire_with_accounting(
+                    name,
+                    instance,
+                    policy,
+                    draining,
+                    outer_ceiling,
+                    cleanup_guard,
+                    observer,
+                )
+                .await;
                 drop(done);
             },
             &handle,
@@ -903,6 +1089,17 @@ pub struct ServiceOverlapView {
 }
 
 impl ServiceOverlapView {
+    /// An empty view over its own overlap map, ready to share with a
+    /// [`ServiceRegistry`] through [`ServiceRegistry::shared_with_overlap`].
+    ///
+    /// Serving-path holders (the server's admin wiring) can keep this before
+    /// any registry exists, so `GET /api/services` works on a services-free
+    /// server and observes counters the first-constructed registry creates.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     /// The `(draining, abandoned)` overlap counts for the service `name`;
     /// `(0, 0)` for unknown names.
     #[must_use]
@@ -963,6 +1160,15 @@ impl ServiceOverlapView {
             dependents: inputs.dependents.get(name).cloned().unwrap_or_default(),
             draining_instances,
             abandoned_instances,
+        }
+    }
+}
+
+impl Default for ServiceOverlapView {
+    /// An empty view over a fresh overlap map.
+    fn default() -> Self {
+        Self {
+            overlap: Arc::new(DashMap::new()),
         }
     }
 }
@@ -1843,6 +2049,125 @@ mod tests {
             vec!["db_a".to_owned(), "db_b".to_owned()],
             "each referenced namespace migrates exactly once, shared namespaces deduplicate, and db_c never runs"
         );
+    }
+
+    /// One installed observer sees every lifecycle event the registry emits:
+    /// migration, create, reload reuse, a blocked restart, and stop outcomes
+    /// — with fixed, secret-free tokens only.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn metric_observer_sees_provision_startup_reuse_blocks_and_stop_outcomes() {
+        let runs = Arc::new(Mutex::new(Vec::new()));
+        let mut factories = ServiceFactoryRegistry::new();
+        factories
+            .register(
+                "mig",
+                MigrationFactory {
+                    runs: Arc::clone(&runs),
+                },
+            )
+            .unwrap();
+        let factories = Arc::new(factories);
+        let runtime = ServiceRuntime::new(RuntimeMode::Shared(Handle::current())).unwrap();
+        let registry = ServiceRegistry::shared(runtime, Arc::clone(&factories));
+
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let observer_seen = Arc::clone(&seen);
+        registry.set_metric_observer(Arc::new(move |event: &ServiceMetricEvent<'_>| {
+            let rendered = match *event {
+                ServiceMetricEvent::Provision { service, success, .. } => {
+                    format!("provision {service} {success}")
+                },
+                ServiceMetricEvent::Startup { service, result, .. } => format!("startup {service} {result}"),
+                ServiceMetricEvent::Reused { service, .. } => format!("reused {service}"),
+                ServiceMetricEvent::RestartBlocked { service, reason } => format!("blocked {service} {reason}"),
+                ServiceMetricEvent::Overlap {
+                    service,
+                    draining,
+                    abandoned,
+                } => {
+                    format!("overlap {service} {draining} {abandoned}")
+                },
+                ServiceMetricEvent::Stopped {
+                    service,
+                    outcome,
+                    reason,
+                } => {
+                    format!("stopped {service} {outcome} {reason}")
+                },
+            };
+            observer_seen.lock().push(rendered);
+        }));
+
+        // Generation 1: the migration runs, then the instance starts.
+        let cfg = services_config(vec![instance("s", "mig", "namespace: db_a")]);
+        let validated = ServiceRegistry::validate(&cfg, &factories).unwrap();
+        let refs = closure(&validated, &["s"]);
+        registry.provision_startup(&validated, &refs).await.unwrap();
+        let prepared = registry
+            .prepare(validated, &refs, &BTreeSet::new(), &CancellationToken::new())
+            .await
+            .unwrap();
+        registry.commit_and_retire(prepared);
+        assert_eq!(
+            *seen.lock(),
+            vec![
+                "provision s true".to_owned(),
+                "startup s success".to_owned(),
+                "overlap s 0 0".to_owned(),
+            ],
+            "startup emits one migration, one create, and the committed overlap counts"
+        );
+
+        // Generation 2: an unchanged config reuses the live instance, recorded
+        // at commit so a rolled-back reload would never count it.
+        let cfg = services_config(vec![instance("s", "mig", "namespace: db_a")]);
+        let validated = ServiceRegistry::validate(&cfg, &factories).unwrap();
+        let refs = closure(&validated, &["s"]);
+        let prepared = registry
+            .prepare(validated, &refs, &BTreeSet::new(), &CancellationToken::new())
+            .await
+            .unwrap();
+        registry.commit_and_retire(prepared);
+        assert_eq!(
+            seen.lock().last(),
+            Some(&"overlap s 0 0".to_owned()),
+            "commit republishes the committed overlap counts after the reuse event"
+        );
+        assert!(
+            seen.lock().contains(&"reused s".to_owned()),
+            "the unchanged reload emits its reuse at commit"
+        );
+
+        // Generation 3: a changed config blocked by the retained closure.
+        let cfg = services_config(vec![instance("s", "mig", "namespace: db_b")]);
+        let validated = ServiceRegistry::validate(&cfg, &factories).unwrap();
+        let refs = closure(&validated, &["s"]);
+        let retained = BTreeSet::from(["s".to_owned()]);
+        let blocked = registry
+            .prepare(validated, &refs, &retained, &CancellationToken::new())
+            .await;
+        assert!(
+            matches!(blocked, Err(ServiceError::RestartRequired { .. })),
+            "the retained closure blocks the restart"
+        );
+        assert_eq!(
+            seen.lock().last(),
+            Some(&"blocked s restart_required".to_owned()),
+            "the blocked reload emits the fixed restart_required token"
+        );
+
+        // Shutdown: the committed instance stops and the overlap counters
+        // return to zero.
+        registry.shutdown(Duration::from_secs(5)).await;
+        wait_until(
+            || {
+                let events = seen.lock();
+                events.contains(&"stopped s stopped none".to_owned())
+                    && events.last().is_some_and(|event| event == "overlap s 0 0")
+            },
+            "the retirement outcome and final overlap events",
+        )
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

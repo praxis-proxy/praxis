@@ -7,19 +7,29 @@
 //! [`AdminRequest`]; the backend's listener glue (for Pingora, the
 //! `pingora_glue` sibling) parses the request and serves the response.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
 };
 
 use http::Response;
-use praxis_core::{config::ReadinessMode, health::HealthRegistry, kv::KvStoreRegistry, server::LifecycleHandle};
+use praxis_core::{
+    config::{ReadinessImpact, ReadinessMode},
+    health::HealthRegistry,
+    kv::KvStoreRegistry,
+    server::LifecycleHandle,
+};
+use praxis_filter::{ServiceHealth, ServiceOverlapView};
 use tokio::{sync::watch, time::Duration};
 use tracing::{error, warn};
 
 use super::{
     admin_host, admin_request::AdminRequest, listener_meta::ListenerMetaStore, log_level_admin, pipelines_admin,
-    stats_admin,
+    services_admin, stats_admin,
 };
 use crate::http::pingora::{json::json_response, kv::dispatch_kv_request, metrics};
 
@@ -84,9 +94,15 @@ pub(in crate::http::pingora) fn escape_json_string(s: &str) -> String {
 /// `/ready` returns cluster health details when a [`HealthRegistry`] is
 /// present, or a simple `{"status":"ok"}` otherwise.
 ///
+/// When the live serving snapshot carries `ReadinessImpact::Gate` services,
+/// they compose into `/ready`: it returns `200` only when the cluster
+/// policy passes and every gate service is `Ready` and fresh. With no gate
+/// services the response is unchanged from the cluster-only behavior.
+///
 /// When `verbose` is `false` (default), `/ready` returns aggregate counts
-/// only (total clusters, healthy, degraded) without cluster names.
-/// When `verbose` is `true`, per-cluster detail is included.
+/// only (total clusters, healthy, degraded) without cluster or service
+/// names. When `verbose` is `true`, per-cluster and per-service detail is
+/// included.
 ///
 /// [`HealthRegistry`]: praxis_core::health::HealthRegistry
 ///
@@ -113,6 +129,11 @@ pub struct PingoraHealthService {
 
     /// Policy controlling whether upstream health affects readiness status.
     readiness: ReadinessMode,
+
+    /// Service names whose health-state gauges the last `/metrics` scrape
+    /// published, so a later scrape can zero the series of a service that
+    /// left the serving snapshot.
+    observed_services: Mutex<BTreeSet<String>>,
 }
 
 impl PingoraHealthService {
@@ -135,6 +156,7 @@ impl PingoraHealthService {
             require_loopback_host: false,
             lifecycle: None,
             readiness: ReadinessMode::Serving,
+            observed_services: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -206,17 +228,21 @@ impl PingoraHealthService {
             return response;
         }
 
-        // Resolve the health registry from the live pipelines (post-reload)
-        // rather than the startup snapshot, exactly as /api/stats does, so
-        // /ready reflects current endpoint health after a config reload
-        // instead of health frozen at the first reload.
+        // Resolve the live health registry and the gate-service aggregate
+        // under ONE snapshot load guard (post-reload, not the startup
+        // snapshot), so cluster readiness and gate readiness can never tear
+        // across a reload publication.
         between_reads();
-        let registry = match self.pipelines.as_ref() {
-            Some(state) => stats_admin::resolve_health_registry(self.registry.as_ref(), Some(state), &state.meta),
-            None => self.registry.clone(),
+        let (registry, gates) = match self.pipelines.as_ref() {
+            Some(state) => {
+                let snap = state.pipelines.snapshot();
+                let registry = stats_admin::resolve_health_registry_from_snapshot(&state.pipelines, &snap);
+                (registry, GateServices::from_snapshot(&snap, self.verbose))
+            },
+            None => (self.registry.clone(), None),
         };
         self.lifecycle_readiness()
-            .unwrap_or_else(|| self.serving_ready_response(registry.as_ref()))
+            .unwrap_or_else(|| self.serving_ready_response(registry.as_ref(), gates.as_ref()))
     }
 
     /// Resolve readiness gates before applying the configured upstream mode.
@@ -242,7 +268,10 @@ impl PingoraHealthService {
     }
 
     /// Apply overload and upstream readiness policy after checking lifecycle state.
-    fn serving_ready_response(&self, registry: Option<&HealthRegistry>) -> (u16, String) {
+    ///
+    /// `Gate` services compose into the verdict: `/ready` is `200` only when
+    /// the cluster policy passes and every gate service is `Ready` and fresh.
+    fn serving_ready_response(&self, registry: Option<&HealthRegistry>, gates: Option<&GateServices>) -> (u16, String) {
         if self
             .pipelines
             .as_ref()
@@ -250,7 +279,40 @@ impl PingoraHealthService {
         {
             return (503, r#"{"status":"overloaded"}"#.to_owned());
         }
-        compute_ready_response(registry, self.verbose, self.readiness)
+        compute_ready_response(registry, self.verbose, self.readiness, gates)
+    }
+
+    /// Refresh the per-service health-state gauges from the live serving
+    /// snapshot, so a `/metrics` scrape publishes current state without a
+    /// `/api/services` call.
+    ///
+    /// Services that left the snapshot since the previous scrape have every
+    /// `(state, stale)` series zeroed: Prometheus never drops series on its
+    /// own, so a lingering verdict would outlive the service it described.
+    fn refresh_service_health_metrics(&self) {
+        let Some(state) = self.pipelines.as_ref() else {
+            return;
+        };
+        let snap = state.pipelines.snapshot();
+        let now = Instant::now();
+        let mut current = BTreeSet::new();
+        for (name, entry) in snap.services.iter() {
+            let health = entry.snapshot();
+            metrics::set_service_health_state(
+                name,
+                matches!(health.state, ServiceHealth::Ready),
+                health.is_stale(now, entry.policy.health_max_age),
+            );
+            current.insert(name.to_owned());
+        }
+        let mut observed = self
+            .observed_services
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for gone in observed.iter().filter(|name| !current.contains(name.as_str())) {
+            metrics::clear_service_health_state(gone);
+        }
+        *observed = current;
     }
 
     /// Answer one request on the health and metrics listener.
@@ -265,7 +327,10 @@ impl PingoraHealthService {
 
         match req.uri().path() {
             "/healthy" => json_response(200, br#"{"status":"ok"}"#),
-            "/metrics" => prometheus_response(),
+            "/metrics" => {
+                self.refresh_service_health_metrics();
+                prometheus_response()
+            },
             "/ready" => {
                 let (status, body) = self.ready_response();
                 json_response(status, body.as_bytes())
@@ -288,7 +353,8 @@ pub struct AdminEndpointOptions {
     /// Shared KV stores for `/api/kv/*`.
     pub kv_registry: Option<KvStoreRegistry>,
 
-    /// Live pipelines + metadata for `GET /api/pipelines`.
+    /// Live pipelines + metadata for `GET /api/pipelines` and the
+    /// `ServingSnapshot` behind `GET /api/services`.
     pub pipelines: Option<(Arc<crate::ListenerPipelines>, ListenerMetaStore)>,
 
     /// Runtime log-level state for `/api/log-level`.
@@ -296,6 +362,9 @@ pub struct AdminEndpointOptions {
 
     /// Runtime stats snapshot state for `/api/stats`.
     pub stats: Option<stats_admin::StatsAdminState>,
+
+    /// Lock-free service overlap view for `GET /api/services`.
+    pub services: Option<ServiceOverlapView>,
 
     /// Retained for API compatibility; readiness is served by the metrics listener.
     pub verbose: bool,
@@ -314,11 +383,15 @@ pub struct PingoraAdminService {
     /// Optional KV store registry for admin CRUD endpoints.
     kv_registry: Option<KvStoreRegistry>,
 
-    /// Optional live pipelines + metadata for `GET /api/pipelines`.
+    /// Optional live pipelines + metadata for `GET /api/pipelines` and the
+    /// serving snapshot behind `GET /api/services`.
     pipelines: Option<pipelines_admin::PipelinesAdminState>,
 
     /// Optional runtime log-level state for `/api/log-level`.
     log_level: Option<Arc<praxis_core::logging::LogLevelState>>,
+
+    /// Optional lock-free overlap view for `GET /api/services`.
+    services: Option<ServiceOverlapView>,
 
     /// When `true`, reject requests whose `Host` is not loopback.
     require_loopback_host: bool,
@@ -335,11 +408,13 @@ impl PingoraAdminService {
     ///
     /// `kv_registry` enables `/api/kv/*` endpoints when `Some`.
     /// `pipelines` enables `GET /api/pipelines` when `Some`.
+    /// `services` enables `GET /api/services` when `Some`.
     #[expect(clippy::too_many_arguments, reason = "admin service optional endpoint wiring")]
     pub fn new(
         health_registry: Option<HealthRegistry>,
         kv_registry: Option<KvStoreRegistry>,
         pipelines: Option<(Arc<crate::ListenerPipelines>, ListenerMetaStore)>,
+        services: Option<ServiceOverlapView>,
         log_level: Option<Arc<praxis_core::logging::LogLevelState>>,
         stats: Option<stats_admin::StatsAdminState>,
         _verbose: bool,
@@ -348,6 +423,7 @@ impl PingoraAdminService {
             health_registry,
             kv_registry,
             pipelines: pipelines.map(|(pipelines, meta)| pipelines_admin::PipelinesAdminState { pipelines, meta }),
+            services,
             log_level,
             require_loopback_host: false,
             stats,
@@ -363,6 +439,7 @@ impl PingoraAdminService {
             options.health_registry,
             options.kv_registry,
             options.pipelines,
+            options.services,
             options.log_level,
             options.stats,
             verbose,
@@ -429,6 +506,15 @@ impl PingoraAdminService {
             return Some(match &self.pipelines {
                 Some(state) => pipelines_admin::pipelines_response(&state.pipelines, &state.meta, method, query),
                 None => json_response(404, br#"{"error":"not found"}"#),
+            });
+        }
+
+        if path == "/api/services" {
+            return Some(match (&self.services, &self.pipelines) {
+                (Some(overlap), Some(state)) => {
+                    services_admin::services_response(overlap, &state.pipelines, method, query)
+                },
+                _ => json_response(404, br#"{"error":"not found"}"#),
             });
         }
 
@@ -536,27 +622,154 @@ pub fn install_prometheus_admin_recorder() -> PrometheusAdminRecorder {
 // Ready Response
 // -----------------------------------------------------------------------------
 
-/// Build the `/ready` response status and body from a health registry.
-///
-/// Used by [`PingoraHealthService`] to build a `/ready` response.
-fn compute_ready_response(registry: Option<&HealthRegistry>, verbose: bool, readiness: ReadinessMode) -> (u16, String) {
-    let Some(registry) = registry else {
-        return (200, r#"{"status":"ok"}"#.to_owned());
-    };
+/// Aggregate gate-service health for a composed `/ready` response.
+struct GateServices {
+    /// Gate services in the serving snapshot.
+    total: u32,
+    /// Gate services that are `Ready` and fresh.
+    healthy: u32,
+    /// Gate services that are `Degraded`, never observed, or stale.
+    degraded: u32,
+    /// Verbose per-service JSON detail (only when verbose mode is on).
+    verbose_detail: Option<String>,
+}
 
-    if registry.is_empty() {
-        return (
-            200,
-            r#"{"status":"ok","clusters":{"total":0,"healthy":0,"degraded":0}}"#.to_owned(),
-        );
+impl GateServices {
+    /// Count the snapshot's gate services against their own freshness
+    /// policy; `None` when the snapshot serves none.
+    fn from_snapshot(snap: &crate::ServingSnapshot, verbose: bool) -> Option<Self> {
+        let now = Instant::now();
+        let mut total = 0_u32;
+        let mut healthy = 0_u32;
+        let mut details: BTreeMap<String, String> = BTreeMap::new();
+        for (name, entry) in snap.services.iter() {
+            if entry.policy.readiness != ReadinessImpact::Gate {
+                continue;
+            }
+            total += 1;
+            let health = entry.snapshot();
+            let stale = health.is_stale(now, entry.policy.health_max_age);
+            if matches!(health.state, ServiceHealth::Ready) && !stale {
+                healthy += 1;
+            }
+            // Only verbose responses read the detail: a non-verbose probe
+            // pays for the counts alone, not for escaped per-service detail.
+            if verbose {
+                details.insert(escape_json_string(name), gate_detail_entry(health, stale));
+            }
+        }
+        if total == 0 {
+            return None;
+        }
+        Some(Self {
+            total,
+            healthy,
+            degraded: total - healthy,
+            verbose_detail: verbose.then(|| gate_detail_json(&details)),
+        })
     }
 
-    let agg = aggregate_health(registry, verbose);
-    let degraded = agg.any_down && readiness == ReadinessMode::Upstreams;
-    let (status_str, status_code) = if degraded { ("degraded", 503) } else { ("ok", 200) };
+    /// Whether any gate service fails its readiness policy.
+    fn any_degraded(&self) -> bool {
+        self.degraded > 0
+    }
 
-    let body = format_ready_body(status_str, &agg);
-    (status_code, body)
+    /// The `"services"` JSON value for the `/ready` body.
+    fn to_json(&self) -> String {
+        let mut fields = vec![
+            format!(r#""total":{}"#, self.total),
+            format!(r#""healthy":{}"#, self.healthy),
+            format!(r#""degraded":{}"#, self.degraded),
+        ];
+        if let Some(detail) = &self.verbose_detail {
+            fields.push(format!(r#""detail":{detail}"#));
+        }
+        json_object(&fields)
+    }
+}
+
+/// One gate service's verbose detail entry: state, reason, and staleness.
+fn gate_detail_entry(health: praxis_filter::HealthSnapshot, stale: bool) -> String {
+    let state = services_admin::health_state_token(health.state);
+    let reason = match services_admin::health_reason_token(health.state) {
+        Some(reason) => format!(r#""{reason}""#),
+        None => "null".to_owned(),
+    };
+    format!(r#""state":"{state}","reason":{reason},"stale":{stale}"#)
+}
+
+/// Render the verbose gate-detail object: names pre-escaped, order
+/// deterministic.
+fn gate_detail_json(details: &BTreeMap<String, String>) -> String {
+    let entries: Vec<String> = details
+        .iter()
+        .map(|(name, value)| format!(r#""{name}":{{{value}}}"#))
+        .collect();
+    json_object(&entries)
+}
+
+/// Render `{...}` from ordered `"key":value` fragments.
+fn json_object(fields: &[String]) -> String {
+    format!("{{{}}}", fields.join(","))
+}
+
+/// Build the `/ready` response status and body from a health registry and
+/// the gate-service aggregate.
+///
+/// Used by [`PingoraHealthService`] to build a `/ready` response. With no
+/// gate services (`gates == None`) the status and body are byte-identical
+/// to the cluster-only behavior.
+fn compute_ready_response(
+    registry: Option<&HealthRegistry>,
+    verbose: bool,
+    readiness: ReadinessMode,
+    gates: Option<&GateServices>,
+) -> (u16, String) {
+    let mut degraded = gates.is_some_and(GateServices::any_degraded);
+    let clusters = registry.map(|registry| cluster_health_json(registry, verbose, readiness, &mut degraded));
+    let (status_str, status_code) = if degraded { ("degraded", 503) } else { ("ok", 200) };
+    (status_code, format_ready_body(status_str, clusters.as_deref(), gates))
+}
+
+/// Build the `"clusters"` JSON value from a non-empty registry.
+fn cluster_health_json(
+    registry: &HealthRegistry,
+    verbose: bool,
+    readiness: ReadinessMode,
+    degraded: &mut bool,
+) -> String {
+    if registry.is_empty() {
+        return r#"{"total":0,"healthy":0,"degraded":0}"#.to_owned();
+    }
+    let agg = aggregate_health(registry, verbose);
+    if agg.any_down && readiness == ReadinessMode::Upstreams {
+        *degraded = true;
+    }
+    let mut fields = vec![
+        format!(r#""total":{}"#, agg.total),
+        format!(r#""healthy":{}"#, agg.healthy),
+        format!(r#""degraded":{}"#, agg.degraded),
+    ];
+    if let Some(detail) = &agg.verbose_detail {
+        fields.push(format!(r#""detail":{detail}"#));
+    }
+    json_object(&fields)
+}
+
+/// Assemble the `/ready` body: status, then the cluster and gate-service
+/// sections that exist.
+fn format_ready_body(status_str: &str, clusters: Option<&str>, gates: Option<&GateServices>) -> String {
+    use std::fmt::Write as _;
+
+    let mut body = format!(r#"{{"status":"{status_str}""#);
+    if let Some(clusters) = clusters {
+        _ = write!(body, r#","clusters":{clusters}"#);
+    }
+    if let Some(gates) = gates {
+        _ = write!(body, r#","services":{}"#, gates.to_json());
+    }
+    body.push('}');
+    body
 }
 
 // -----------------------------------------------------------------------------
@@ -625,20 +838,6 @@ fn append_verbose_detail(detail: &mut Option<String>, first: &mut bool, name: &s
     );
 }
 
-/// Format the ready response body from aggregated health data.
-fn format_ready_body(status_str: &str, agg: &HealthAggregate) -> String {
-    let (total, healthy, degraded) = (agg.total, agg.healthy, agg.degraded);
-    if let Some(detail) = &agg.verbose_detail {
-        format!(
-            r#"{{"status":"{status_str}","clusters":{{"total":{total},"healthy":{healthy},"degraded":{degraded},"detail":{detail}}}}}"#,
-        )
-    } else {
-        format!(
-            r#"{{"status":"{status_str}","clusters":{{"total":{total},"healthy":{healthy},"degraded":{degraded}}}}}"#,
-        )
-    }
-}
-
 // -----------------------------------------------------------------------------
 // Utilities (Generators)
 // -----------------------------------------------------------------------------
@@ -669,7 +868,13 @@ fn prometheus_response() -> Response<Vec<u8>> {
 
 #[cfg(test)]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, reason = "tests")]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    reason = "tests"
+)]
 mod tests {
     use std::{collections::HashMap, sync::atomic::AtomicUsize};
 
@@ -1052,6 +1257,119 @@ mod tests {
         assert!(parsed.is_ok(), "output should be valid JSON: {body}");
     }
 
+    /// Gate services compose into `/ready`: freshness policy, advisory
+    /// isolation, and verbose gating all hold against a real registry.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ready_composes_cluster_and_gate_services_respecting_freshness_and_verbose() {
+        use praxis_core::config::{ReadinessImpact, ServicePolicyOverrides};
+
+        use super::services_admin::fixture::{commit_generation, instance, registry, serving_pipelines};
+
+        let control = praxis_filter::TestServiceControl::new();
+        let (factories, registry_arc) = registry(&control);
+        let tiny_max_age = ServicePolicyOverrides {
+            health_max_age: Some(Duration::from_millis(10)),
+            ..ServicePolicyOverrides::default()
+        };
+        let generation = commit_generation(
+            &registry_arc,
+            &factories,
+            vec![
+                // A state-driven gate service: never expires.
+                instance("pg_pool:main", "label: pg\n", tiny_max_age.clone()),
+                // A heartbeat gate service: fails closed until a sample lands,
+                // and expires after the tiny max age.
+                instance("hb:main", "label: hb\nhealth: heartbeat\n", tiny_max_age.clone()),
+                // An advisory service: reported, never gating.
+                instance(
+                    "audit:main",
+                    "label: audit\n",
+                    ServicePolicyOverrides {
+                        readiness: Some(ReadinessImpact::Advisory),
+                        ..ServicePolicyOverrides::default()
+                    },
+                ),
+            ],
+        )
+        .await;
+        let pipelines = serving_pipelines(BTreeMap::new(), Arc::clone(&generation));
+        let meta = new_listener_meta_store(HashMap::new());
+
+        // A heartbeat gate with no sample yet fails closed.
+        let svc = PingoraHealthService::new(None, false).with_live_pipelines(Arc::clone(&pipelines), Arc::clone(&meta));
+        let (status, body) = svc.ready_response();
+        assert_eq!(status, 503, "never-observed heartbeat gate must fail readiness: {body}");
+        assert!(
+            body.contains(r#""services":{"total":2,"healthy":1,"degraded":1}"#),
+            "non-verbose counts gate services only, without names: {body}"
+        );
+        assert!(
+            !body.contains("pg_pool:main"),
+            "non-verbose must not name services: {body}"
+        );
+        assert!(
+            !body.contains("audit:main"),
+            "advisory services never enter the counts: {body}"
+        );
+
+        // A recorded heartbeat sample restores readiness.
+        control.record_heartbeat("hb", ServiceHealth::Ready);
+        let (status, body) = svc.ready_response();
+        assert_eq!(status, 200, "a fresh heartbeat sample keeps readiness: {body}");
+
+        // A degraded gate service fails readiness; an advisory one never does.
+        control.set_degraded("pg", true);
+        let (status, body) = svc.ready_response();
+        assert_eq!(status, 503, "a degraded gate service must fail readiness: {body}");
+        control.set_degraded("pg", false);
+        control.set_degraded("audit", true);
+        let (status, body) = svc.ready_response();
+        assert_eq!(status, 200, "an advisory service never fails readiness: {body}");
+        assert!(
+            !body.contains("audit:main"),
+            "advisory services stay invisible to non-verbose readiness: {body}"
+        );
+        control.set_degraded("audit", false);
+
+        // A stale heartbeat sample fails readiness; state-driven never expires.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let (status, body) = svc.ready_response();
+        assert_eq!(status, 503, "an aged heartbeat sample must fail readiness: {body}");
+        control.record_heartbeat("hb", ServiceHealth::Ready);
+        let (status, _body) = svc.ready_response();
+        assert_eq!(status, 200, "a re-recorded sample restores readiness");
+        // The state-driven gate service stayed ready across the same sleep.
+
+        // Verbose mode adds per-service detail without changing the verdict.
+        let verbose = PingoraHealthService::new(None, true).with_live_pipelines(pipelines, meta);
+        let (status, body) = verbose.ready_response();
+        assert_eq!(status, 200, "verbose keeps the aggregate verdict: {body}");
+        assert!(
+            body.contains(r#""pg_pool:main":{"state":"ready""#),
+            "verbose names gate services: {body}"
+        );
+        assert!(
+            body.contains(r#""hb:main":{"state":"ready","reason":null,"stale":false}"#),
+            "verbose carries per-service state, reason, and staleness: {body}"
+        );
+        assert!(
+            !body.contains("audit:main"),
+            "advisory services stay out of gate detail: {body}"
+        );
+        let parsed: Result<serde_json::Value, _> = serde_json::from_str(&body);
+        assert!(parsed.is_ok(), "output should be valid JSON: {body}");
+
+        // Zero gate services in the snapshot keep the response byte-identical.
+        let none = serving_pipelines(BTreeMap::new(), Arc::new(praxis_filter::ServiceGeneration::empty(0)));
+        let empty_snap =
+            PingoraHealthService::new(None, false).with_live_pipelines(none, new_listener_meta_store(HashMap::new()));
+        assert_eq!(
+            empty_snap.ready_response(),
+            (200, r#"{"status":"ok"}"#.to_owned()),
+            "no gate services means the pre-services body"
+        );
+    }
+
     #[test]
     fn escape_json_string_handles_backslash() {
         assert_eq!(escape_json_string(r"a\b"), r"a\\b", "backslash should be escaped");
@@ -1121,6 +1439,7 @@ mod tests {
             "/api/kv/test",
             "/api/kv/test/color",
             "/api/pipelines",
+            "/api/services",
             "/api/stats",
             "/api/log-level",
             "/unknown",
@@ -1225,6 +1544,108 @@ mod tests {
         );
     }
 
+    /// `/api/services` is admin-only: the metrics listener 404s it, only
+    /// GET/HEAD are allowed, and a rebound Host on a loopback bind is 421.
+    #[tokio::test]
+    #[cfg(feature = "pingora")]
+    async fn api_services_enforces_admin_only_mount_405_method_and_421_host_guards() {
+        let (_factories, registry) = services_admin::fixture::registry(&praxis_filter::TestServiceControl::new());
+        let pipelines = Arc::new(crate::ListenerPipelines::new(HashMap::new()));
+        let admin = PingoraAdminService::new(
+            None,
+            None,
+            Some((pipelines, new_listener_meta_store(HashMap::new()))),
+            Some(registry.overlap_view()),
+            None,
+            None,
+            false,
+        )
+        .require_loopback_host(true);
+
+        let served = serve(&admin, b"GET /api/services HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert_eq!(served.status().as_u16(), 200, "the admin listener serves the aggregate");
+
+        let posted = serve(&admin, b"POST /api/services HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert_eq!(posted.status().as_u16(), 405, "POST must be method-not-allowed");
+        assert_eq!(
+            posted.headers().get("Allow").map(http::HeaderValue::as_bytes),
+            Some(b"GET, HEAD".as_slice()),
+            "the Allow header is fixed"
+        );
+
+        let rebound = serve(&admin, b"GET /api/services HTTP/1.1\r\nHost: evil.example.com\r\n\r\n").await;
+        assert_eq!(rebound.status().as_u16(), 421, "a rebound Host must be misdirected");
+
+        let health = PingoraHealthService::new(None, false);
+        let metrics_listener = serve(&health, b"GET /api/services HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert_eq!(
+            metrics_listener.status().as_u16(),
+            404,
+            "the health listener must not serve admin API routes"
+        );
+    }
+
+    /// A `/metrics` scrape on the health listener refreshes the per-service
+    /// gauges straight from the serving snapshot and the retirement
+    /// transitions, without any `/api/services` call.
+    #[tokio::test]
+    #[cfg(feature = "pingora")]
+    async fn metrics_scrape_refreshes_service_gauges_without_the_services_api() {
+        metrics::install_prometheus_recorder();
+        let control = praxis_filter::TestServiceControl::new();
+        let (factories, registry) = services_admin::fixture::registry(&control);
+        registry.set_metric_observer(Arc::new(metrics::record_service_event));
+
+        let hanging_stop = praxis_core::config::ServicePolicyOverrides {
+            stop_deadline: Some(Duration::from_secs(600)),
+            ..praxis_core::config::ServicePolicyOverrides::default()
+        };
+        // Generation 1 carries a live pool plus a service whose stop hangs;
+        // generation 2 removes it, leaving one draining instance.
+        services_admin::fixture::commit_generation(
+            &registry,
+            &factories,
+            vec![
+                services_admin::fixture::instance("old:main", "label: old\nstop: hang\n", hanging_stop),
+                services_admin::fixture::instance(
+                    "pg:main",
+                    "label: pg\n",
+                    praxis_core::config::ServicePolicyOverrides::default(),
+                ),
+            ],
+        )
+        .await;
+        let generation = services_admin::fixture::commit_generation(
+            &registry,
+            &factories,
+            vec![services_admin::fixture::instance(
+                "pg:main",
+                "label: pg\n",
+                praxis_core::config::ServicePolicyOverrides::default(),
+            )],
+        )
+        .await;
+
+        let pipelines = services_admin::fixture::serving_pipelines(BTreeMap::new(), Arc::clone(&generation));
+        let svc = PingoraHealthService::new(None, false)
+            .with_live_pipelines(pipelines, new_listener_meta_store(HashMap::new()));
+        let resp = serve(&svc, b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert_eq!(resp.status().as_u16(), 200, "the metrics scrape must succeed");
+        let body = String::from_utf8_lossy(resp.body());
+        assert!(
+            body.contains(r#"praxis_service_health_state{service="pg:main",state="ready",stale="false"} 1"#),
+            "the scrape publishes the live service's health state:\n{body}"
+        );
+        assert!(
+            body.contains(r#"praxis_service_draining_instances{service="old:main"} 1"#),
+            "the scrape carries the retirement's draining gauge:\n{body}"
+        );
+        assert!(
+            body.contains(r#"praxis_service_abandoned_instances{service="old:main"} 0"#),
+            "the scrape carries the abandoned gauge:\n{body}"
+        );
+    }
+
     #[tokio::test]
     #[cfg(feature = "pingora")]
     async fn admin_without_loopback_requirement_serves_any_host() {
@@ -1244,7 +1665,7 @@ mod tests {
 
     #[test]
     fn admin_host_check_is_off_by_default() {
-        let svc = PingoraAdminService::new(None, None, None, None, None, false);
+        let svc = PingoraAdminService::new(None, None, None, None, None, None, false);
         assert!(
             !svc.require_loopback_host,
             "PingoraAdminService::new must not change behaviour for embedders"
@@ -1254,7 +1675,7 @@ mod tests {
     #[test]
     fn legacy_probe_warning_is_once_per_admin_service() {
         for path in ["/healthy", "/ready", "/metrics"] {
-            let svc = PingoraAdminService::new(None, None, None, None, None, false);
+            let svc = PingoraAdminService::new(None, None, None, None, None, None, false);
             assert!(svc.should_warn_for_legacy_probe(path), "first {path} should warn");
             assert!(
                 !svc.should_warn_for_legacy_probe(path),
@@ -1262,7 +1683,7 @@ mod tests {
             );
         }
 
-        let svc = PingoraAdminService::new(None, None, None, None, None, false);
+        let svc = PingoraAdminService::new(None, None, None, None, None, None, false);
         assert!(
             !svc.should_warn_for_legacy_probe("/api/stats"),
             "API paths should not warn"
@@ -1278,7 +1699,7 @@ mod tests {
     fn kv_admin(require_loopback_host: bool) -> (PingoraAdminService, KvStoreRegistry) {
         let registry = KvStoreRegistry::new();
         registry.get_or_create_memory("test").set("color", Arc::from("blue"));
-        let svc = PingoraAdminService::new(None, Some(registry.clone()), None, None, None, false)
+        let svc = PingoraAdminService::new(None, Some(registry.clone()), None, None, None, None, false)
             .require_loopback_host(require_loopback_host);
         (svc, registry)
     }
