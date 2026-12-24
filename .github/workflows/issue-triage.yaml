@@ -9,13 +9,8 @@ name: Issue Triage
 # praxis-proxy/conventions (issue-triage.yaml). The bot's comment links to the
 # Triage section of docs/developing/project-management.md.
 #
-# The called job does everything with the praxis-bot app token, so this job
-# grants no GITHUB_TOKEN permissions.
-#
-# No conventions release has this version of the workflow yet, so the pin is
-# an untagged commit after v0.3.0. Dependabot reads versions from tags, not
-# comments: until this moves to a tag it tracks the conventions main branch and
-# leaves the comment as is.
+# The shared job accepts every milestoned issue. Check the live issue and
+# its history before allowing a label change. Only the shared job can write.
 
 on:
   issues:
@@ -23,8 +18,81 @@ on:
 
 permissions: {}
 
+# Serialize the read and the shared write together. Assignment runs stay
+# independent, and the shared workflow has its own concurrency group.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.action == 'assigned' && 'assign' || 'labels' }}-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
 jobs:
+  labels:
+    if: github.event.action != 'assigned' && !github.event.issue.pull_request
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: read
+    outputs:
+      update: ${{ steps.check.outputs.update }}
+    steps:
+      - name: Check for a triage decision
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_ID: ${{ github.event.issue.node_id }}
+        run: |
+          set -euo pipefail
+
+          # $id is a GraphQL variable bound by gh.
+          # shellcheck disable=SC2016
+          issue=$(gh api graphql -f id="$ISSUE_ID" -f query='
+            query($id: ID!) {
+              node(id: $id) {
+                ... on Issue {
+                  milestone { number }
+                  labels(first: 100) { nodes { name } pageInfo { hasNextPage } }
+                  timelineItems(first: 100, itemTypes: [MILESTONED_EVENT, LABELED_EVENT, UNLABELED_EVENT]) {
+                    pageInfo { hasNextPage }
+                    nodes {
+                      __typename
+                      ... on MilestonedEvent { createdAt }
+                      ... on LabeledEvent { createdAt label { name } }
+                      ... on UnlabeledEvent { label { name } }
+                    }
+                  }
+                }
+              }
+            }')
+
+          # A pending label applied at or after scheduling can be an explicit
+          # choice, including when an issue is created with a milestone.
+          update=$(jq -r --slurpfile webhook "$GITHUB_EVENT_PATH" '
+            $webhook[0] as $event | .data.node
+            | .timelineItems.nodes as $history
+            | [$history[] | select(.__typename == "MilestonedEvent").createdAt] as $dates
+            | [$history[] | select(.__typename == "LabeledEvent"
+                                   and (.label.name | ascii_downcase) == "triage/needs-triage").createdAt] as $pending
+            | [($event.issue.labels[], .labels.nodes[]) | .name | ascii_downcase
+               | select(startswith("triage/"))] as $triage
+            | if .labels.pageInfo.hasNextPage != false or .timelineItems.pageInfo.hasNextPage != false then false
+              elif $event.action == "opened" then
+                .milestone == null and $dates == [] and $triage == []
+              else
+                .milestone.number != null and .milestone.number == $event.issue.milestone.number
+                and ($dates | length) == 1
+                and all($triage[]; . == "triage/needs-triage")
+                and all($history[] | select(.__typename == "UnlabeledEvent");
+                        (.label.name | ascii_downcase) != "triage/accepted")
+                and ($triage == [] or $pending != [])
+                and all($pending[]; . < $dates[0])
+              end
+          ' <<< "$issue")
+          echo "update=$update" >> "$GITHUB_OUTPUT"
+
   triage:
+    needs: labels
+    if: >-
+      !cancelled() && (github.event.action == 'assigned' ||
+      (needs.labels.result == 'success' && needs.labels.outputs.update == 'true'))
     uses: praxis-proxy/conventions/.github/workflows/issue-triage.yaml@d663aed511df545b9775ae371b1f49523db60ba6 # unreleased, after v0.3.0
     with:
       policy-doc: docs/developing/project-management.md#triage
