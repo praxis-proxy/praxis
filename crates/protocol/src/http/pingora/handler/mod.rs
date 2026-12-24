@@ -668,6 +668,43 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn upstream_header_timer_waits_through_interim_heads_and_stops_on_switch() {
+        use pingora_proxy::ProxyHttp as _;
+
+        metrics::install_prometheus_recorder();
+        let handler = handler_for_retry_tests();
+        let (_client, stream) = tokio::io::duplex(1024);
+        let mut session = pingora_proxy::Session::new_h1(Box::new(stream));
+        let mut ctx = handler.new_ctx();
+        ctx.upstream_header_timer = metrics::UpstreamHeaderTimer::start();
+        for status in [100, 103, 101] {
+            let head = pingora_http::ResponseHeader::build(status, None).unwrap();
+            handler
+                .adjust_upstream_modules(&mut session, &head, false, &mut ctx)
+                .await
+                .unwrap();
+            assert_eq!(ctx.upstream_header_timer.is_some(), status != 101, "status {status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn exchange_failure_discards_the_upstream_header_timer() {
+        use pingora_proxy::ProxyHttp as _;
+
+        metrics::install_prometheus_recorder();
+        let handler = handler_for_retry_tests();
+        let (_client, stream) = tokio::io::duplex(1024);
+        let mut session = pingora_proxy::Session::new_h1(Box::new(stream));
+        let peer = pingora_core::upstreams::peer::HttpPeer::new("127.0.0.1:80", false, String::new());
+        let mut ctx = handler.new_ctx();
+        ctx.upstream_header_timer = metrics::UpstreamHeaderTimer::start();
+        assert!(ctx.upstream_header_timer.is_some());
+        let error = pingora_core::Error::new(pingora_core::ErrorType::ConnectionClosed);
+        let _failure = handler.error_while_proxy(&peer, &mut session, error, &mut ctx, false);
+        assert!(ctx.upstream_header_timer.is_none());
+    }
+
     #[test]
     fn response_503_retries_when_status5xx_enabled() {
         let mut ctx = PingoraRequestCtx::default();

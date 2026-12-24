@@ -22,7 +22,7 @@
     expect(dead_code, reason = "the recording surface is only driven by a backend's data path")
 )]
 
-use std::sync::OnceLock;
+use std::{sync::OnceLock, time::Instant};
 
 use metrics::{Label, SharedString, counter, gauge, histogram};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
@@ -75,6 +75,9 @@ const UPSTREAM_REQUESTS_TOTAL: &str = "praxis_upstream_requests_total";
 
 /// Histogram for upstream connect duration in seconds.
 const UPSTREAM_CONNECT_DURATION_SECONDS: &str = "praxis_upstream_connect_duration_seconds";
+
+/// Seconds from the outgoing request head to the upstream's final response head.
+const UPSTREAM_HEADER_DURATION_SECONDS: &str = "praxis_upstream_header_duration_seconds";
 
 /// Counter for upstream connect failures.
 const UPSTREAM_CONNECT_FAILURES_TOTAL: &str = "praxis_upstream_connect_failures_total";
@@ -898,6 +901,28 @@ pub(crate) fn record_upstream_connect_duration(cluster: SharedString, duration_s
         histogram!(UPSTREAM_CONNECT_DURATION_SECONDS, "cluster" => cluster).record(duration_secs);
     } else {
         histogram!(UPSTREAM_CONNECT_DURATION_SECONDS).record(duration_secs);
+    }
+}
+
+/// One HTTP attempt's wait for final response headers. Dropping an
+/// unanswered attempt records nothing.
+pub(crate) struct UpstreamHeaderTimer(Instant);
+
+impl UpstreamHeaderTimer {
+    /// Start when the connection and outgoing headers are ready.
+    pub(crate) fn start() -> Option<Self> {
+        is_recorder_installed().then(|| Self(Instant::now()))
+    }
+
+    /// Finish at the first final response head, before a possible retry.
+    pub(crate) fn record(self, cluster: Option<&SharedString>) {
+        let duration_secs = self.0.elapsed().as_secs_f64();
+        if metric_labels().is_enabled(MetricLabel::Cluster) {
+            let cluster = cluster.cloned().unwrap_or_else(cluster_none);
+            histogram!(UPSTREAM_HEADER_DURATION_SECONDS, "cluster" => cluster).record(duration_secs);
+        } else {
+            histogram!(UPSTREAM_HEADER_DURATION_SECONDS).record(duration_secs);
+        }
     }
 }
 

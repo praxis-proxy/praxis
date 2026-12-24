@@ -538,6 +538,7 @@ impl ProxyHttp for PingoraHttpHandler {
         ctx: &mut Self::CTX,
         client_reused: bool,
     ) -> Box<pingora_core::Error> {
+        ctx.upstream_header_timer = None;
         connected_to_upstream::record_attempt_failure(e.as_ref(), ctx);
         if retry_is_final(session, &e, ctx) {
             let mut e = e;
@@ -637,6 +638,7 @@ impl ProxyHttp for PingoraHttpHandler {
                 .insert(praxis_filter::UpstreamForwardedEndpoint(Arc::clone(&upstream.address)));
         }
         upstream_request::validate_admitted_upgrade(upstream_request, ctx)?;
+        ctx.upstream_header_timer = metrics::UpstreamHeaderTimer::start();
         Ok(())
     }
 
@@ -650,6 +652,11 @@ impl ProxyHttp for PingoraHttpHandler {
     where
         Self::CTX: Send + Sync,
     {
+        if fail_to_proxy::is_final_response(upstream_response)
+            && let Some(timer) = ctx.upstream_header_timer.take()
+        {
+            timer.record(ctx.metrics_cluster_shared.as_ref());
+        }
         // Pingora reports the end of stream only here; `response_filter` gets
         // the head alone.
         ctx.upstream_head_ended_stream = end_of_stream && !upstream_response.status.is_informational();

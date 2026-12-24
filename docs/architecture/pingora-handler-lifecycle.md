@@ -26,15 +26,18 @@ module only once, at startup.
   [request_filter]          validation, normalization,
             |               pipeline on_request, body pre-read
             v
-  [request_body_filter]     per-chunk body filters (async)
-            |
-            v
   [upstream_peer]           DNS resolution, HttpPeer construction
             |
-            v
-  [upstream_request_filter] hop-by-hop stripping, Via, path rewrite
+ (connect or reuse a connection, fail_to_connect on error)
             |
- (connect to upstream; fail_to_connect on error)
+            v
+  [upstream_request_filter] prepare headers, start the attempt timer
+            |
+            v
+  [request_body_filter]     per-chunk body filters during upload
+            |
+            v
+  [adjust_upstream_modules] stop the timer on final response headers
             |
             v
   [response_filter]         hop-by-hop stripping, pipeline
@@ -315,10 +318,17 @@ Source: `upstream_request.rs`, `hop_by_hop.rs`,
 Called when Pingora cannot connect to the upstream. See
 [Retry Logic](#retry-logic).
 
+### adjust_upstream_modules
+
+Pingora can deliver headers while the request body is still uploading.
+This hook records the [wait for final headers] before response processing
+can trigger a retry.
+
+[wait for final headers]: ../operating/observability.md#praxis_upstream_header_duration_seconds-summary
+
 ### response_filter
 
-Handles the upstream response headers. Implements Pingora's
-`upstream_response_filter` hook.
+Handles the upstream response headers.
 
 **Pre-pipeline processing:**
 

@@ -202,6 +202,7 @@ mod udp_per_packet;
 mod udp_proxy;
 #[cfg(feature = "udp-proxy")]
 mod udp_session_affinity;
+mod upstream_header_duration;
 mod upstream_requests_total;
 mod url_rewriting;
 mod virtual_hosts;

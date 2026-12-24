@@ -235,6 +235,7 @@ async fn exchange(
     reseed_retry_body(&mut flight.ctx);
     let h2 = session.negotiated_version() == Version::HTTP_2;
     let head = forward::request_head(&flight.ctx, h2).map_err(UploadEnd::Upstream)?;
+    let timer = metrics::UpstreamHeaderTimer::start();
     session.send_request_head(head).await.map_err(UploadEnd::upstream)?;
     if let Some(upstream) = flight.ctx.upstream_for_retry.as_ref() {
         flight
@@ -242,7 +243,11 @@ async fn exchange(
             .extensions
             .insert(praxis_filter::UpstreamForwardedEndpoint(Arc::clone(&upstream.address)));
     }
-    Box::pin(super::exchange::send_until_head(upload, flight, session, timeouts)).await
+    Box::pin(super::exchange::send_until_head(upload, flight, session, timeouts)).await?;
+    if let Some(timer) = timer {
+        timer.record(flight.ctx.metrics_cluster_shared.as_ref());
+    }
+    Ok(())
 }
 
 /// Decide what follows an exchange that ended before a usable head.

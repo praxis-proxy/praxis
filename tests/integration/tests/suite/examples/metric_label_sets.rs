@@ -86,6 +86,12 @@ fn metric_label_sets_example_drops_the_disabled_dimensions() {
         scraped.contains("praxis_upstream_connect_duration_seconds"),
         "the additive connect-duration histogram is still emitted, now without the cluster label:\n{scraped}"
     );
+    assert!(
+        scraped
+            .lines()
+            .any(|line| line == "praxis_upstream_header_duration_seconds_count 1"),
+        "the header timer must still record one sample with the cluster label disabled"
+    );
 }
 
 // -----------------------------------------------------------------------------
