@@ -14,7 +14,6 @@ use std::{
     time::Duration,
 };
 
-use arc_swap::ArcSwap;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, Request, Response};
 use hyper::{
@@ -507,7 +506,7 @@ impl Drop for Upstream {
 /// pipeline and a connector of its own.
 pub(super) fn listener_shared() -> ListenerShared {
     let listener: Listener = serde_yaml::from_str("name: test\naddress: \"127.0.0.1:0\"\n").unwrap();
-    let pipeline = Arc::new(ArcSwap::from_pointee(empty_pipeline()));
+    let pipeline = Arc::new(crate::ListenerPipelineHandle::from_pointee(empty_pipeline()));
     ListenerShared::new(
         &listener,
         pipeline,

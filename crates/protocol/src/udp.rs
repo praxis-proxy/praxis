@@ -5,17 +5,15 @@
 
 use std::{sync::Arc, time::Duration};
 
-use arc_swap::ArcSwap;
 use praxis_core::{
     ProxyError,
     backend::Runtime,
     config::{Config, Listener, ProtocolKind, UdpConfig},
     server::{LifecycleHandle, ServerRuntime as _},
 };
-use praxis_filter::FilterPipeline;
 use tokio::sync::watch;
 
-use crate::{ListenerPipelines, Protocol};
+use crate::{ListenerPipelineHandle, ListenerPipelines, Protocol};
 
 mod association;
 #[cfg(target_os = "linux")]
@@ -189,7 +187,7 @@ struct Settings {
     /// Server-scoped admission gate for new upstream associations.
     overload: Arc<praxis_core::overload::Signal>,
     /// Current selector generation.
-    pipeline: Arc<ArcSwap<FilterPipeline>>,
+    pipeline: ListenerPipelineHandle,
     /// Allow private and reserved destinations.
     private: bool,
     /// Apply the configured cluster endpoint address policy to the full DNS answer.
@@ -239,7 +237,7 @@ impl Settings {
 fn validated_pipeline(
     listener: &Listener,
     pipelines: &ListenerPipelines,
-) -> Result<Arc<ArcSwap<FilterPipeline>>, ProxyError> {
+) -> Result<ListenerPipelineHandle, ProxyError> {
     listener.validate_udp_options()?;
 
     let pipeline = pipelines
@@ -257,7 +255,7 @@ fn validated_pipeline(
     }
 
     current.validate_udp_target(listener)?;
-    Ok(Arc::clone(pipeline))
+    Ok(Arc::unwrap_or_clone(Arc::clone(pipeline)))
 }
 
 // -----------------------------------------------------------------------------
@@ -267,7 +265,9 @@ fn validated_pipeline(
 /// Test utilities shared by the UDP listener and association suites.
 #[cfg(test)]
 mod test_utilities {
-    use super::{Arc, ArcSwap, Duration, FilterPipeline, LifecycleHandle, Settings, UdpConfig};
+    use praxis_filter::FilterPipeline;
+
+    use super::{Arc, Duration, LifecycleHandle, ListenerPipelineHandle, Settings, UdpConfig};
 
     /// Construct local-only settings for isolated association and relay tests.
     pub(super) fn settings() -> std::io::Result<Settings> {
@@ -282,7 +282,7 @@ mod test_utilities {
             lifecycle: LifecycleHandle::new(),
             limits: UdpConfig::default(),
             overload: Arc::default(),
-            pipeline: Arc::new(ArcSwap::from_pointee(pipeline)),
+            pipeline: ListenerPipelineHandle::from_pointee(pipeline),
             private: true,
             restrict_endpoints: false,
             traffic: std::sync::OnceLock::new(),

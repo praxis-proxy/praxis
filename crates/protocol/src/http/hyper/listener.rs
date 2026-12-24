@@ -11,7 +11,6 @@
 
 use std::{fmt, io, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
 
-use arc_swap::ArcSwap;
 use hyper::{Request, Response, body::Incoming, service::Service};
 use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
@@ -26,7 +25,6 @@ use praxis_core::{
         hyper::{Readiness, ShutdownWatch},
     },
 };
-use praxis_filter::FilterPipeline;
 use praxis_tls::{CachedCaCerts, TlsPeerIdentity};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -106,7 +104,7 @@ pub(super) struct ListenerShared {
     pub(super) header_timeout: Duration,
 
     /// The swappable filter pipeline.
-    pub(super) pipeline: Arc<ArcSwap<FilterPipeline>>,
+    pub(super) pipeline: Arc<crate::ListenerPipelineHandle>,
 
     /// Bound on each read of a client request body.
     pub(super) read_timeout: Option<Duration>,
@@ -119,7 +117,7 @@ impl ListenerShared {
     /// The shared state of `listener`, serving `pipeline` through `connector`.
     pub(super) fn new(
         listener: &Listener,
-        pipeline: Arc<ArcSwap<FilterPipeline>>,
+        pipeline: Arc<crate::ListenerPipelineHandle>,
         connector: HyperConnector,
         trust_anchors: Option<Arc<CachedCaCerts>>,
         lifecycle: LifecycleHandle,
@@ -1094,7 +1092,7 @@ upgrade_policy:
         let mut runtime = HyperRuntime::new(&config);
         let shared = ListenerShared::new(
             &listener,
-            Arc::new(ArcSwap::from_pointee(empty_pipeline())),
+            Arc::new(crate::ListenerPipelineHandle::from_pointee(empty_pipeline())),
             HyperConnector::new(4),
             None,
             LifecycleHandle::new(),
@@ -1145,7 +1143,7 @@ upgrade_policy:
         });
         ListenerShared::new(
             &listener,
-            Arc::new(ArcSwap::from_pointee(pipeline)),
+            Arc::new(crate::ListenerPipelineHandle::from_pointee(pipeline)),
             HyperConnector::new(4),
             None,
             LifecycleHandle::new(),

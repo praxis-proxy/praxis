@@ -10,7 +10,7 @@ use praxis_filter::FilterIntrospection;
 use serde::Serialize;
 
 use super::listener_meta::{ListenerMeta, ListenerMetaStore};
-use crate::{ListenerPipelines, http::pingora::json::json_response};
+use crate::{ListenerPipelines, ServingSnapshot, http::pingora::json::json_response};
 
 // -----------------------------------------------------------------------------
 // PipelinesAggregateResponse
@@ -82,9 +82,14 @@ pub(super) struct ListenerPipelineView {
 // -----------------------------------------------------------------------------
 
 /// Handle `GET`/`HEAD` `/api/pipelines` (optional `?listener=`).
+///
+/// The legacy metadata store parameter is retained for the wiring that
+/// already holds it; the response itself is built from one
+/// `ServingSnapshot` load guard, so pipelines and metadata always come
+/// from the same generation even mid-reload.
 pub(super) fn pipelines_response(
     pipelines: &ListenerPipelines,
-    meta_store: &ListenerMetaStore,
+    _meta_store: &ListenerMetaStore,
     method: &str,
     query: Option<&str>,
 ) -> Response<Vec<u8>> {
@@ -92,9 +97,9 @@ pub(super) fn pipelines_response(
         return method_not_allowed();
     }
 
-    let meta = meta_store.load();
+    let snap = pipelines.snapshot();
     let resp = if let Some(name) = parse_listener_query(query) {
-        match build_listener_view(pipelines, meta.as_ref(), &name) {
+        match build_listener_view(&snap, &name) {
             Some(view) => match serde_json::to_vec(&PipelinesSingleResponse { listener: view }) {
                 Ok(body) => json_response(200, &body),
                 Err(e) => serialization_failed_response("per-listener pipeline view", &e),
@@ -102,7 +107,7 @@ pub(super) fn pipelines_response(
             None => json_response(404, br#"{"error":"listener not found"}"#),
         }
     } else {
-        aggregate_pipelines_response(pipelines, meta.as_ref())
+        aggregate_pipelines_response(&snap)
     };
 
     if method == "HEAD" { as_head_response(resp) } else { resp }
@@ -131,13 +136,10 @@ pub(super) fn parse_listener_query(query: Option<&str>) -> Option<String> {
 // -----------------------------------------------------------------------------
 
 /// Build the aggregate `GET /api/pipelines` JSON response.
-fn aggregate_pipelines_response(
-    pipelines: &ListenerPipelines,
-    meta: &std::collections::HashMap<String, ListenerMeta>,
-) -> Response<Vec<u8>> {
+fn aggregate_pipelines_response(snap: &ServingSnapshot) -> Response<Vec<u8>> {
     let mut listeners = Vec::new();
-    for name in pipelines.listener_names() {
-        if let Some(view) = build_listener_view(pipelines, meta, name) {
+    for name in snap.pipelines.keys() {
+        if let Some(view) = build_listener_view(snap, name) {
             listeners.push(view);
         }
     }
@@ -176,15 +178,13 @@ fn method_not_allowed() -> Response<Vec<u8>> {
         .expect("valid 405 response")
 }
 
-/// Build one listener view from live pipeline + metadata.
-fn build_listener_view(
-    pipelines: &ListenerPipelines,
-    meta: &std::collections::HashMap<String, ListenerMeta>,
-    name: &str,
-) -> Option<ListenerPipelineView> {
-    let slot = pipelines.get(name)?;
-    let m = meta.get(name)?;
-    let pipeline = slot.load();
+/// Build one listener view from the snapshot's pipeline and metadata.
+///
+/// Both come from the same `ServingSnapshot` load, so a reload can never
+/// publish a pipeline from one generation beside metadata from another.
+fn build_listener_view(snap: &ServingSnapshot, name: &str) -> Option<ListenerPipelineView> {
+    let pipeline = snap.pipelines.get(name)?;
+    let m: &ListenerMeta = snap.listener_meta.get(name)?;
     let filters = pipeline.introspection();
     let filter_count = filters.len();
 
@@ -248,8 +248,16 @@ fn from_hex(b: u8) -> Option<u8> {
 // -----------------------------------------------------------------------------
 
 #[cfg(test)]
+#[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    reason = "tests"
+)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
 
     use super::*;
     use crate::http::pingora::health::listener_meta::new_listener_meta_store;
@@ -315,5 +323,73 @@ mod tests {
             None,
             "HEAD should not send Content-Length after body is cleared"
         );
+    }
+
+    /// One snapshot publication must advance both listeners' pipelines and
+    /// their metadata together, under a single load guard in the response.
+    #[test]
+    fn single_snapshot_publish_updates_all_listeners_and_metadata_atomically() {
+        let registry = praxis_filter::FilterRegistry::with_builtins();
+        let empty_web = Arc::new(praxis_filter::FilterPipeline::build(&mut [], &registry).unwrap());
+        let entries: Vec<praxis_core::config::FilterEntry> =
+            serde_yaml::from_str("- filter: static_response\n  status: 200\n").unwrap();
+        let built = || {
+            let mut entries = entries.clone();
+            Arc::new(praxis_filter::FilterPipeline::build(&mut entries, &registry).unwrap())
+        };
+
+        let meta = |address: &str| -> HashMap<String, ListenerMeta> {
+            ["api", "web"]
+                .into_iter()
+                .map(|name| {
+                    (
+                        name.to_owned(),
+                        ListenerMeta {
+                            name: name.to_owned(),
+                            configured_in_current_generation: true,
+                            address: address.to_owned(),
+                            protocol: praxis_core::config::ProtocolKind::Http,
+                            tls: false,
+                            chain_names: vec!["main".to_owned()],
+                        },
+                    )
+                })
+                .collect()
+        };
+
+        let pipelines = ListenerPipelines::with_serving_state(
+            HashMap::from([("api".to_owned(), built()), ("web".to_owned(), Arc::clone(&empty_web))]),
+            HashMap::new(),
+            meta("127.0.0.1:1000"),
+        );
+        let meta_store = new_listener_meta_store(HashMap::new());
+
+        let before: serde_json::Value =
+            serde_json::from_slice(pipelines_response(&pipelines, &meta_store, "GET", None).body()).unwrap();
+        assert_eq!(before["listeners"][1]["name"], "web", "listeners are sorted by name");
+        assert_eq!(
+            before["listeners"][1]["filter_count"], 0,
+            "web starts on the empty pipeline"
+        );
+        assert_eq!(before["listeners"][1]["address"], "127.0.0.1:1000");
+
+        let retired = pipelines.store_snapshot(pipelines.build_snapshot(
+            2,
+            HashMap::from([("api".to_owned(), built()), ("web".to_owned(), built())]),
+            meta("127.0.0.1:2000"),
+            BTreeMap::new(),
+        ));
+        drop(retired);
+
+        let snap = pipelines.snapshot();
+        assert_eq!(snap.generation_id, 2, "publication advances the generation id");
+        drop(snap);
+
+        let after: serde_json::Value =
+            serde_json::from_slice(pipelines_response(&pipelines, &meta_store, "GET", None).body()).unwrap();
+        for view in after["listeners"].as_array().unwrap() {
+            assert_eq!(view["filter_count"], 1, "both listeners serve the rebuilt pipelines");
+            assert_eq!(view["address"], "127.0.0.1:2000", "metadata advanced in the same store");
+        }
     }
 }

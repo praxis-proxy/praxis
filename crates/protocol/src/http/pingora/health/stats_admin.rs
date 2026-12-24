@@ -130,26 +130,34 @@ struct EndpointStatsView {
 
 /// Prefer the health registry pinned by live pipelines for **current** listeners
 /// (post-reload) over the startup snapshot held on the admin service.
+///
+/// Listener metadata and pipelines are read from one [`ServingSnapshot`]
+/// load, so a reload can never pair a retained listener's metadata with
+/// another generation's pipeline. The legacy metadata store parameter is
+/// retained for the wiring that already holds it.
+///
+/// [`ServingSnapshot`]: crate::ServingSnapshot
 pub(super) fn resolve_health_registry(
     admin_registry: Option<&HealthRegistry>,
-    pipelines: Option<&pipelines_admin::PipelinesAdminState>,
-    listener_meta: &ListenerMetaStore,
+    state: Option<&pipelines_admin::PipelinesAdminState>,
+    _listener_meta: &ListenerMetaStore,
 ) -> Option<HealthRegistry> {
-    let Some(state) = pipelines else {
+    let Some(state) = state else {
         return admin_registry.cloned();
     };
-    let meta = listener_meta.load();
+    let snap = state.pipelines.snapshot();
     for name in state.pipelines.listener_names() {
-        if !meta
+        if !snap
+            .listener_meta
             .get(name)
             .is_some_and(|entry| entry.configured_in_current_generation)
         {
             continue;
         }
-        let Some(slot) = state.pipelines.get(name) else {
+        let Some(pipeline) = snap.pipelines.get(name) else {
             continue;
         };
-        if let Some(registry) = slot.load().health_registry() {
+        if let Some(registry) = pipeline.health_registry() {
             return Some(Arc::clone(registry));
         }
     }
@@ -569,10 +577,6 @@ filter_chains:
         old_pipeline.set_health_registry(Arc::clone(&old_registry));
         let mut current_pipeline = FilterPipeline::build(&mut [], &registry).expect("current empty pipeline");
         current_pipeline.set_health_registry(Arc::clone(&current_registry));
-        let pipelines = Arc::new(crate::ListenerPipelines::new(std::collections::HashMap::from([
-            ("removed".to_owned(), Arc::new(old_pipeline)),
-            ("current".to_owned(), Arc::new(current_pipeline)),
-        ])));
         let mut metadata = std::collections::HashMap::new();
         for (name, configured) in [("removed", false), ("current", true)] {
             metadata.insert(
@@ -587,7 +591,15 @@ filter_chains:
                 },
             );
         }
-        let meta = new_listener_meta_store(metadata);
+        let pipelines = Arc::new(crate::ListenerPipelines::with_serving_state(
+            std::collections::HashMap::from([
+                ("removed".to_owned(), Arc::new(old_pipeline)),
+                ("current".to_owned(), Arc::new(current_pipeline)),
+            ]),
+            std::collections::HashMap::new(),
+            metadata,
+        ));
+        let meta = new_listener_meta_store(std::collections::HashMap::new());
         let state = pipelines_admin::PipelinesAdminState {
             pipelines,
             meta: Arc::clone(&meta),
@@ -597,12 +609,13 @@ filter_chains:
             Arc::ptr_eq(&selected, &current_registry),
             "removed listener cannot supply stale health"
         );
-        let mut only_removed = (*meta.load_full()).clone();
+        let mut only_removed = (*state.pipelines.snapshot_full()).clone();
         only_removed
+            .listener_meta
             .get_mut("current")
             .expect("current metadata")
             .configured_in_current_generation = false;
-        meta.store(Arc::new(only_removed));
+        state.pipelines.store_snapshot(only_removed);
         assert!(
             resolve_health_registry(None, Some(&state), &meta).is_none(),
             "no current slot means no registry"
