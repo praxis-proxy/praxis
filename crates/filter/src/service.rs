@@ -34,8 +34,10 @@ pub mod health;
 pub mod lease;
 pub mod registry;
 pub mod registry_validate;
+pub(crate) mod retire;
 pub mod runtime;
 pub mod stop;
+pub mod test_service;
 
 pub use cleanup::ServiceCtx;
 pub use factory::{
@@ -45,7 +47,13 @@ pub use factory::{
 pub use handle::{BoxFuture, Service, ServiceHandle, ServiceNotActive, ServiceRef};
 pub use health::{HealthFreshness, HealthSnapshot, ServiceHealth, ServiceReason};
 pub use lease::ServiceLease;
-pub use registry::{PreparedServiceGeneration, ServiceEntry, ServiceGeneration, ServiceRegistry};
+pub use registry::{
+    PreparedServiceGeneration, RetiringServiceView, ServiceEntry, ServiceGeneration, ServiceOverlapView,
+    ServiceRegistry, ServiceSnapshot, ServiceView,
+};
 pub use registry_validate::ValidatedServices;
 pub use runtime::{RuntimeMode, ServiceRuntime};
 pub use stop::{StopContext, StopError, StopOutcome};
+pub use test_service::{
+    TestEvent, TestHealthKind, TestService, TestServiceConfig, TestServiceControl, TestServiceFactory, TestStopKind,
+};
