@@ -506,10 +506,10 @@ impl FilterPipeline {
         let interim = ctx.response_header.as_ref().is_some_and(|response| {
             response.status.is_informational() && response.status != http::StatusCode::SWITCHING_PROTOCOLS
         });
-        let track_completion = self.has_request_completion_observer
-            && ctx.response_header.is_some()
+        let track_completion = ctx.response_header.is_some()
             && !interim
-            && http_filter.observes_request_completion();
+            && ((self.has_request_completion_observer && http_filter.observes_request_completion())
+                || (!pf.response_conditions.is_empty() && http_filter.produces_deferred_records()));
         if skip_by_response_conditions(http_filter.as_ref(), &pf.response_conditions, ctx) {
             if track_completion {
                 ctx.extensions

@@ -204,7 +204,7 @@ async fn execute_branch_filters(
         let AnyFilter::Http(http_filter) = &pf.filter else {
             continue;
         };
-        if !branch_filter_selected(pf, ctx) {
+        if !pf.request_matches(ctx) {
             continue;
         }
         if let Some(rejection) = super::upgrade::select_filter_requirements(ctx, pf) {
@@ -226,17 +226,6 @@ async fn execute_branch_filters(
         }
     }
     Ok(FilterAction::Continue)
-}
-
-/// Whether this branch filter's request conditions select its invocation.
-fn branch_filter_selected(pf: &PipelineFilter, ctx: &HttpFilterContext<'_>) -> bool {
-    pf.conditions.is_empty()
-        || should_execute_bound_selected(
-            &pf.conditions,
-            ctx.request,
-            ctx.bound_upstream_view(),
-            super::http_utils::ctx_selected_upstream(ctx),
-        )
 }
 
 /// Track one branch hook through completion, suspension, or cancellation.

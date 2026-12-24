@@ -1690,7 +1690,7 @@ fn request_is_grpc(ctx: &HttpFilterContext<'_>) -> bool {
 /// Marker inserted into request extensions once an access record has been
 /// emitted for this request.
 ///
-/// The protocol-layer fallback checks for it via
+/// The pipeline fallback checks for it via
 /// [`access_record_already_emitted`] so a request the filter already logged
 /// at end of stream does not gain a duplicate fallback record.
 struct AccessRecordEmitted;
@@ -1712,8 +1712,8 @@ pub fn mark_access_record_emitted(ctx: &mut HttpFilterContext<'_>) {
 /// and `span_id` (16 hex digits). Without those IDs the current span supplies
 /// them if it has a valid OpenTelemetry context. Otherwise both are omitted.
 ///
-/// Shared by [`AccessLogFilter`]'s completion hooks and the protocol
-/// layer's fallback for requests whose lifecycle ended before those
+/// Shared by [`AccessLogFilter`]'s completion hooks and the pipeline's
+/// fallback for requests whose lifecycle ended before those
 /// hooks could run (pre-upstream rejections, upstream failures, and
 /// streamed responses aborted mid-body). Fallback records bypass the
 /// filter's sampling: incomplete requests are always worth a record.
@@ -1950,6 +1950,10 @@ impl HttpFilter for AccessLogFilter {
             response_headers,
         });
         Ok(FilterAction::Continue)
+    }
+
+    fn produces_deferred_records(&self) -> bool {
+        true
     }
 
     fn response_body_access(&self) -> BodyAccess {
