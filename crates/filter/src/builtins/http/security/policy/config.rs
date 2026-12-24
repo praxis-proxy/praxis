@@ -301,6 +301,68 @@ pub(crate) struct PolicyFilterConfig {
     /// ```
     #[serde(default)]
     pub context_meta: ContextMetaConfig,
+
+    /// Require this instance to authenticate at the request head, ahead of
+    /// an earlier chain filter (such as an MCP broker) that resolves a
+    /// body-dependent target and could otherwise end the request first.
+    ///
+    /// Off (default) is today's behavior unchanged: identity resolution runs
+    /// wherever this instance's own shape places it (request head when the
+    /// policy can gate identity without the body, the body phase otherwise),
+    /// in chain order relative to other filters.
+    ///
+    /// `required` opts this instance into Core's existing request-head phase
+    /// (`HttpFilter::on_request_head`), which runs every participating
+    /// filter's head hook, in pipeline order among participants only,
+    /// before the main request phase — so this instance's identity gate runs
+    /// before an earlier filter's `on_request` or `on_request_body` can end
+    /// the request for its own reasons, including before that filter makes
+    /// any body-dependent callout (e.g. MCP tool discovery). Construction
+    /// rejects `required` when this instance cannot resolve identity purely
+    /// from request headers (a `context_headers` policy, or one whose
+    /// `authentication:` sits on a route, group, or default that is not
+    /// reachable before the body): a policy that cannot establish identity
+    /// without the body must not claim this guarantee.
+    ///
+    /// `required` also changes which rejection wins when both this instance
+    /// and an earlier filter would otherwise reject a request: identity
+    /// failures surface first, before the earlier filter's own checks run.
+    ///
+    /// When the referenced policy declares `global.authorization.pre_invocation`
+    /// but no `tool:`/`prompt:`/`resource:` route, `required` also adds an
+    /// internal `tool: "*"` route (skipped when the document already
+    /// matches every tool name itself) so that global rule evaluates with
+    /// real CMF arguments and the trusted facts a resolver stage published
+    /// (`mcp.tool.name`, `mcp.tool.server_id`, `custom.mcp.method`) for a
+    /// `tools/call`, instead of only the entity-less `http.request` hook
+    /// Policy's `global:` block installs on its own. An explicit `tool:`
+    /// route (including the operator's own wildcard) always keeps its
+    /// standard precedence over the internal one.
+    ///
+    /// ```yaml
+    /// filters:
+    ///   - filter: mcp
+    ///   - filter: policy
+    ///     authenticate_at_head: required
+    ///     config_path: /etc/praxis/mcp_authz.yaml
+    ///   - filter: load_balancer
+    /// ```
+    #[serde(default)]
+    pub authenticate_at_head: AuthenticateAtHead,
+}
+
+/// [`PolicyFilterConfig::authenticate_at_head`] discriminant.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AuthenticateAtHead {
+    /// Identity resolution runs wherever this instance's own shape places it
+    /// in the request lifecycle, as today.
+    #[default]
+    Off,
+    /// Authenticate at the request head, ahead of an earlier filter that
+    /// could otherwise end the request first. See the field doc for the
+    /// construction-time requirements and the synthesized `tool: "*"` route.
+    Required,
 }
 
 // -----------------------------------------------------------------------------

@@ -318,6 +318,56 @@ impl AuthenticatedIdentity {
 }
 
 // -----------------------------------------------------------------------------
+// PreparedMcpTool / AuthorizedMcpTool
+// -----------------------------------------------------------------------------
+
+/// The original backend tool and server resolved for an inbound MCP
+/// `tools/call`.
+///
+/// A trusted broker lookup stage inserts this value after resolving the
+/// selected tool and server, before the request reaches policy or dispatch.
+/// Policy projects it into CEL facts (`mcp.tool.name`, `mcp.tool.server_id`)
+/// for a `tool:` route's predicate and binds a passing decision to it via
+/// [`AuthorizedMcpTool`]. Clients cannot populate it through request headers
+/// or body fields.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreparedMcpTool {
+    /// Original tool name on the selected backend.
+    pub name: String,
+    /// Configured server identifier for the selected backend.
+    pub server_id: String,
+}
+
+/// Proof that a `tools/call`'s exact [`PreparedMcpTool`] target passed
+/// authorization for this request.
+///
+/// Only a trusted built-in authorization stage constructs this, after its
+/// decision over the prepared target completes without a denial — including
+/// when no rule applies, since no applicable authorization rule adds no
+/// restriction. A later dispatch stage calls [`Self::matches`] against the
+/// target it is actually about to forward to, rather than trusting that no
+/// target substitution happened between authorization and dispatch.
+#[derive(Clone, Debug)]
+pub struct AuthorizedMcpTool {
+    /// Backend tool coordinates approved by policy.
+    tool: PreparedMcpTool,
+}
+
+impl AuthorizedMcpTool {
+    /// Bind authorization to `tool`. Crate-private: only a trusted built-in
+    /// authorization stage may vouch for a prepared target.
+    #[cfg(any(feature = "policy-engine", test))]
+    pub(crate) fn new(tool: PreparedMcpTool) -> Self {
+        Self { tool }
+    }
+
+    /// Whether `tool` is the exact target this authorization covers.
+    pub fn matches(&self, tool: &PreparedMcpTool) -> bool {
+        &self.tool == tool
+    }
+}
+
+// -----------------------------------------------------------------------------
 // SelectedClusterApplication
 // -----------------------------------------------------------------------------
 
@@ -581,6 +631,34 @@ impl RequestExtensions {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "tests")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authorized_mcp_tool_matches_only_its_exact_target() {
+        let authorized_tool = PreparedMcpTool {
+            name: "backend-tool".to_owned(),
+            server_id: "backend-server".to_owned(),
+        };
+        let authorized = AuthorizedMcpTool::new(authorized_tool.clone());
+
+        assert!(
+            authorized.matches(&authorized_tool),
+            "the exact authorized target matches"
+        );
+        assert!(
+            !authorized.matches(&PreparedMcpTool {
+                name: "other-tool".to_owned(),
+                ..authorized_tool.clone()
+            }),
+            "a different tool name on the same server must not match",
+        );
+        assert!(
+            !authorized.matches(&PreparedMcpTool {
+                server_id: "other-server".to_owned(),
+                ..authorized_tool
+            }),
+            "the same tool name on a different server must not match",
+        );
+    }
 
     #[test]
     fn authenticated_identity_exposes_stable_collections_and_getters() {

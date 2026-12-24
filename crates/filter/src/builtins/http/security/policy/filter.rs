@@ -32,8 +32,8 @@ use ppe::{
         error::{PluginError, PluginViolation},
         executor::PipelineResult,
         extensions::{
-            CompletionExtension, Credential, LLMExtension, LlmRequestDocument, MetaExtension, ProvenanceExtension,
-            http::SecretHeaderProvenance,
+            CompletionExtension, Credential, LLMExtension, LlmRequestDocument, MCPExtension, MetaExtension,
+            ProvenanceExtension, ToolMetadata, http::SecretHeaderProvenance,
         },
         hooks::{Extensions, HookTypeDef},
         http_hook::{HOOK_HTTP_REQUEST, HOOK_HTTP_RESPONSE, HttpHook, HttpPayload},
@@ -52,10 +52,11 @@ use super::{
         snapshot_response_headers, unreachable_response_levels,
     },
     common_message_format::{entity_for_protocol_method, entity_for_protocol_method_post, mcp_entity_extension},
-    config::{BodyAccessMode, PolicyFilterConfig},
+    config::{AuthenticateAtHead, BodyAccessMode, PolicyFilterConfig},
     construction::{
         FILE_SECRET_KIND, engine_error, head_identity_blocker, parse_trusted_proxies, refuse_fips_blockers,
         refuse_forwarded_query_credentials, require_dpop_external_base_url, require_file_secret_base_dir,
+        synthesize_global_tool_wildcard,
     },
     context::{PolicyResponseContext, PolicyResponseOutput},
     credential_echo,
@@ -82,7 +83,7 @@ use super::{
 use crate::{
     AuthenticatedIdentity, FilterAction, FilterError, FilterMetadata, Rejection,
     body::{BodyAccess, BodyMode},
-    extensions::InferenceResponseHead,
+    extensions::{AuthorizedMcpTool, InferenceResponseHead, PreparedMcpTool},
     factory::parse_filter_config,
     filter::{HttpFilter, HttpFilterContext},
 };
@@ -1089,6 +1090,10 @@ pub struct PolicyFilter {
     response_dispatch_timeout: std::time::Duration,
     /// Proxies trusted to report the client in `X-Forwarded-For`.
     trusted_proxies: Vec<CidrRange>,
+    /// Whether this instance must authenticate at the request head, ahead of
+    /// an earlier filter that could otherwise end the request first. See
+    /// [`AuthenticateAtHead`].
+    authenticate_at_head: AuthenticateAtHead,
     /// The transport installed on the engine, kept so tests can see which
     /// connector policy calls go through.
     #[cfg(all(test, feature = "policy-builtins"))]
@@ -1243,6 +1248,12 @@ impl PolicyFilter {
         let yaml = std::fs::read_to_string(&cfg.config_path).map_err(|e| -> FilterError {
             format!("policy: failed to read config_path {}: {e}", cfg.config_path).into()
         })?;
+        let authenticate_at_head = cfg.authenticate_at_head;
+        let yaml = if authenticate_at_head == AuthenticateAtHead::Required {
+            synthesize_global_tool_wildcard(&yaml)?
+        } else {
+            yaml
+        };
 
         let replay = DpopReplay::from_config(cfg.dpop_replay_store, &yaml)?;
         let session_store: Arc<dyn ppe::SessionStore> = Arc::new(ppe::MemorySessionStore::new());
@@ -1284,8 +1295,9 @@ impl PolicyFilter {
         // The DPoP check runs before the engine builds any plugin, since the
         // JWT factory reads keys and installs its crypto provider. A parse
         // error is reported after the engine's own, more specific one.
-        let parsed = ppe::praxis_policy_core::config::parse_config(&yaml);
-        if let Ok(document) = &parsed {
+        // Keep the sizable parsed policy off this function's stack while the engine loads.
+        let parsed = Box::new(ppe::praxis_policy_core::config::parse_config(&yaml));
+        if let Ok(document) = parsed.as_ref() {
             require_dpop_external_base_url(document)?;
             refuse_forwarded_query_credentials(document)?;
             let host_file = host.secret_providers.iter().any(|(kind, _)| kind == FILE_SECRET_KIND);
@@ -1305,7 +1317,7 @@ impl PolicyFilter {
         mgr.load_config_yaml(&yaml)
             .map_err(|e: Box<PluginError>| engine_error("load_config_yaml", &cfg.config_path, &e))?;
 
-        if builtin_jwt && let Ok(document) = &parsed {
+        if builtin_jwt && let Ok(document) = parsed.as_ref() {
             super::construction::validate_jwks_sources(&mgr, document)?;
         }
         if !validation_only {
@@ -1439,10 +1451,31 @@ impl PolicyFilter {
             (mgr.has_hooks_for(HOOK_HTTP_RESPONSE) || !response_assertions.is_empty()).then_some(HOOK_HTTP_RESPONSE);
 
         let limit_pre = mgr.has_hooks_for(HOOK_RATELIMIT_PRE_IDENTITY);
-        let blocker = entity_routes.then(|| head_identity_blocker(&policy_config)).flatten();
+        let required_head = authenticate_at_head == AuthenticateAtHead::Required;
+        let blocker = (entity_routes || required_head)
+            .then(|| head_identity_blocker(&policy_config, required_head))
+            .flatten();
         let head = HeadAdmission::for_policy(&cfg, blocker.as_deref());
         if let Some(blocker) = blocker.as_deref() {
             HeadAdmission::warn_on_defer(&cfg, blocker, llm_routes);
+        }
+        if required_head && head != HeadAdmission::Gate {
+            let reason = match head {
+                HeadAdmission::Off => "context_headers requires header values a later filter \
+                     publishes, so identity cannot resolve before the body"
+                    .to_owned(),
+                HeadAdmission::Defer => blocker
+                    .clone()
+                    .unwrap_or_else(|| "identity resolution is deferred to the route".to_owned()),
+                HeadAdmission::Gate => unreachable!("excluded by the outer condition"),
+            };
+            return Err(format!(
+                "policy: {} sets authenticate_at_head: required, but cannot authenticate at the \
+                 request head: {reason}. Move the blocking authentication to `global.authentication`, \
+                 or drop authenticate_at_head.",
+                cfg.config_path,
+            )
+            .into());
         }
         let secret_refresher = (!validation_only)
             .then(|| {
@@ -1493,6 +1526,7 @@ impl PolicyFilter {
             llm_response_mutator_warned: AtomicBool::new(false),
             response_dispatch_timeout: dispatch_timeout,
             trusted_proxies,
+            authenticate_at_head,
             #[cfg(all(test, feature = "policy-builtins"))]
             transport,
         })
@@ -2262,6 +2296,11 @@ impl PolicyFilter {
         entity_type: &str,
         entity_name: &str,
     ) -> Result<Result<IdentityPayload, Rejection>, FilterError> {
+        if self.authenticate_at_head == AuthenticateAtHead::Required {
+            return Ok(state_mut(ctx)
+                .take_held_identity()
+                .ok_or_else(undecided_identity_rejection));
+        }
         if let Some(rejection) = self.pre_identity_limit(ctx, view).await? {
             return Ok(Err(rejection));
         }
@@ -2527,6 +2566,21 @@ impl PolicyFilter {
         })
     }
 
+    /// Publish a required head-authenticated identity before MCP dispatch.
+    /// This is a no-op outside `required` mode.
+    fn project_required_identity(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        identity: &IdentityPayload,
+    ) -> Result<(), Rejection> {
+        if self.authenticate_at_head != AuthenticateAtHead::Required {
+            return Ok(());
+        }
+        let authenticated = Self::authenticated_identity(identity).ok_or_else(|| auth_rejection(None))?;
+        Self::publish_identity_projection(ctx, Some(authenticated));
+        Ok(())
+    }
+
     /// Insert a sanitized projection, or clear a projection left by an earlier
     /// identity attempt when validation produced no subject.
     fn publish_identity_projection(ctx: &mut HttpFilterContext<'_>, authenticated: Option<AuthenticatedIdentity>) {
@@ -2636,6 +2690,49 @@ impl PolicyFilter {
         Ok(FilterAction::BodyDone)
     }
 
+    /// Mark a `tools/call` whose target a broker lookup stage already
+    /// resolved as authorized, once authorization has completed without a
+    /// denial for this request — including a vacuous pass when no `tool:`
+    /// route applies, per "no applicable rule adds no restriction".
+    ///
+    /// A missing [`PreparedMcpTool`] (not a tool call, or a broker stage that
+    /// never ran) leaves nothing to authorize; a later dispatch stage that
+    /// still requires one fails closed on its own terms.
+    fn complete_mcp_tool_authorization(ctx: &mut HttpFilterContext<'_>) {
+        if let Some(prepared) = ctx.extensions.get::<PreparedMcpTool>().cloned() {
+            ctx.extensions.insert(AuthorizedMcpTool::new(prepared));
+        }
+    }
+
+    /// Project trusted MCP invocation facts into the CMF extensions passed to
+    /// a `tool:` route's predicate: the parsed method (distinct from
+    /// `http.method`) and, for a `tools/call` whose target a broker lookup
+    /// stage already resolved, the original backend tool name and its
+    /// configured server.
+    fn project_mcp_tool_facts(extensions: &mut Extensions, method: &str, prepared: Option<PreparedMcpTool>) {
+        let custom = Arc::make_mut(
+            extensions
+                .custom
+                .get_or_insert_with(|| Arc::new(std::collections::HashMap::new())),
+        );
+        // Nested under an `mcp` key, like `custom.llm.*`, so CEL reaches it
+        // through ordinary field selection (`custom.mcp.method`,
+        // `has(custom.mcp)`). A literal `"mcp.method"` key would only be
+        // reachable through map indexing, which CEL's `has()` macro rejects.
+        custom.insert("mcp".to_owned(), serde_json::json!({ "method": method }));
+
+        if method == "tools/call"
+            && let Some(prepared) = prepared
+        {
+            let mcp = Arc::make_mut(extensions.mcp.get_or_insert_with(|| Arc::new(MCPExtension::default())));
+            mcp.tool = Some(ToolMetadata {
+                name: prepared.name,
+                server_id: Some(prepared.server_id),
+                ..Default::default()
+            });
+        }
+    }
+
     /// Enforce baseline identity unless admission already ran or requires a route.
     #[expect(
         clippy::large_stack_frames,
@@ -2665,8 +2762,11 @@ impl PolicyFilter {
                 return Ok(FilterAction::Reject(rejection));
             },
         };
-        // Publishing this unscoped result could expose a principal from the
-        // wrong route resolver, so a later authorization consumes it instead.
+        if let Err(rejection) = self.project_required_identity(ctx, &identity) {
+            return Ok(FilterAction::Reject(rejection));
+        }
+        // In the default mode an unscoped result can differ from the route
+        // resolver's identity, so a later authorization publishes it.
         if self.holds_gate_identity() {
             state_mut(ctx).hold_identity(identity);
         } else {
@@ -4055,16 +4155,17 @@ fn init_panic_error(panic: &(dyn std::any::Any + Send)) -> FilterError {
 
 /// The document the engine accepted, as this filter read it.
 fn share_config(
-    parsed: Result<PolicyConfig, Box<PluginError>>,
+    parsed: Box<Result<PolicyConfig, Box<PluginError>>>,
     config_path: &str,
 ) -> Result<Arc<PolicyConfig>, FilterError> {
-    parsed.map(Arc::new).map_err(|error| {
-        format!(
+    match *parsed {
+        Ok(config) => Ok(Arc::new(config)),
+        Err(error) => Err(format!(
             "policy: the engine accepted {config_path} but praxis could not re-read it for the \
              assertions contract: {error}"
         )
-        .into()
-    })
+        .into()),
+    }
 }
 
 /// Whether a route selects a tool, prompt or resource.
@@ -4289,6 +4390,10 @@ impl HttpFilter for PolicyFilter {
         "policy"
     }
 
+    fn request_policy_stage(&self) -> Option<crate::RequestPolicyStage> {
+        (self.authenticate_at_head == AuthenticateAtHead::Required).then_some(crate::RequestPolicyStage::Authorize)
+    }
+
     fn request_body_access(&self) -> BodyAccess {
         // `ReadOnly` is the minimum that gets us into `on_request_body`
         // (we need the body phase to fire so we can dispatch CMF after
@@ -4427,6 +4532,14 @@ impl HttpFilter for PolicyFilter {
         body: &mut Option<Bytes>,
         end_of_stream: bool,
     ) -> Result<FilterAction, FilterError> {
+        // Even a policy with no CEL rule must approve the exact target. The
+        // broker cannot publish it until it receives the complete body.
+        if self.authenticate_at_head == AuthenticateAtHead::Required && !end_of_stream {
+            if body.as_ref().is_some_and(|chunk| !chunk.is_empty()) {
+                state_mut(ctx).request_body_seen = true;
+            }
+            return Ok(FilterAction::Continue);
+        }
         self.capture_request_facts(ctx);
         // A downstream StreamBuffer filter makes this body hook run before
         // on_request. Pure-L7 and identity-only admission needs no body, so run
@@ -4435,6 +4548,7 @@ impl HttpFilter for PolicyFilter {
         // no-op and prevents duplicate validation.
         if !self.entity_routes {
             if Self::admission_complete(ctx) {
+                Self::complete_mcp_tool_authorization(ctx);
                 return Ok(FilterAction::BodyDone);
             }
             self.capture_asserted_session(ctx);
@@ -4445,6 +4559,7 @@ impl HttpFilter for PolicyFilter {
                 self.identity_gate(ctx, &view).await?
             };
             if matches!(action, FilterAction::Continue) {
+                Self::complete_mcp_tool_authorization(ctx);
                 Self::mark_admission_complete(ctx);
                 return Ok(FilterAction::BodyDone);
             }
@@ -4488,6 +4603,16 @@ impl HttpFilter for PolicyFilter {
                     target: "policy.filter",
                     "MCP session message without a method; no CMF dispatch",
                 );
+                if self.authenticate_at_head == AuthenticateAtHead::Required
+                    && !has_body
+                    && !self.llm_routes
+                    && !self.binds_after_body()
+                    && !self.http_request_policy
+                {
+                    // The broker handles bodyless session control. Use the HTTP
+                    // fallback if the request still needs a credential plan.
+                    return self.complete_gated_admission(ctx).await;
+                }
                 return Box::pin(self.admit_http_fallback(ctx, ReplyFormat::Http)).await;
             }
             if self.llm_routes
@@ -4640,7 +4765,6 @@ impl HttpFilter for PolicyFilter {
         // The engine grants entity route handlers `read_headers` and
         // `read_query`, so one policy can combine `args.*` with `http.*`.
         let mut extensions = Self::extensions_from_identity(&view, &identity, entity_type, &entity_name, &self.cfg);
-        // Parse the body for the typed CMF content, message ID and denial reply.
         let body_bytes = body.as_ref().cloned().unwrap_or_else(Bytes::new);
         let parsed = envelope;
         if let Some(denied) = self.post_identity_limit(ctx, &extensions).await? {
@@ -4651,6 +4775,8 @@ impl HttpFilter for PolicyFilter {
         let id = parsed.id_string();
         let content = build_content_for_method(&method, &entity_name, &id, &parsed);
         extensions.mcp = mcp_entity_extension(entity_type, &entity_name);
+        let prepared = ctx.extensions.get::<PreparedMcpTool>().cloned();
+        Self::project_mcp_tool_facts(&mut extensions, &method, prepared);
         // JSON-RPC defines neither a parent message nor a trusted source.
         if parsed.has_message_id() {
             extensions.provenance = Some(Arc::new(ProvenanceExtension {
@@ -4755,6 +4881,7 @@ impl HttpFilter for PolicyFilter {
             "CMF allow",
         );
         Self::hold_plan(ctx, &mut cmf_result);
+        Self::complete_mcp_tool_authorization(ctx);
         Self::mark_admission_complete(ctx);
         Ok(FilterAction::BodyDone)
     }
