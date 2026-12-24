@@ -1,5 +1,5 @@
 name: Enhancement
-description: Starting point to a new feature, which might need a formal proposal
+description: Suggest a feature and explain why you need it.
 labels: ["enhancement", "triage/needs-triage"]
 body:
   - type: textarea

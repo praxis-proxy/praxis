@@ -52,8 +52,11 @@ repositories.
 #### Responsibilities
 
 **Code Review**. Reviewers give pull requests their first review and hand
-off to maintainers for final approval. Reviewers are auto-assigned to pull
-requests.
+off to maintainers for final approval. See [pull request assignments] for
+how reviewers and maintainers are assigned in this repository.
+
+[pull request assignments]:
+docs/developing/project-management.md#pull-request-assignees
 
 #### Criteria
 
@@ -75,8 +78,7 @@ them with clearly documented reasoning.
 
 **Pull request review**. Maintainers give GitHub Pull Requests deep
 technical review and final approval, and hold the ultimate responsibility
-for code that enters the project. Maintainers are auto-assigned to pull
-requests.
+for code that enters the project.
 
 **Milestones**. Maintainers set milestones with estimated release dates.
 Project boards should hold multiple milestones, with milestone views where
