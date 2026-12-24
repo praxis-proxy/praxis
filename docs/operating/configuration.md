@@ -577,6 +577,14 @@ request. A declared `Content-Length` above the effective input limit,
 including matching comma-separated lengths the HTTP parser accepts, is
 rejected with JSON 413 before the body is read or 100 Continue is sent.
 
+If an upstream declares a response body larger than the transfer limit,
+the proxy sends HTTP 502 before forwarding the response. The check uses the
+original `Content-Length`, even if a filter later changes the framing.
+A length on a HEAD or 304 response describes metadata and is exempt. The
+proxy also counts bytes during transfer. If the client already received the
+final status, an overflow interrupts the body and the proxy records
+[`response_size_limit`](observability.md).
+
 When a local HTTP/1 response closes the connection with an
 unread upload (this includes early responses such as 401, 403, and 429), the
 Pingora backend sends the response, records request completion, shuts down

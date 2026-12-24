@@ -40,7 +40,7 @@ pub(super) fn http_version_label(version: http::Version) -> &'static str {
 /// the upstream exchange.
 ///
 /// Called from the `logging` hook to fill in `http.response.status_code`,
-/// `otel.status_code` and `error.type` (5xx only on SERVER spans), `http.route` and the
+/// `otel.status_code` and `error.type` (5xx or a response limit), `http.route` and the
 /// `otel.name` upgrade to `{method} {route}` (when a route matched),
 /// `upstream.address`, and `upstream.cluster` on the root request span,
 /// and response attributes on the upstream exchange span.
@@ -84,12 +84,14 @@ pub(in crate::http) fn record_response_span_status(
         if code > 0 {
             ctx.request_span.record("http.response.status_code", code);
         }
-        if status.is_server_error() {
-            ctx.request_span.record("otel.status_code", "ERROR");
-            // OTel semconv: error.type for an HTTP status is the numeric code
-            // as a string, not StatusCode's "{code} {reason}" Display form.
-            ctx.request_span.record("error.type", code.to_string().as_str());
-        }
+    }
+    if ctx.error_type == Some(super::metrics::ERROR_TYPE_RESPONSE_SIZE_LIMIT) {
+        ctx.request_span.record("otel.status_code", "ERROR");
+        ctx.request_span
+            .record("error.type", super::metrics::ERROR_TYPE_RESPONSE_SIZE_LIMIT);
+    } else if let Some(status) = status.filter(http::StatusCode::is_server_error) {
+        ctx.request_span.record("otel.status_code", "ERROR");
+        ctx.request_span.record("error.type", status.as_str());
     }
 
     if let Some(route) = &ctx.metrics_route {

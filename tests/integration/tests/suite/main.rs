@@ -117,6 +117,7 @@ mod request_header_change;
 mod response_body_cancellation;
 mod response_body_end_of_stream;
 mod response_framing;
+mod response_size_failure;
 mod retry;
 mod route_decision;
 mod route_templates;

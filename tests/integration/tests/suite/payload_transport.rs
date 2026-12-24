@@ -503,6 +503,20 @@ fn generated_response_spec(
     stream
         .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .unwrap();
+    if !completes && matches!(framing, PayloadResponseFraming::Fixed) {
+        let mut error = Vec::new();
+        let observed = read_h1_response(&mut BufReader::new(stream), false, 4096, |bytes| {
+            error.extend_from_slice(bytes);
+            Ok(())
+        });
+        assert_eq!(observed.status, Some(502), "{observed:?}");
+        praxis_test_utils::assert_buffered_response_rejected(&observed, &error);
+        source.resume();
+        probe(proxy.addr());
+        source.join();
+        other.join();
+        return;
+    }
     let mut checked = 0;
     let mut resumed = false;
     let observed = read_h1_response(&mut BufReader::new(stream), false, length, |bytes| {
@@ -1269,14 +1283,26 @@ fn sse_events(unbounded: bool) {
     let accepted_events = if unbounded { events.len() } else { 4 };
     let (port, worker) = praxis_test_utils::spawn_raw_http_backend(move |mut stream| {
         praxis_test_utils::read_http_request(&mut stream);
+        let framing = if unbounded {
+            format!(
+                "Content-Length: {}",
+                backend_events.iter().map(String::len).sum::<usize>()
+            )
+        } else {
+            "Transfer-Encoding: chunked".to_owned()
+        };
         write!(
             stream,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            backend_events.iter().map(String::len).sum::<usize>()
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{framing}\r\nConnection: close\r\n\r\n"
         )
         .unwrap();
         for (index, event) in backend_events.iter().enumerate() {
-            if stream.write_all(event.as_bytes()).is_err() {
+            let written = if unbounded {
+                stream.write_all(event.as_bytes())
+            } else {
+                write!(stream, "{event_len:x}\r\n{event}\r\n")
+            };
+            if written.is_err() {
                 break;
             }
             stream.flush().unwrap();
@@ -1285,6 +1311,7 @@ fn sse_events(unbounded: bool) {
                     .unwrap_or_else(|error| panic!("event index={index}, unbounded={unbounded}: {error}"));
                 std::thread::sleep(Duration::from_millis(10));
             } else {
+                let _end = stream.write_all(b"0\r\n\r\n");
                 break;
             }
         }
@@ -2061,7 +2088,7 @@ insecure_options:
 #[test]
 fn h2_response_overflow_resets_only_affected_stream_after_prefix() {
     let spec = PayloadSpec::binary(131_072, SEED);
-    let mut source = start_payload_response_backend(spec.clone(), PayloadResponseFraming::Fixed, Some(4096));
+    let mut source = start_payload_response_backend(spec.clone(), PayloadResponseFraming::Chunked, Some(4096));
     let other = start_counting_backend(PayloadSpec::binary(0, SEED), "other", 0);
     let health = start_backend_with_shutdown("probe");
     let config = transport_config(

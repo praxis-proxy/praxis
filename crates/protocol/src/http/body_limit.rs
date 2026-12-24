@@ -1,9 +1,99 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! Shared request-body limit diagnostics and declared-length admission.
+//! Shared HTTP body-limit errors and declared-length checks.
 
 use praxis_filter::{BodyMode, FilterPipeline, Rejection};
+
+// -----------------------------------------------------------------------------
+// Constants
+// -----------------------------------------------------------------------------
+
+/// Local response overflow before the final head commits.
+pub(super) const RESPONSE_SIZE_LIMIT: (u16, &str, &str) = (
+    502,
+    super::metrics::ERROR_TYPE_RESPONSE_SIZE_LIMIT,
+    "Response body exceeds the configured size limit",
+);
+
+/// Keep a local overflow distinct from a retryable HTTP status across Pingora hooks.
+#[cfg(feature = "pingora")]
+pub(super) const PINGORA_RESPONSE_SIZE_LIMIT: pingora_core::ErrorType =
+    pingora_core::ErrorType::CustomCode(RESPONSE_SIZE_LIMIT.1, RESPONSE_SIZE_LIMIT.0);
+
+// -----------------------------------------------------------------------------
+// Response Body
+// -----------------------------------------------------------------------------
+
+/// Read the upstream transfer length before filters can rewrite framing.
+///
+/// [RFC 9112 §6.3] gives Transfer-Encoding precedence over Content-Length.
+/// For an ambiguous or absent length, rely on the incremental byte count.
+///
+/// [RFC 9112 §6.3]: https://datatracker.ietf.org/doc/html/rfc9112#section-6.3
+pub(super) fn declared_response_length(headers: &http::HeaderMap) -> Option<u64> {
+    if headers.contains_key(http::header::TRANSFER_ENCODING) {
+        return None;
+    }
+    let mut length = None;
+    for field in headers.get_all(http::header::CONTENT_LENGTH) {
+        for token in field.to_str().ok()?.split(',') {
+            let digits = token.trim_ascii();
+            if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            let value = digits.parse::<u64>().ok()?;
+            if length.replace(value).is_some_and(|previous| previous != value) {
+                return None;
+            }
+        }
+    }
+    length
+}
+
+/// Counts captured when a terminal stream crosses the effective body limit.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TerminalOverflow {
+    /// Raw bytes received through the first over-limit chunk.
+    pub(super) actual: u64,
+    /// Maximum bytes the pipeline allowed.
+    pub(super) limit: usize,
+}
+
+/// Why response body processing stopped.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum ResponseBodyError {
+    /// A response hook failed or rejected delivery.
+    #[error("{0}")]
+    Filter(String),
+
+    /// The local transfer or buffering limit was exceeded.
+    #[error("response body exceeds configured size limit")]
+    SizeLimit,
+}
+
+impl ResponseBodyError {
+    /// The bounded cause recorded if the response can only be aborted.
+    pub(super) fn error_type(&self) -> &'static str {
+        match self {
+            Self::Filter(_) => super::metrics::ERROR_TYPE_INTERNAL,
+            Self::SizeLimit => super::metrics::ERROR_TYPE_RESPONSE_SIZE_LIMIT,
+        }
+    }
+
+    /// Preserve the cause across the proxy error boundary.
+    #[cfg(feature = "pingora")]
+    pub(super) fn into_pingora(self) -> Box<pingora_core::Error> {
+        match self {
+            Self::Filter(reason) => pingora_core::Error::explain(pingora_core::ErrorType::InternalError, reason),
+            Self::SizeLimit => pingora_core::Error::new_in(PINGORA_RESPONSE_SIZE_LIMIT),
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Request Body
+// -----------------------------------------------------------------------------
 
 /// The stage that refused a request body.
 #[derive(Clone, Copy, Debug)]
@@ -99,6 +189,25 @@ fn input_body_limit(pipeline: &FilterPipeline, mode: BodyMode) -> Option<usize> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_length_requires_consistent_decimal_counts() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let mut headers = http::HeaderMap::new();
+        assert_eq!(declared_response_length(&headers), None);
+        for invalid in ["", "+11", "11,", "11, 12", "-1", "18446744073709551616"] {
+            headers.insert(http::header::CONTENT_LENGTH, invalid.parse()?);
+            assert_eq!(declared_response_length(&headers), None, "{invalid:?}");
+        }
+        headers.insert(http::header::CONTENT_LENGTH, "11, 011".parse()?);
+        headers.append(http::header::CONTENT_LENGTH, "11".parse()?);
+        assert_eq!(declared_response_length(&headers), Some(11));
+        headers.insert(http::header::TRANSFER_ENCODING, "chunked".parse()?);
+        assert_eq!(declared_response_length(&headers), None);
+        headers.remove(http::header::TRANSFER_ENCODING);
+        headers.append(http::header::CONTENT_LENGTH, "12".parse()?);
+        assert_eq!(declared_response_length(&headers), None);
+        Ok(())
+    }
 
     #[test]
     fn declared_length_checks_the_exact_boundary() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {

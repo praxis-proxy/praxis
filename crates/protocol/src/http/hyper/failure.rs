@@ -23,9 +23,12 @@ use praxis_core::{
     egress::{EgressError, UpstreamPeerError},
 };
 
-use crate::http::pingora::{
-    handler::{fail_to_proxy::ProxyError as ClassifiedError, health_util::ErrorOrigin, retry::RetryOutcome},
-    metrics,
+use crate::http::{
+    body_limit::ResponseBodyError,
+    pingora::{
+        handler::{fail_to_proxy::ProxyError as ClassifiedError, health_util::ErrorOrigin, retry::RetryOutcome},
+        metrics,
+    },
 };
 
 // -----------------------------------------------------------------------------
@@ -111,6 +114,7 @@ impl Failure {
     pub(super) fn origin(&self) -> ErrorOrigin {
         match self.source() {
             FailureSource::Downstream => ErrorOrigin::Downstream,
+            FailureSource::Local => ErrorOrigin::Local,
             FailureSource::Internal | FailureSource::Upstream => ErrorOrigin::Other,
         }
     }
@@ -165,6 +169,15 @@ impl Failure {
             FailureKind::WriteTimeout,
             format!("upstream write timeout ({} ms) expired", limit.as_millis()),
         )
+    }
+}
+
+impl From<ResponseBodyError> for Failure {
+    fn from(error: ResponseBodyError) -> Self {
+        match error {
+            ResponseBodyError::Filter(reason) => Self::internal(reason),
+            ResponseBodyError::SizeLimit => Self::new(FailureKind::ResponseSizeLimit, error.to_string()),
+        }
     }
 }
 
@@ -223,6 +236,9 @@ pub(super) enum FailureKind {
     /// Reading from the upstream timed out.
     ReadTimeout,
 
+    /// A configured transfer or buffering limit stopped the response.
+    ResponseSizeLimit,
+
     /// A status the proxy answers with, chosen by the response phase.
     Status(u16),
 
@@ -245,6 +261,7 @@ impl FailureKind {
             Self::ConnectRefused | Self::ConnectError | Self::ConnectNoRoute => {
                 metrics::ERROR_TYPE_UPSTREAM_UNAVAILABLE
             },
+            Self::ResponseSizeLimit => metrics::ERROR_TYPE_RESPONSE_SIZE_LIMIT,
             Self::Internal => metrics::ERROR_TYPE_INTERNAL,
             Self::ConnectionClosed
             | Self::Http2
@@ -277,7 +294,8 @@ impl FailureKind {
             | Self::Http2
             | Self::Internal
             | Self::InvalidCert
-            | Self::InvalidResponse => RetryOutcome::Other,
+            | Self::InvalidResponse
+            | Self::ResponseSizeLimit => RetryOutcome::Other,
         }
     }
 
@@ -285,6 +303,7 @@ impl FailureKind {
     fn source(self) -> FailureSource {
         match self {
             Self::BadRequest | Self::DownstreamClosed | Self::DownstreamTimeout => FailureSource::Downstream,
+            Self::ResponseSizeLimit => FailureSource::Local,
             Self::Internal | Self::Status(_) => FailureSource::Internal,
             Self::ConnectRefused
             | Self::ConnectError
@@ -316,6 +335,7 @@ impl FailureKind {
             Self::WriteError => "write_error",
             Self::WriteTimeout => "write_timeout",
             Self::Http2 => "http2_error",
+            Self::ResponseSizeLimit => metrics::ERROR_TYPE_RESPONSE_SIZE_LIMIT,
             Self::Status(status) => return status.to_string(),
             Self::BadRequest
             | Self::ConnectError
@@ -342,6 +362,7 @@ impl FailureKind {
             Self::WriteError => (502, "upstream_write_error", "Upstream write error"),
             Self::ConnectionClosed => (502, "upstream_connection_closed", "Upstream connection closed"),
             Self::Http2 => (502, "upstream_h2_error", "Upstream HTTP/2 error"),
+            Self::ResponseSizeLimit => crate::http::body_limit::RESPONSE_SIZE_LIMIT,
             Self::Internal => (500, "internal_proxy_error", "Internal proxy error"),
             Self::InvalidResponse => (502, "upstream_error", "Upstream error"),
             Self::Status(status) => (
@@ -364,6 +385,9 @@ pub(super) enum FailureSource {
 
     /// The proxy itself.
     Internal,
+
+    /// A configured proxy limit.
+    Local,
 
     /// The upstream.
     Upstream,

@@ -845,8 +845,9 @@ fn upstream_failure(miss: Option<SubRequestError>) -> Box<pingora_core::Error> {
         Some(SubRequestError::Io(message)) if io_is_timeout(&message) => {
             pingora_core::Error::new_up(ErrorType::ReadTimedout)
         },
-        Some(SubRequestError::Io(_) | SubRequestError::ResponseTooLarge { .. }) => {
-            pingora_core::Error::new_up(ErrorType::ReadError)
+        Some(SubRequestError::Io(_)) => pingora_core::Error::new_up(ErrorType::ReadError),
+        Some(SubRequestError::ResponseTooLarge { .. }) => {
+            crate::http::body_limit::ResponseBodyError::SizeLimit.into_pingora()
         },
         Some(SubRequestError::CircuitOpen { .. } | SubRequestError::AdmissionTimeout { .. }) => {
             pingora_core::Error::new_up(ErrorType::ConnectError)
@@ -1002,6 +1003,19 @@ mod tests {
             actual: 20,
             limit: 10
         }));
+    }
+
+    #[test]
+    fn response_size_limit_stops_a_hedged_exchange_without_a_transport_fault() {
+        let (attempt, fault, miss) = missed_exchange(SubRequestError::ResponseTooLarge { actual: 11, limit: 10 });
+        let error = upstream_failure(miss);
+        assert!(attempt.halt, "a larger buffer requires a policy change");
+        assert!(!fault, "the local cap says nothing about the upstream");
+        assert_eq!(
+            error.etype(),
+            &pingora_core::ErrorType::CustomCode("response_size_limit", 502)
+        );
+        assert!(!error.retry());
     }
 
     #[test]

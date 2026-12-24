@@ -125,6 +125,9 @@ pub(crate) const ERROR_TYPE_UPSTREAM_PROTOCOL: &str = "upstream_protocol";
 /// Error type: the downstream client connection failed.
 pub(crate) const ERROR_TYPE_DOWNSTREAM: &str = "downstream";
 
+/// A configured response transfer or buffering limit stopped delivery.
+pub(crate) const ERROR_TYPE_RESPONSE_SIZE_LIMIT: &str = "response_size_limit";
+
 /// Error type: an internal proxy fault.
 pub(crate) const ERROR_TYPE_INTERNAL: &str = "internal";
 
@@ -807,6 +810,9 @@ pub(crate) fn record_error(error_type: &'static str) {
 pub(crate) fn error_type_for(etype: &::pingora_core::ErrorType, source: &::pingora_core::ErrorSource) -> &'static str {
     use ::pingora_core::ErrorSource::{Downstream, Internal, Unset};
 
+    if *etype == crate::http::body_limit::PINGORA_RESPONSE_SIZE_LIMIT {
+        return ERROR_TYPE_RESPONSE_SIZE_LIMIT;
+    }
     if matches!(source, Downstream) {
         return ERROR_TYPE_DOWNSTREAM;
     }
@@ -1552,6 +1558,7 @@ mod tests {
             ERROR_TYPE_TIMEOUT,
             ERROR_TYPE_UPSTREAM_UNAVAILABLE,
             ERROR_TYPE_UPSTREAM_PROTOCOL,
+            ERROR_TYPE_RESPONSE_SIZE_LIMIT,
             ERROR_TYPE_DOWNSTREAM,
             ERROR_TYPE_INTERNAL,
         ] {

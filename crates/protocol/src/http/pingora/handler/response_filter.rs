@@ -12,7 +12,7 @@
 #[cfg(feature = "pingora")]
 use std::{collections::hash_map::DefaultHasher, hash::Hasher as _};
 
-use praxis_filter::{FilterAction, FilterError, FilterPipeline};
+use praxis_filter::{BodyMode, FilterAction, FilterError, FilterPipeline};
 #[cfg(feature = "pingora")]
 use tracing::{error, warn};
 
@@ -23,6 +23,7 @@ use super::{
     hop_by_hop::{self, RemoveHeader as _},
     retry_util::maybe_retry_response,
 };
+use crate::http::body_limit::ResponseBodyError;
 
 // -----------------------------------------------------------------------------
 // Response Filters
@@ -84,6 +85,9 @@ pub(super) async fn execute(
             reason,
         ));
     }
+    let length = is_final
+        .then(|| crate::http::body_limit::declared_response_length(&upstream_response.headers))
+        .flatten();
     super::upstream_response::strip_hop_by_hop_response(upstream_response, is_upgrade_response);
     upstream_response.strip_reserved_internal();
     let mut resp = response_header_from_pingora(upstream_response);
@@ -183,6 +187,7 @@ pub(super) async fn execute(
             ));
         }
     }
+    check_response_length(pipeline, ctx, resp.status, length).map_err(ResponseBodyError::into_pingora)?;
     let rewritten_is_bodyless = ctx
         .request_snapshot
         .as_ref()
@@ -231,6 +236,35 @@ pub(super) async fn execute(
         });
     }
     handle_response_result(result, upstream_response, resp, headers_modified, is_bodyless, ctx)
+}
+
+/// Check the original length against the transfer limit selected by response
+/// hooks. A buffering limit applies only until the filter releases its buffer.
+pub(in crate::http) fn check_response_length(
+    pipeline: &FilterPipeline,
+    ctx: &PingoraRequestCtx,
+    status: http::StatusCode,
+    length: Option<u64>,
+) -> Result<(), ResponseBodyError> {
+    let limit = if let BodyMode::SizeLimit { max_bytes } = ctx.response_body_mode {
+        Some(max_bytes)
+    } else {
+        pipeline.response_body_ceiling()
+    };
+    if let Some((size, cap)) = length.zip(limit)
+        && size > u64::try_from(cap).unwrap_or(u64::MAX)
+        && let Some(request) = &ctx.request_snapshot
+        && let Some(source) = ctx
+            .upstream_response_status
+            .and_then(|code| http::StatusCode::from_u16(code).ok())
+        && [source, status].into_iter().all(|code| {
+            !praxis_filter::bodyless_response(code, &request.method)
+                && !successful_connect_tunnel(&request.method, code)
+        })
+    {
+        return Err(ResponseBodyError::SizeLimit);
+    }
+    Ok(())
 }
 
 /// A successful CONNECT switches to tunnel bytes instead of a response body.
@@ -569,6 +603,51 @@ mod tests {
     use praxis_filter::{FilterRegistry, Request};
 
     use super::*;
+
+    #[test]
+    fn declared_overflow_applies_the_response_transfer_limit_after_filters() {
+        let mut pipeline = make_pipeline();
+        pipeline.apply_body_limits(None, Some(10), false).unwrap();
+        let mut ctx = make_ctx();
+        ctx.upstream_response_status = Some(200);
+        for (mode, limit) in [
+            (BodyMode::Stream, 10),
+            (BodyMode::StreamBuffer { max_bytes: Some(3) }, 10),
+            (BodyMode::SizeLimit { max_bytes: 5 }, 5),
+        ] {
+            ctx.response_body_mode = mode;
+            let check = |length| check_response_length(&pipeline, &ctx, http::StatusCode::OK, length);
+            assert!(check(None).is_ok(), "unknown lengths use the byte counter");
+            assert!(check(Some(limit)).is_ok(), "an exact fit must pass in {mode:?}");
+            assert!(
+                matches!(check(Some(limit.saturating_add(1))), Err(ResponseBodyError::SizeLimit)),
+                "the first excess byte must fail in {mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn representation_metadata_and_tunnel_lengths_are_not_transfer_sizes() {
+        use http::{Method, StatusCode};
+        let pipeline = make_pipeline();
+        let mut ctx = make_ctx();
+        ctx.response_body_mode = BodyMode::SizeLimit { max_bytes: 1 };
+        for (method, source, target) in [
+            (Method::HEAD, 200, StatusCode::OK),
+            (Method::GET, 304, StatusCode::OK),
+            (Method::GET, 200, StatusCode::NOT_MODIFIED),
+            (Method::GET, 204, StatusCode::NO_CONTENT),
+            (Method::CONNECT, 200, StatusCode::BAD_GATEWAY),
+            (Method::CONNECT, 502, StatusCode::OK),
+        ] {
+            ctx.request_snapshot.as_mut().unwrap().method = method;
+            ctx.upstream_response_status = Some(source);
+            assert!(
+                check_response_length(&pipeline, &ctx, target, Some(2)).is_ok(),
+                "no body transfer for {source} rewritten to {target}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn no_content_response_phase_removes_framing_and_reports_modified_headers() {
