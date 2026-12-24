@@ -105,6 +105,8 @@ mod pipelines_admin;
 mod policy_boundary;
 #[cfg(feature = "policy-engine")]
 mod policy_limit_headers;
+#[cfg(feature = "policy-engine")]
+mod policy_llm_denial_status;
 #[cfg(feature = "policy-builtins")]
 mod policy_response_hook;
 mod process_logging;
