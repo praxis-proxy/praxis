@@ -12,7 +12,7 @@ use std::{
     collections::hash_map::DefaultHasher,
     hash::Hasher as _,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
 
@@ -25,7 +25,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     composition::PipelineComposition,
-    reload::{ReloadTarget, WatcherReloadTarget, reload_pipelines},
+    reload::{ReloadError, ReloadTarget, WatcherReloadTarget, reload_pipelines},
     server::HealthTaskLifecycle,
 };
 
@@ -80,18 +80,14 @@ pub(crate) struct WatcherParams {
     /// Revocable live pipeline access; stalled downstream builders do not own live state.
     pub(crate) pipelines: Arc<WatcherReloadTarget>,
 
-    /// Documents the configured filters read, beyond the main config.
+    /// Documents the live configuration reads beyond the main config:
+    /// filter documents plus service `referenced_files`, watched and hashed
+    /// alongside it, so editing any of them triggers a reload.
     ///
-    /// These are watched and hashed alongside it, so editing one triggers a
-    /// reload. Collected once at startup and not updated afterward.
-    ///
-    /// The set only changes when the main config does, and that edit reloads on
-    /// its own because the main config passes the hash gate. What the reload does
-    /// not do is start watching the result: a document a filter points to only
-    /// after a reload is neither in this vec nor in the watched directories, so
-    /// later edits to it go unnoticed until the proxy restarts. Refreshing the
-    /// set means re-registering watch directories mid-loop and updating the
-    /// event filter, which belongs in its own change.
+    /// This is the startup set. After each successful reload the event loop
+    /// replaces it with the reload's updated list and refreshes the event
+    /// filter and directory subscriptions to match, so a document only the
+    /// new config references is watched from that reload on.
     pub(crate) referenced_files: Vec<PathBuf>,
 
     /// Listener metadata for admin `/api/pipelines`, swapped on reload.
@@ -156,13 +152,17 @@ pub(crate) fn spawn_config_watcher(params: WatcherParams) -> std::thread::JoinHa
 
 /// Core watch loop: set up the notify watcher, debounce events,
 /// and trigger reloads.
-async fn watch_loop(params: WatcherParams) {
+async fn watch_loop(mut params: WatcherParams) {
     let (tx, mut rx) = mpsc::channel::<()>(16);
 
-    let watch_dirs = watch_dirs_for(&params.config_path, &params.referenced_files);
+    // The watch set only grows through reloads, so seed it with everything
+    // the startup config references: filter documents and service files.
+    let referenced_files = std::mem::take(&mut params.referenced_files);
+    let watch_dirs = watch_dirs_for(&params.config_path, &referenced_files);
+    let filter = Arc::new(RwLock::new(PathFilter::new(&params.config_path, &referenced_files)));
 
-    let _watcher = match setup_watcher(tx, &watch_dirs, &params.config_path, &params.referenced_files) {
-        Ok(w) => w,
+    let watcher = match setup_watcher(tx, &watch_dirs, &params.config_path, &filter) {
+        Ok(watcher) => watcher,
         Err(err) => {
             error!(error = %err, "failed to start config file watcher");
             return;
@@ -171,11 +171,65 @@ async fn watch_loop(params: WatcherParams) {
 
     info!(
         path = %params.config_path.display(),
-        referenced_documents = params.referenced_files.len(),
+        referenced_documents = referenced_files.len(),
         watched_directories = watch_dirs.len(),
         "config file watcher started",
     );
-    Box::pin(run_event_loop(&mut rx, params)).await;
+    let mut subscriptions = WatchSubscriptions {
+        watcher,
+        filter,
+        watched_dirs: watch_dirs,
+        referenced_files,
+    };
+    Box::pin(run_event_loop(&mut rx, params, &mut subscriptions)).await;
+}
+
+/// Watch state the event loop mutates after each successful reload.
+///
+/// The filter is shared with the notify callback through the lock so events
+/// arriving while a reload is in flight are judged against the live
+/// document set, and the watcher gains directories for documents only the
+/// new config references.
+struct WatchSubscriptions {
+    /// The notify watcher, extended with new directories after reloads.
+    watcher: RecommendedWatcher,
+    /// Event filter shared with the notify callback, swapped after reloads.
+    filter: Arc<RwLock<PathFilter>>,
+    /// Directories already registered with the watcher.
+    watched_dirs: Vec<PathBuf>,
+    /// Documents the live config references: filter documents plus service
+    /// `referenced_files`, updated after each successful reload.
+    referenced_files: Vec<PathBuf>,
+}
+
+impl WatchSubscriptions {
+    /// Point the filter and watcher at the post-reload document set.
+    ///
+    /// Directories are only ever added: a document removed from the config
+    /// keeps its directory watched (harmless, and a retained listener may
+    /// still read it), while a newly referenced document's directory gains
+    /// a watch so its next edit triggers a reload.
+    fn refresh(&mut self, config_path: &std::path::Path) {
+        // Build the replacement outside the write guard: `PathFilter::new`
+        // touches the filesystem (symlink metadata, canonicalize), and the
+        // notify callback should only ever wait on the read side for the
+        // instant of the swap, not for filesystem probes.
+        let next_filter = PathFilter::new(config_path, &self.referenced_files);
+        *self.filter.write().unwrap_or_else(std::sync::PoisonError::into_inner) = next_filter;
+        for dir in watch_dirs_for(config_path, &self.referenced_files) {
+            if self.watched_dirs.contains(&dir) {
+                continue;
+            }
+            match self.watcher.watch(&dir, RecursiveMode::NonRecursive) {
+                Ok(()) => self.watched_dirs.push(dir),
+                Err(err) => warn!(
+                    dir = %dir.display(),
+                    error = %err,
+                    "failed to watch a directory added by reload; edits there will not trigger reload"
+                ),
+            }
+        }
+    }
 }
 
 /// How long remains before another reload attempt is allowed.
@@ -213,9 +267,27 @@ async fn sleep_or_pending(delay: Option<Duration>) {
     }
 }
 
+/// Result of one reload attempt, folded into the backoff state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReloadOutcome {
+    /// The reload succeeded, or the content was already current: the
+    /// pending edit, if any, is resolved.
+    Applied,
+    /// The reload failed for a reason that may resolve on its own — an
+    /// `OverlapLimit` while a retiring instance drains, a `StartupFailed`
+    /// blip, a file read race. The edit stays pending and the backoff
+    /// timer retries it.
+    TransientFailure,
+    /// The reload was rejected for a reason retrying the same bytes cannot
+    /// fix: a restart-required topology or service transition. The rejected
+    /// content is recorded as the seen baseline, so the watcher waits for
+    /// the next watched-file edit instead of retrying under backoff.
+    RestartRequired,
+}
+
 /// Process filesystem events until shutdown is requested.
 #[expect(clippy::too_many_lines, reason = "startup pre-check and reload orchestration")]
-async fn run_event_loop(rx: &mut mpsc::Receiver<()>, params: WatcherParams) {
+async fn run_event_loop(rx: &mut mpsc::Receiver<()>, params: WatcherParams, subscriptions: &mut WatchSubscriptions) {
     // Move the initial config into the working copy: it has no other
     // reader, and cloning it would pin a second full config tree in
     // memory for the watcher's (i.e. the process's) lifetime.
@@ -225,9 +297,9 @@ async fn run_event_loop(rx: &mut mpsc::Receiver<()>, params: WatcherParams) {
     let mut last_failure: Option<Instant> = None;
 
     // Check for changes that may have occurred between config load and watcher startup
-    let precheck_ok = handle_reload(
+    let precheck = handle_reload(
         &params.config_path,
-        &params.referenced_files,
+        &mut subscriptions.referenced_files,
         &mut current_config,
         &mut content_hash,
         &params.registry,
@@ -247,12 +319,18 @@ async fn run_event_loop(rx: &mut mpsc::Receiver<()>, params: WatcherParams) {
         &params.shutdown,
     )
     .await;
+    // The pre-check may have applied an edit made after load, so its
+    // document set already needs a refresh; a transiently failed
+    // pre-check arms the same retry path below.
+    if matches!(precheck, ReloadOutcome::Applied) {
+        subscriptions.refresh(&params.config_path);
+    }
     // A change seen while backing off is remembered rather than dropped,
     // and retried when the window expires. The filesystem will not
     // re-notify us about an edit we already consumed. A failed startup
     // pre-check arms the same retry path: the triggering edit happened
     // before the watch existed, so no new event will ever re-deliver it.
-    let mut reload_pending = arm_startup_retry(precheck_ok, &mut consecutive_failures, &mut last_failure);
+    let mut reload_pending = arm_startup_retry(precheck, &mut consecutive_failures, &mut last_failure);
 
     loop {
         let retry_in = if reload_pending {
@@ -280,9 +358,9 @@ async fn run_event_loop(rx: &mut mpsc::Receiver<()>, params: WatcherParams) {
             continue;
         }
 
-        let ok = handle_reload(
+        let outcome = handle_reload(
             &params.config_path,
-            &params.referenced_files,
+            &mut subscriptions.referenced_files,
             &mut current_config,
             &mut content_hash,
             &params.registry,
@@ -302,42 +380,73 @@ async fn run_event_loop(rx: &mut mpsc::Receiver<()>, params: WatcherParams) {
             &params.shutdown,
         )
         .await;
-        update_reload_backoff(ok, &mut consecutive_failures, &mut last_failure);
-        // Cleared on success; a failed attempt stays pending so the timer
-        // arm retries it once the (now longer) backoff window elapses.
-        reload_pending = !ok;
+        // A successful reload may have added services or filters pointing
+        // at documents in directories the watcher never watched.
+        if matches!(outcome, ReloadOutcome::Applied) {
+            subscriptions.refresh(&params.config_path);
+        }
+        let resolved = update_reload_backoff(outcome, &mut consecutive_failures, &mut last_failure);
+        // Cleared when resolved; a transient failure stays pending so the
+        // timer arm retries it once the (now longer) backoff window
+        // elapses.
+        reload_pending = !resolved;
     }
 }
 
 /// Convert the startup pre-check result into initial retry state.
 ///
-/// A failed pre-check must leave a reload pending with backoff armed:
-/// the edit that triggered it happened before the watch existed, so no
-/// filesystem event will ever re-deliver it and only the deferred-retry
-/// timer can recover the operator's change.
-fn arm_startup_retry(precheck_ok: bool, consecutive_failures: &mut u32, last_failure: &mut Option<Instant>) -> bool {
-    update_reload_backoff(precheck_ok, consecutive_failures, last_failure);
-    !precheck_ok
+/// A transiently failed pre-check must leave a reload pending with backoff
+/// armed: the edit that triggered it happened before the watch existed, so
+/// no filesystem event will ever re-deliver it and only the deferred-retry
+/// timer can recover the operator's change. A restart-required rejection,
+/// like one in the loop, records its content as seen and waits.
+fn arm_startup_retry(
+    precheck: ReloadOutcome,
+    consecutive_failures: &mut u32,
+    last_failure: &mut Option<Instant>,
+) -> bool {
+    !update_reload_backoff(precheck, consecutive_failures, last_failure)
 }
 
-/// Reset or advance consecutive-failure backoff state after a reload attempt.
-fn update_reload_backoff(ok: bool, consecutive_failures: &mut u32, last_failure: &mut Option<Instant>) {
-    if ok {
-        *consecutive_failures = 0;
-        *last_failure = None;
-    } else {
-        *consecutive_failures = consecutive_failures.saturating_add(1);
-        *last_failure = Some(Instant::now());
+/// Fold a reload outcome into the backoff state.
+///
+/// Returns whether the outcome resolves the pending edit: `Applied` clears
+/// it, `RestartRequired` clears it (the rejected content is now the seen
+/// baseline, so only a watched-file edit can reopen the gate), and
+/// `TransientFailure` keeps it pending for the backoff timer.
+fn update_reload_backoff(
+    outcome: ReloadOutcome,
+    consecutive_failures: &mut u32,
+    last_failure: &mut Option<Instant>,
+) -> bool {
+    match outcome {
+        ReloadOutcome::Applied | ReloadOutcome::RestartRequired => {
+            *consecutive_failures = 0;
+            *last_failure = None;
+            true
+        },
+        ReloadOutcome::TransientFailure => {
+            *consecutive_failures = consecutive_failures.saturating_add(1);
+            *last_failure = Some(Instant::now());
+            false
+        },
     }
 }
 
 /// Read the config file and reload pipelines if content has changed.
 ///
-/// Returns `true` when the reload succeeds or when content is unchanged
-/// (no-op). Returns `false` on any error (read, parse, pipeline build).
-/// `service_registry` provisions the next service generation;
+/// Returns how the attempt ended: [`ReloadOutcome::Applied`] on success or
+/// unchanged content, [`ReloadOutcome::TransientFailure`] for errors the
+/// backoff timer should retry, and [`ReloadOutcome::RestartRequired`] when
+/// the rejection can only be resolved by an operator edit or a process
+/// restart. `service_registry` provisions the next service generation;
 /// `watcher_shutdown` cancels an in-flight provisioning when the server
 /// exits.
+///
+/// On success, `referenced_files` is replaced with the reload's combined
+/// watch list (filter documents plus service `referenced_files`) and
+/// `content_hash` is re-baselined against it, so the new documents' current
+/// bytes count as seen.
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -345,7 +454,7 @@ fn update_reload_backoff(ok: bool, consecutive_failures: &mut u32, last_failure:
 )]
 async fn handle_reload(
     config_path: &std::path::Path,
-    referenced_files: &[PathBuf],
+    referenced_files: &mut Vec<PathBuf>,
     current_config: &mut Config,
     content_hash: &mut u64,
     registry: &FilterRegistry,
@@ -363,7 +472,7 @@ async fn handle_reload(
     job_handle: Option<&praxis_filter::jobs::JobHandle>,
     service_registry: &Arc<crate::reload::ServiceRegistrySlot>,
     watcher_shutdown: &CancellationToken,
-) -> bool {
+) -> ReloadOutcome {
     let content = match praxis_core::config::read_config_file(config_path) {
         Ok(contents) => contents,
         Err(err) => {
@@ -373,14 +482,14 @@ async fn handle_reload(
                 "failed to read config file for reload"
             );
             praxis_protocol::http::metrics::record_config_reload_failure();
-            return false;
+            return ReloadOutcome::TransientFailure;
         },
     };
 
     let new_hash = composite_hash(&content, referenced_files);
     if new_hash == *content_hash {
         tracing::debug!("config file content unchanged, skipping reload");
-        return true;
+        return ReloadOutcome::Applied;
     }
 
     // The hash is recorded only once the reload succeeds. Recording it up front
@@ -390,7 +499,9 @@ async fn handle_reload(
     // already-seen, so the unchanged-content check would skip every subsequent
     // attempt and the edit would never take effect. Leaving the old hash in
     // place lets the existing consecutive-failure backoff retry the same
-    // content until it succeeds.
+    // content until it succeeds. The one exception is a restart-required
+    // rejection, handled below: retrying identical bytes can never succeed, so
+    // the watcher records them as seen instead of looping.
 
     let new_config = match Config::from_yaml(&content) {
         Ok(config) => config,
@@ -401,7 +512,7 @@ async fn handle_reload(
                 "config reload failed: invalid config"
             );
             praxis_protocol::http::metrics::record_config_reload_failure();
-            return false;
+            return ReloadOutcome::TransientFailure;
         },
     };
 
@@ -426,16 +537,30 @@ async fn handle_reload(
     ))
     .await
     {
-        Ok(()) => {
+        Ok(updated_referenced_files) => {
             *current_config = new_config;
-            *content_hash = new_hash;
+            *referenced_files = updated_referenced_files;
+            *content_hash = composite_hash(&content, referenced_files);
             praxis_protocol::http::metrics::record_config_reload_success();
-            true
+            ReloadOutcome::Applied
         },
-        Err(err) => {
-            error!(error = %err, "config reload failed");
+        Err(ReloadError::RestartRequired(err)) => {
+            error!(
+                error = %err,
+                "config reload rejected: a process restart or config edit is required; \
+                 retrying will not help until a watched file changes"
+            );
             praxis_protocol::http::metrics::record_config_reload_failure();
-            false
+            // Record the rejected content as seen: no retry of the same
+            // bytes can succeed, so the watcher waits for the next edit
+            // instead of looping on the backoff timer.
+            *content_hash = new_hash;
+            ReloadOutcome::RestartRequired
+        },
+        Err(ReloadError::Transient(err)) => {
+            error!(error = %err, "config reload failed; the deferred retry will attempt it again");
+            praxis_protocol::http::metrics::record_config_reload_failure();
+            ReloadOutcome::TransientFailure
         },
     }
 }
@@ -446,12 +571,12 @@ async fn handle_reload(
 
 /// Path-based event filter for the config file watcher.
 ///
-/// When the config file is itself a symlink (a file symlink, or the
-/// Kubernetes `ConfigMap` `..data` layout), all directory events are
-/// accepted because symlink-target rotations produce events for
-/// intermediate paths (e.g. `..data`) that cannot be predicted at
-/// startup. The content-hash check in [`handle_reload`] prevents
-/// unnecessary pipeline rebuilds.
+/// When any watched path — the config file or a referenced document — is
+/// itself a symlink (a file symlink, or the Kubernetes `ConfigMap`/`Secret`
+/// `..data` layout), all directory events are accepted because
+/// symlink-target rotations produce events for intermediate paths (e.g.
+/// `..data`) that cannot be predicted at startup. The content-hash check in
+/// [`handle_reload`] prevents unnecessary pipeline rebuilds.
 ///
 /// Release-symlink layouts where a *directory* on the config path is
 /// swapped (e.g. `/srv/current -> releases/v2`) are not detected: the
@@ -466,7 +591,8 @@ struct PathFilter {
     /// Absolute lexical config path (unresolved `..` components
     /// preserved) for matching `inotify`-reported paths on Linux.
     absolute: PathBuf,
-    /// Accept all events without path filtering (symlinked configs).
+    /// Accept all events without path filtering (a symlinked config or
+    /// referenced document).
     accept_all: bool,
     /// Canonical config path for matching on platforms that report
     /// resolved paths.
@@ -484,7 +610,13 @@ struct PathFilter {
 impl PathFilter {
     /// Build a filter for the given config path.
     fn new(config_path: &std::path::Path, referenced: &[PathBuf]) -> Self {
-        let is_symlink = config_path.symlink_metadata().is_ok_and(|meta| meta.is_symlink());
+        // A symlink anywhere in the watch set — the config itself or a
+        // referenced document — switches the filter to accept-all:
+        // rotations of the symlink's target produce events for
+        // intermediate paths (`..data`) that no precomputed set can match.
+        let is_symlink = std::iter::once(config_path)
+            .chain(referenced.iter().map(PathBuf::as_path))
+            .any(|path| path.symlink_metadata().is_ok_and(|meta| meta.is_symlink()));
 
         let canonical = std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
 
@@ -537,26 +669,31 @@ impl PathFilter {
 /// on relevant filesystem events targeting the config file.
 ///
 /// Events for unrelated files in the same directory are ignored
-/// (unless the config path is a symlink — see [`PathFilter`]).
+/// (unless the config path is a symlink — see [`PathFilter`]). The
+/// filter is read through the shared lock, so events arriving after a
+/// reload that swapped in a new document set are judged against it.
 ///
 /// [`RecommendedWatcher`]: notify::RecommendedWatcher
 fn setup_watcher(
     tx: mpsc::Sender<()>,
     watch_dirs: &[PathBuf],
     config_path: &std::path::Path,
-    referenced: &[PathBuf],
+    filter: &Arc<RwLock<PathFilter>>,
 ) -> Result<RecommendedWatcher, notify::Error> {
-    let filter = PathFilter::new(config_path, referenced);
+    let event_filter = Arc::clone(filter);
     let mut watcher = notify::recommended_watcher(move |res: Result<notify::Event, notify::Error>| match res {
-        Ok(event) if should_trigger(&filter, &event) => {
-            if tx.try_send(()).is_err() {
+        Ok(event) => {
+            let triggers = {
+                let active = event_filter.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                should_trigger(&active, &event)
+            };
+            if triggers && tx.try_send(()).is_err() {
                 tracing::trace!("config watcher channel full, event coalesced by debounce");
             }
         },
         Err(err) => {
             tracing::warn!(error = %err, "config file watcher error");
         },
-        _ => {},
     })?;
 
     // A referenced document commonly lives outside the main config's directory,
@@ -644,6 +781,17 @@ fn backoff_duration(consecutive_failures: u32) -> Duration {
     Duration::from_secs(secs)
 }
 
+/// Combine filter-document and service `referenced_files` into one stable
+/// watch list: sorted and deduplicated, so a given configuration hashes
+/// identically at startup and after any reload.
+pub(crate) fn merged_referenced_files(filter_documents: Vec<PathBuf>, service_files: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut files = filter_documents;
+    files.extend(service_files);
+    files.sort();
+    files.dedup();
+    files
+}
+
 /// Hash of the main config plus every document it references, for change detection.
 ///
 /// Referenced documents have to be included, not just the main config. A filter
@@ -695,7 +843,7 @@ mod tests {
     #[expect(clippy::too_many_arguments, reason = "mirrors handle_reload")]
     fn handle_reload(
         config_path: &std::path::Path,
-        referenced_files: &[PathBuf],
+        referenced_files: &mut Vec<PathBuf>,
         current_config: &mut Config,
         content_hash: &mut u64,
         registry: &FilterRegistry,
@@ -711,7 +859,7 @@ mod tests {
         log_level: Option<&Arc<praxis_core::logging::LogLevelState>>,
         composition: &PipelineComposition,
         job_handle: Option<&praxis_filter::jobs::JobHandle>,
-    ) -> bool {
+    ) -> ReloadOutcome {
         let slot = fresh_service_slot();
         let token = CancellationToken::new();
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -772,7 +920,11 @@ mod tests {
         let missing = dir.path().join("missing").join("policy.yaml");
         let watch_dirs = vec![watch_dir_for_path(&config_path), watch_dir_for_path(&missing)];
         let (tx, _rx) = mpsc::channel(1);
-        let result = setup_watcher(tx, &watch_dirs, &config_path, std::slice::from_ref(&missing));
+        let filter = Arc::new(RwLock::new(PathFilter::new(
+            &config_path,
+            std::slice::from_ref(&missing),
+        )));
+        let result = setup_watcher(tx, &watch_dirs, &config_path, &filter);
         assert!(result.is_ok(), "a missing referenced dir must only warn");
     }
 
@@ -1098,11 +1250,12 @@ mod tests {
 
         let original_hash = composite_hash(VALID_YAML, &[]);
         let mut hash = original_hash;
+        let mut referenced_files = Vec::new();
 
         std::fs::write(&config_path, "this: is: not: valid: praxis: config\n").unwrap();
-        let ok = handle_reload(
+        let outcome = handle_reload(
             &config_path,
-            &[],
+            &mut referenced_files,
             &mut config,
             &mut hash,
             &registry,
@@ -1120,7 +1273,10 @@ mod tests {
             None,
         );
 
-        assert!(!ok, "an unparseable config must report failure");
+        assert!(
+            matches!(outcome, ReloadOutcome::TransientFailure),
+            "an unparseable config must report failure"
+        );
         assert_eq!(
             hash, original_hash,
             "a failed reload must leave the hash untouched, or the retry is skipped forever",
@@ -1129,7 +1285,7 @@ mod tests {
         std::fs::write(&config_path, VALID_YAML).unwrap();
         let recovered = handle_reload(
             &config_path,
-            &[],
+            &mut referenced_files,
             &mut config,
             &mut hash,
             &registry,
@@ -1146,7 +1302,10 @@ mod tests {
             &PipelineComposition::default(),
             None,
         );
-        assert!(recovered, "a subsequent valid config must reload");
+        assert!(
+            matches!(recovered, ReloadOutcome::Applied),
+            "a subsequent valid config must reload"
+        );
     }
 
     #[test]
@@ -1180,15 +1339,16 @@ mod tests {
         );
         let original_hash = composite_hash(VALID_YAML, &[]);
         let mut hash = original_hash;
+        let mut referenced_files = Vec::new();
 
         std::fs::write(
             &config_path,
             format!("{VALID_YAML}runtime:\n  log_overrides:\n    praxis_core: verbose\n"),
         )
         .unwrap();
-        let ok = handle_reload(
+        let outcome = handle_reload(
             &config_path,
-            &[],
+            &mut referenced_files,
             &mut config,
             &mut hash,
             &registry,
@@ -1206,7 +1366,10 @@ mod tests {
             None,
         );
 
-        assert!(!ok, "a config with an invalid log_overrides level must not reload");
+        assert!(
+            matches!(outcome, ReloadOutcome::TransientFailure),
+            "a config with an invalid log_overrides level must not reload"
+        );
         assert!(
             config.runtime.log_overrides.is_empty(),
             "a rejected reload must leave the running config untouched"
@@ -1224,9 +1387,12 @@ mod tests {
         std::fs::write(&config_path, VALID_YAML_CHANGED).unwrap();
 
         let baseline = composite_hash(&file.content, &[]);
-        let (ok, hash, swapped) = run_precheck(&config_path, config, baseline);
+        let (outcome, hash, swapped) = run_precheck(&config_path, config, baseline);
 
-        assert!(ok, "the edited config is valid and must reload");
+        assert!(
+            matches!(outcome, ReloadOutcome::Applied),
+            "the edited config is valid and must reload"
+        );
         assert!(swapped, "an edit made after load must be applied by the pre-check");
         assert_eq!(
             hash,
@@ -1244,9 +1410,12 @@ mod tests {
         let config = Config::from_config_file(&file).unwrap();
 
         let baseline = composite_hash(&file.content, &[]);
-        let (ok, hash, swapped) = run_precheck(&config_path, config, baseline);
+        let (outcome, hash, swapped) = run_precheck(&config_path, config, baseline);
 
-        assert!(ok, "unchanged content is not a failure");
+        assert!(
+            matches!(outcome, ReloadOutcome::Applied),
+            "unchanged content is not a failure"
+        );
         assert!(!swapped, "unchanged content must not rebuild pipelines");
         assert_eq!(hash, baseline, "the baseline must stay as loaded");
     }
@@ -1863,7 +2032,7 @@ mod tests {
     fn failed_startup_precheck_arms_deferred_retry() {
         let mut failures = 0;
         let mut last = None;
-        let pending = arm_startup_retry(false, &mut failures, &mut last);
+        let pending = arm_startup_retry(ReloadOutcome::TransientFailure, &mut failures, &mut last);
         assert!(pending, "a failed pre-check must leave a reload pending");
         assert_eq!(failures, 1, "a failed pre-check must arm backoff");
         assert!(last.is_some(), "a failed pre-check must record the failure time");
@@ -1873,10 +2042,20 @@ mod tests {
     fn clean_startup_precheck_leaves_nothing_pending() {
         let mut failures = 0;
         let mut last = None;
-        let pending = arm_startup_retry(true, &mut failures, &mut last);
+        let pending = arm_startup_retry(ReloadOutcome::Applied, &mut failures, &mut last);
         assert!(!pending, "a clean pre-check must not schedule a retry");
         assert_eq!(failures, 0, "a clean pre-check must not count as a failure");
         assert!(last.is_none(), "a clean pre-check must not record a failure time");
+    }
+
+    #[test]
+    fn restart_required_precheck_waits_for_the_next_edit() {
+        let mut failures = 0;
+        let mut last = None;
+        let pending = arm_startup_retry(ReloadOutcome::RestartRequired, &mut failures, &mut last);
+        assert!(!pending, "a restart-required pre-check must not loop on backoff");
+        assert_eq!(failures, 0, "a restart-required rejection resets the failure count");
+        assert!(last.is_none(), "a restart-required rejection records no failure time");
     }
 
     #[test]
@@ -1951,6 +2130,780 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
+    // Service referenced_files and reload classification
+    // -------------------------------------------------------------------------
+
+    /// Shared observation and steering state for [`SecretServiceFactory`]
+    /// instances.
+    #[derive(Default)]
+    struct SecretServiceState {
+        /// `validate_config` invocations: one per reload attempt that
+        /// reached candidate resolution.
+        validate_calls: std::sync::atomic::AtomicUsize,
+        /// `create` invocations, in order.
+        creates: Mutex<Vec<String>>,
+        /// Payload drops, in order.
+        drops: Mutex<Vec<String>>,
+        /// While set, every stop hook parks until cleared, letting a test
+        /// control how long a retiring instance drains.
+        stop_parked: std::sync::atomic::AtomicBool,
+        /// Secret bytes loaded by the most recent `create`.
+        loaded_secret: Mutex<Option<Vec<u8>>>,
+    }
+
+    impl SecretServiceState {
+        /// The `create` labels recorded so far.
+        fn creates(&self) -> Vec<String> {
+            self.creates.lock().unwrap().clone()
+        }
+
+        /// The payload-drop labels recorded so far.
+        fn drops(&self) -> Vec<String> {
+            self.drops.lock().unwrap().clone()
+        }
+
+        /// `validate_config` invocations so far.
+        fn validate_calls(&self) -> usize {
+            self.validate_calls.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        /// Park (`parked == true`) or release every stop hook.
+        fn park_stops(&self, parked: bool) {
+            self.stop_parked.store(parked, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Configuration of one `secret_service` instance.
+    #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+    struct SecretServiceConfig {
+        /// Label the instance records lifecycle events under.
+        label: String,
+        /// Secret file the instance loads at creation and declares for
+        /// watching.
+        #[serde(default)]
+        secret_path: Option<PathBuf>,
+        /// Config epoch; changing it restarts the instance.
+        #[serde(default)]
+        epoch: u32,
+    }
+
+    /// The `secret_service` payload; records its drop.
+    struct SecretService {
+        /// Label this instance reports.
+        label: String,
+        /// Recorder this instance reports into.
+        state: Arc<SecretServiceState>,
+    }
+
+    impl Drop for SecretService {
+        fn drop(&mut self) {
+            self.state.drops.lock().unwrap().push(self.label.clone());
+        }
+    }
+
+    /// A `ServiceFactory` declaring a secret file, whose lifecycle the test
+    /// observes through [`SecretServiceState`].
+    struct SecretServiceFactory {
+        /// Recorder every built instance reports into.
+        state: Arc<SecretServiceState>,
+    }
+
+    impl SecretServiceFactory {
+        /// A factory reporting into `state`.
+        fn new(state: &Arc<SecretServiceState>) -> Self {
+            Self {
+                state: Arc::clone(state),
+            }
+        }
+
+        /// Whether the secret file's current bytes differ from those the
+        /// live instance loaded.
+        fn secret_rotated(&self, cfg: &SecretServiceConfig) -> bool {
+            let Some(path) = &cfg.secret_path else {
+                return false;
+            };
+            let loaded = self.state.loaded_secret.lock().unwrap().clone();
+            matches!((loaded, std::fs::read(path)), (Some(loaded), Ok(current)) if loaded != current)
+        }
+    }
+
+    impl praxis_filter::ServiceFactory for SecretServiceFactory {
+        type Config = SecretServiceConfig;
+        type Service = SecretService;
+
+        fn create<'cfg>(
+            &'cfg self,
+            cfg: &'cfg SecretServiceConfig,
+            _build_ctx: &'cfg praxis_filter::ServiceCtx,
+        ) -> impl Future<Output = Result<praxis_filter::Service<SecretService>, praxis_filter::ServiceError>> + Send + 'cfg
+        {
+            let state = Arc::clone(&self.state);
+            let label = cfg.label.clone();
+            let secret = cfg.secret_path.as_ref().map(std::fs::read);
+            async move {
+                *state.loaded_secret.lock().unwrap() = secret.and_then(Result::ok);
+                state.creates.lock().unwrap().push(label.clone());
+                let stop_state = Arc::clone(&state);
+                Ok(
+                    praxis_filter::Service::new(Arc::new(SecretService { label, state })).on_stop(
+                        move |_payload, _stop_ctx| {
+                            Box::pin(async move {
+                                while stop_state.stop_parked.load(std::sync::atomic::Ordering::SeqCst) {
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
+                                Ok(())
+                            })
+                        },
+                    ),
+                )
+            }
+        }
+
+        fn validate_config(
+            &self,
+            _cfg: &SecretServiceConfig,
+            _deps: &mut praxis_filter::ServiceDeps<'_>,
+        ) -> Result<(), praxis_filter::ServiceError> {
+            self.state
+                .validate_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn redact_config(&self, cfg: &SecretServiceConfig) -> SecretServiceConfig {
+            cfg.clone()
+        }
+
+        fn referenced_files(&self, cfg: &SecretServiceConfig) -> Vec<PathBuf> {
+            cfg.secret_path.clone().into_iter().collect()
+        }
+
+        fn classify_change(&self, old: &SecretServiceConfig, new: &SecretServiceConfig) -> praxis_filter::ConfigChange {
+            if old != new || self.secret_rotated(new) {
+                return praxis_filter::ConfigChange::Restart;
+            }
+            praxis_filter::ConfigChange::Unchanged
+        }
+    }
+
+    /// A pipeline extension whose recorded reference leases `svc` at
+    /// activation; the extension itself does no per-request work.
+    struct ServiceLeaseExtension;
+
+    impl praxis_filter::PipelineExtension for ServiceLeaseExtension {
+        fn prepare(&self, _extensions: &mut praxis_filter::RequestExtensions) {}
+    }
+
+    /// Shared resources for a service-aware watcher test: one composition
+    /// whose pipelines lease `svc` whenever the config declares it, one
+    /// service-registry slot shared by startup and reloads, and the factory
+    /// state the test observes.
+    struct ServiceTestBed {
+        /// Shared filter registry.
+        registry: Arc<FilterRegistry>,
+        /// Composition carrying the `secret_service` factory and the
+        /// leasing extension.
+        composition: PipelineComposition,
+        /// The server's service-registry slot.
+        slot: Arc<crate::reload::ServiceRegistrySlot>,
+        /// KV stores for the startup build.
+        kv_stores: praxis_core::kv::KvStoreRegistry,
+        /// Session stores for the startup build.
+        session_stores: Arc<praxis_filter::SessionStoreRegistry>,
+        /// Slow-start registry for the startup build.
+        slow_start_registry: Arc<praxis_filter::SlowStartRegistry>,
+        /// Sub-request client for the startup build.
+        subrequest_client: praxis_core::subrequest::SubRequestClient,
+    }
+
+    impl ServiceTestBed {
+        /// A bed whose pipelines lease `svc` whenever the config declares it.
+        fn new(state: &Arc<SecretServiceState>) -> Self {
+            let composition = crate::composition::ServerComposition::standard()
+                .add_service_factory("secret_service", SecretServiceFactory::new(state))
+                .add_pipeline_extension_factory(|ctx| {
+                    if ctx.config().services.instances.contains_key("svc") {
+                        ctx.reference::<SecretService>("svc")?;
+                    }
+                    Ok(Box::new(ServiceLeaseExtension))
+                })
+                .into_parts()
+                .1;
+            let slot = Arc::new(crate::reload::ServiceRegistrySlot::new(
+                composition.shared_service_factories(),
+                2,
+            ));
+            Self {
+                registry: Arc::new(FilterRegistry::with_builtins()),
+                composition,
+                slot,
+                kv_stores: praxis_core::kv::KvStoreRegistry::new(),
+                session_stores: Arc::new(praxis_filter::SessionStoreRegistry::new()),
+                slow_start_registry: Arc::new(praxis_filter::SlowStartRegistry::new()),
+                subrequest_client: praxis_core::subrequest::SubRequestClient::new(crate::test_support::connector(8)),
+            }
+        }
+
+        /// Build the startup pipelines with a real serving service
+        /// generation, the way `build_server_state` does: resolve the
+        /// candidate, provision and prepare the first generation, activate
+        /// the pipelines against it, and commit.
+        fn startup_pipelines(&self, config: &Config) -> Arc<praxis_protocol::ListenerPipelines> {
+            let crate::pipelines::PipelineCandidate {
+                pipelines: prepared_pipelines,
+                validated,
+                usage,
+                ..
+            } = crate::pipelines::resolve_pipeline_candidate(
+                config,
+                &self.registry,
+                &self.kv_stores,
+                &self.session_stores,
+                &self.slow_start_registry,
+                &self.subrequest_client,
+                &self.composition,
+                None,
+            )
+            .unwrap();
+            let direct_refs: std::collections::BTreeSet<String> = usage.keys().cloned().collect();
+            let topological_refs = validated.topological_closure(&direct_refs);
+            let services = self.slot.ensure().unwrap();
+            let prepared = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    services.provision_startup(&validated, &topological_refs).await.unwrap();
+                    services
+                        .prepare(
+                            validated,
+                            &topological_refs,
+                            &std::collections::BTreeSet::new(),
+                            &CancellationToken::new(),
+                        )
+                        .await
+                        .unwrap()
+                });
+            let generation = Arc::clone(&prepared.candidate);
+            let activated =
+                crate::pipelines::activate_prepared(prepared_pipelines, config, &generation, |_| false).unwrap();
+            let pipelines = Arc::new(crate::pipelines::serving_pipelines(
+                config, activated, usage, generation,
+            ));
+            services.commit_and_retire(prepared);
+            pipelines
+        }
+
+        /// Watcher parameters over `config_path`, whose on-disk text is
+        /// `content`, with `referenced_files` as the startup watch list and
+        /// the given shutdown token.
+        #[expect(clippy::too_many_arguments, reason = "assembles the full WatcherParams")]
+        fn watcher_params(
+            &self,
+            config_path: PathBuf,
+            content: &str,
+            pipelines: Arc<praxis_protocol::ListenerPipelines>,
+            referenced_files: Vec<PathBuf>,
+            shutdown: CancellationToken,
+        ) -> WatcherParams {
+            let config = Config::from_yaml(content).unwrap();
+            WatcherParams {
+                config_path,
+                health_shutdown: Arc::new(Mutex::new(CancellationToken::new())),
+                health_lifecycle: None,
+                initial_content_hash: composite_hash(content, &referenced_files),
+                initial_config: config.clone(),
+                kv_stores: praxis_core::kv::KvStoreRegistry::new(),
+                session_stores: Arc::new(praxis_filter::SessionStoreRegistry::new()),
+                slow_start_registry: Arc::new(praxis_filter::SlowStartRegistry::new()),
+                pipelines: Arc::new(WatcherReloadTarget::new(pipelines)),
+                referenced_files,
+                listener_meta: praxis_protocol::http::health::new_listener_meta_store(
+                    praxis_protocol::http::health::listener_meta_from_config(&config),
+                ),
+                cluster_meta: praxis_protocol::http::health::new_cluster_meta_store(
+                    praxis_protocol::http::health::cluster_meta_from_config(&config),
+                ),
+                registry: Arc::clone(&self.registry),
+                shutdown,
+                service_registry: Arc::clone(&self.slot),
+                subrequest_client: praxis_core::subrequest::SubRequestClient::new(crate::test_support::connector(8)),
+                log_level: None,
+                pipeline_composition: self.composition.clone(),
+                job_handle: None,
+            }
+        }
+
+        /// Drive one [`super::handle_reload`] against the bed's persistent
+        /// service slot and startup resources.
+        #[expect(clippy::too_many_arguments, reason = "mirrors handle_reload")]
+        async fn reload_once(
+            &self,
+            config_path: &std::path::Path,
+            referenced_files: &mut Vec<PathBuf>,
+            current_config: &mut Config,
+            content_hash: &mut u64,
+            pipelines: &praxis_protocol::ListenerPipelines,
+            listener_meta: &praxis_protocol::http::health::ListenerMetaStore,
+            cluster_meta: &praxis_protocol::http::health::ClusterMetaStore,
+        ) -> ReloadOutcome {
+            super::handle_reload(
+                config_path,
+                referenced_files,
+                current_config,
+                content_hash,
+                &self.registry,
+                pipelines,
+                listener_meta,
+                cluster_meta,
+                &Arc::new(Mutex::new(CancellationToken::new())),
+                None,
+                &self.kv_stores,
+                &self.session_stores,
+                &self.slow_start_registry,
+                &self.subrequest_client,
+                None,
+                &self.composition,
+                None,
+                &self.slot,
+                &CancellationToken::new(),
+            )
+            .await
+        }
+    }
+
+    /// A `svc`-declaring config for watcher tests: one listener whose
+    /// extension leases the service, with the given status, epoch, and
+    /// `policy:` body.
+    fn svc_config_yaml(secret_path: Option<&std::path::Path>, status: u32, epoch: u32, policy_body: &str) -> String {
+        let secret = secret_path.map_or_else(String::new, |path| {
+            format!("      secret_path: \"{}\"\n", path.display())
+        });
+        format!(
+            r#"
+listeners:
+  - name: web
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+services:
+  instances:
+    svc:
+      type: secret_service
+      label: main
+{secret}      epoch: {epoch}
+      policy:
+{policy_body}
+filter_chains:
+  - name: main
+    filters:
+      - filter: static_response
+        status: {status}
+"#
+        )
+    }
+
+    #[test]
+    fn merged_referenced_files_sorts_and_dedupes() {
+        let merged = merged_referenced_files(
+            vec![PathBuf::from("/etc/praxis/b.yaml"), PathBuf::from("/etc/praxis/a.yaml")],
+            vec![PathBuf::from("/etc/praxis/a.yaml"), PathBuf::from("/var/secrets/token")],
+        );
+        assert_eq!(
+            merged,
+            vec![
+                PathBuf::from("/etc/praxis/a.yaml"),
+                PathBuf::from("/etc/praxis/b.yaml"),
+                PathBuf::from("/var/secrets/token"),
+            ],
+            "the combined watch list is stable: sorted and deduplicated"
+        );
+    }
+
+    /// Rotating a secret file a service declares must pass the composite
+    /// hash gate and restart the service while `praxis.yaml` is untouched.
+    #[test]
+    fn rotating_service_referenced_file_triggers_reload_without_config_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("praxis.yaml");
+        let secret = dir.path().join("token.txt");
+        std::fs::write(&secret, "v1").unwrap();
+
+        let state = Arc::new(SecretServiceState::default());
+        let bed = ServiceTestBed::new(&state);
+        let policy = "        max_overlapping_instances: 2";
+        let initial_yaml = svc_config_yaml(Some(&secret), 200, 0, policy);
+        std::fs::write(&config_path, &initial_yaml).unwrap();
+        let config = Config::from_yaml(&initial_yaml).unwrap();
+        let pipelines = bed.startup_pipelines(&config);
+        assert_eq!(state.creates(), ["main"], "startup provisions the declared service");
+
+        let listener_meta = praxis_protocol::http::health::new_listener_meta_store(
+            praxis_protocol::http::health::listener_meta_from_config(&config),
+        );
+        let cluster_meta = praxis_protocol::http::health::new_cluster_meta_store(
+            praxis_protocol::http::health::cluster_meta_from_config(&config),
+        );
+        let mut current = config;
+        let mut referenced_files = vec![secret.clone()];
+        let mut hash = composite_hash(&initial_yaml, &referenced_files);
+
+        // A config edit reloads; the unchanged service is reused.
+        let edited_yaml = svc_config_yaml(Some(&secret), 201, 0, policy);
+        std::fs::write(&config_path, &edited_yaml).unwrap();
+        let outcome = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(bed.reload_once(
+                &config_path,
+                &mut referenced_files,
+                &mut current,
+                &mut hash,
+                &pipelines,
+                &listener_meta,
+                &cluster_meta,
+            ));
+        assert!(matches!(outcome, ReloadOutcome::Applied), "the config edit must reload");
+        assert_eq!(state.creates().len(), 1, "an unchanged service config is reused");
+        assert!(
+            referenced_files.contains(&secret),
+            "the reload's watch list keeps the service file"
+        );
+
+        // Rotate the secret with an atomic rename (the Kubernetes symlink
+        // rotation pattern); praxis.yaml is untouched.
+        let rotated = dir.path().join("token.txt.tmp");
+        std::fs::write(&rotated, "v2").unwrap();
+        std::fs::rename(&rotated, &secret).unwrap();
+        assert_ne!(
+            composite_hash(&edited_yaml, &referenced_files),
+            hash,
+            "the rotated secret must change the composite hash"
+        );
+
+        let rotated_outcome = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(bed.reload_once(
+                &config_path,
+                &mut referenced_files,
+                &mut current,
+                &mut hash,
+                &pipelines,
+                &listener_meta,
+                &cluster_meta,
+            ));
+        assert!(
+            matches!(rotated_outcome, ReloadOutcome::Applied),
+            "the rotated secret must trigger a reload"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            edited_yaml,
+            "praxis.yaml stays byte-identical"
+        );
+        assert_eq!(
+            state.creates(),
+            ["main", "main"],
+            "the service restarts to reload its credential"
+        );
+        poll_until(Duration::from_secs(5), || !state.drops().is_empty());
+        assert_eq!(state.drops(), ["main"], "the retired instance's payload drops");
+    }
+
+    /// A Kubernetes-style `..data` symlink swap on a service credential
+    /// file must pass the event filter and restart the service, even though
+    /// `praxis.yaml` itself is a regular file.
+    #[test]
+    fn kubernetes_symlink_rotation_of_service_file_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("praxis.yaml");
+        let secrets = dir.path().join("secrets");
+        std::fs::create_dir(&secrets).unwrap();
+        // Kubernetes Secret layout: version directories hold the payloads,
+        // `..data` is a directory symlink atomically swapped between them,
+        // and the watched file reaches its payload through `..data`.
+        let v1 = secrets.join("..v1");
+        let v2 = secrets.join("..v2");
+        std::fs::create_dir(&v1).unwrap();
+        std::fs::create_dir(&v2).unwrap();
+        std::fs::write(v1.join("token.txt"), "v1").unwrap();
+        std::fs::write(v2.join("token.txt"), "v2").unwrap();
+        let data_link = secrets.join("..data");
+        std::os::unix::fs::symlink(&v1, &data_link).unwrap();
+        let secret = secrets.join("token.txt");
+        std::os::unix::fs::symlink(std::path::Path::new("..data").join("token.txt"), &secret).unwrap();
+
+        let state = Arc::new(SecretServiceState::default());
+        let bed = ServiceTestBed::new(&state);
+        let policy = "        max_overlapping_instances: 2";
+        let initial_yaml = svc_config_yaml(Some(&secret), 200, 0, policy);
+        std::fs::write(&config_path, &initial_yaml).unwrap();
+        assert!(
+            !config_path.symlink_metadata().unwrap().file_type().is_symlink(),
+            "the main config is a regular file; only the service file is a symlink"
+        );
+        let config = Config::from_yaml(&initial_yaml).unwrap();
+        let pipelines = bed.startup_pipelines(&config);
+        assert_eq!(state.creates(), ["main"], "startup provisions the declared service");
+
+        // The symlinked referenced document alone must open the filter's
+        // accept-all path, so the `..data` swap event passes the gate.
+        let filter = PathFilter::new(&config_path, std::slice::from_ref(&secret));
+        assert!(
+            should_trigger(&filter, &make_event(vec![secrets.join("..data")])),
+            "the ..data symlink swap must pass the event filter"
+        );
+
+        let listener_meta = praxis_protocol::http::health::new_listener_meta_store(
+            praxis_protocol::http::health::listener_meta_from_config(&config),
+        );
+        let cluster_meta = praxis_protocol::http::health::new_cluster_meta_store(
+            praxis_protocol::http::health::cluster_meta_from_config(&config),
+        );
+        let mut current = config;
+        let mut referenced_files = vec![secret.clone()];
+        let mut hash = composite_hash(&initial_yaml, &referenced_files);
+
+        // Rotate `..data` to `..v2` with a temporary symlink plus rename,
+        // the way kubelet does it.
+        let tmp_link = secrets.join("..data_tmp");
+        std::os::unix::fs::symlink(&v2, &tmp_link).unwrap();
+        std::fs::rename(&tmp_link, &data_link).unwrap();
+        assert_ne!(
+            composite_hash(&initial_yaml, &referenced_files),
+            hash,
+            "the symlink rotation must change the composite hash"
+        );
+
+        let outcome = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(bed.reload_once(
+                &config_path,
+                &mut referenced_files,
+                &mut current,
+                &mut hash,
+                &pipelines,
+                &listener_meta,
+                &cluster_meta,
+            ));
+        assert!(
+            matches!(outcome, ReloadOutcome::Applied),
+            "the symlink rotation must trigger a reload"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            initial_yaml,
+            "praxis.yaml stays byte-identical"
+        );
+        assert_eq!(
+            state.creates(),
+            ["main", "main"],
+            "the service restarts to reload its credential"
+        );
+    }
+
+    /// A service added by Reload 1 whose secret lives in a new directory
+    /// must have that directory watched, so editing the secret in Reload 2
+    /// triggers a reload.
+    #[test]
+    fn reload_adding_service_with_new_referenced_file_subscribes_new_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("praxis.yaml");
+        let secrets = dir.path().join("secrets");
+        std::fs::create_dir(&secrets).unwrap();
+        let secret = secrets.join("token.txt");
+        std::fs::write(&secret, "v1").unwrap();
+
+        let state = Arc::new(SecretServiceState::default());
+        let bed = ServiceTestBed::new(&state);
+        let base_yaml = r#"
+listeners:
+  - name: web
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: static_response
+        status: 200
+"#;
+        std::fs::write(&config_path, base_yaml).unwrap();
+        let config = Config::from_yaml(base_yaml).unwrap();
+        let pipelines = bed.startup_pipelines(&config);
+        assert!(state.creates().is_empty(), "a services-free config provisions nothing");
+
+        let shutdown = CancellationToken::new();
+        let params = bed.watcher_params(
+            config_path.clone(),
+            base_yaml,
+            Arc::clone(&pipelines),
+            Vec::new(),
+            shutdown.clone(),
+        );
+        let _handle = spawn_config_watcher(params);
+
+        std::thread::sleep(Duration::from_millis(WATCHER_STARTUP_MS));
+
+        // Reload 1 adds a service whose secret lives in a directory the
+        // watcher has never watched.
+        let with_service = svc_config_yaml(Some(&secret), 200, 0, "        max_overlapping_instances: 2");
+        std::fs::write(&config_path, &with_service).unwrap();
+        poll_until(Duration::from_secs(5), || state.creates().len() == 1);
+        assert_eq!(state.creates(), ["main"], "the service added by reload is provisioned");
+
+        // Reload 2 edits only the secret; the new directory must be watched.
+        let rotated = secrets.join("token.txt.tmp");
+        std::fs::write(&rotated, "v2").unwrap();
+        std::fs::rename(&rotated, &secret).unwrap();
+        poll_until(Duration::from_secs(5), || state.creates().len() == 2);
+        assert_eq!(
+            state.creates(),
+            ["main", "main"],
+            "editing the secret in the newly watched directory must restart the service"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            with_service,
+            "only the secret changed; praxis.yaml is untouched"
+        );
+        shutdown.cancel();
+    }
+
+    /// An `OverlapLimit` rejection stays pending: the backoff timer retries
+    /// it and succeeds once the retiring instance finishes draining.
+    #[test]
+    fn overlap_limit_schedules_backoff_retry_and_succeeds_after_drain() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("praxis.yaml");
+
+        let state = Arc::new(SecretServiceState::default());
+        let bed = ServiceTestBed::new(&state);
+        let policy = "        max_overlapping_instances: 2\n        stop_deadline: \"30s\"";
+        let v1 = svc_config_yaml(None, 200, 0, policy);
+        std::fs::write(&config_path, &v1).unwrap();
+        let config = Config::from_yaml(&v1).unwrap();
+        let pipelines = bed.startup_pipelines(&config);
+        assert_eq!(state.creates(), ["main"], "startup provisions the single instance");
+
+        let shutdown = CancellationToken::new();
+        let params = bed.watcher_params(
+            config_path.clone(),
+            &v1,
+            Arc::clone(&pipelines),
+            Vec::new(),
+            shutdown.clone(),
+        );
+        let _handle = spawn_config_watcher(params);
+
+        std::thread::sleep(Duration::from_millis(WATCHER_STARTUP_MS));
+
+        // Reload 1 restarts svc with its retirement parked, so the old
+        // instance keeps draining.
+        state.park_stops(true);
+        let v2 = svc_config_yaml(None, 200, 1, policy);
+        std::fs::write(&config_path, &v2).unwrap();
+        poll_until(Duration::from_secs(5), || state.creates().len() == 2);
+        let overlap = || bed.slot.get().unwrap().overlap_counts("svc");
+        poll_until(Duration::from_secs(5), || overlap() == (1, 0));
+
+        // Reload 2 hits the overlap bound and must stay pending: the backoff
+        // timer keeps retrying it (observable as fresh validate calls).
+        let validates_before = state.validate_calls();
+        let v3 = svc_config_yaml(None, 200, 2, policy);
+        std::fs::write(&config_path, &v3).unwrap();
+        std::thread::sleep(Duration::from_millis(2600));
+        assert!(
+            state.validate_calls() >= validates_before + 2,
+            "an OverlapLimit rejection stays pending and is retried under backoff"
+        );
+        assert_eq!(
+            state.creates().len(),
+            2,
+            "no new instance can start while the bound is hit"
+        );
+        assert_eq!(overlap(), (1, 0), "the old instance is still draining");
+
+        // Release the drain: the parked stop completes and the deferred
+        // retry applies the config.
+        state.park_stops(false);
+        poll_until(Duration::from_secs(10), || state.creates().len() == 3);
+        assert_eq!(
+            state.creates(),
+            ["main", "main", "main"],
+            "the deferred retry succeeds once the retiring instance drains"
+        );
+        poll_until(Duration::from_secs(5), || overlap() == (0, 0));
+        shutdown.cancel();
+    }
+
+    /// A `RestartRequired` rejection is recorded as seen: no backoff retry
+    /// fires until a watched file changes again, and that next edit applies.
+    #[test]
+    fn restart_required_suppresses_backoff_retry_until_watched_bytes_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("praxis.yaml");
+
+        let state = Arc::new(SecretServiceState::default());
+        let bed = ServiceTestBed::new(&state);
+        let policy = "        max_overlapping_instances: 1";
+        let v1 = svc_config_yaml(None, 200, 0, policy);
+        std::fs::write(&config_path, &v1).unwrap();
+        let config = Config::from_yaml(&v1).unwrap();
+        let pipelines = bed.startup_pipelines(&config);
+        assert_eq!(state.creates(), ["main"], "startup provisions the single instance");
+
+        let shutdown = CancellationToken::new();
+        let params = bed.watcher_params(
+            config_path.clone(),
+            &v1,
+            Arc::clone(&pipelines),
+            Vec::new(),
+            shutdown.clone(),
+        );
+        let _handle = spawn_config_watcher(params);
+
+        std::thread::sleep(Duration::from_millis(WATCHER_STARTUP_MS));
+        let startup_generation = pipelines.snapshot_full().generation_id;
+
+        // Restarting a single-instance service while it is live is
+        // restart-required: the watcher must log it once and wait.
+        let v2 = svc_config_yaml(None, 200, 1, policy);
+        std::fs::write(&config_path, &v2).unwrap();
+        poll_until(Duration::from_secs(5), || state.validate_calls() >= 2);
+        let attempts = state.validate_calls();
+        std::thread::sleep(Duration::from_millis(2600));
+        assert_eq!(
+            state.validate_calls(),
+            attempts,
+            "a restart-required rejection must not loop on the backoff timer"
+        );
+        assert_eq!(state.creates().len(), 1, "the live instance keeps serving");
+        assert_eq!(
+            pipelines.snapshot_full().generation_id,
+            startup_generation,
+            "the rejected reload must not publish"
+        );
+        assert_eq!(
+            bed.slot.get().unwrap().overlap_counts("svc"),
+            (0, 0),
+            "the rejected reload retires nothing"
+        );
+
+        // The next watched-file edit reopens the gate: reverting the epoch
+        // reuses the live instance and reloads cleanly.
+        std::fs::write(&config_path, &v1).unwrap();
+        poll_until(Duration::from_secs(5), || {
+            pipelines.snapshot_full().generation_id > startup_generation
+        });
+        assert_eq!(state.creates().len(), 1, "the reverted config reuses the live instance");
+        shutdown.cancel();
+    }
+
+    // -------------------------------------------------------------------------
     // Test Utilities
     // -------------------------------------------------------------------------
 
@@ -1981,9 +2934,9 @@ mod tests {
     /// Run the startup pre-check once for `config`, loaded from `config_path`,
     /// with `baseline` as the initial hash.
     ///
-    /// Returns whether it succeeded, the hash it left, and whether it swapped
-    /// in a new pipeline.
-    fn run_precheck(config_path: &std::path::Path, mut config: Config, baseline: u64) -> (bool, u64, bool) {
+    /// Returns the outcome, the hash it left, and whether it swapped in a
+    /// new pipeline.
+    fn run_precheck(config_path: &std::path::Path, mut config: Config, baseline: u64) -> (ReloadOutcome, u64, bool) {
         let registry = FilterRegistry::with_builtins();
         let kv_stores = praxis_core::kv::KvStoreRegistry::new();
         let session_stores = Arc::new(praxis_filter::SessionStoreRegistry::new());
@@ -2007,9 +2960,10 @@ mod tests {
         );
 
         let mut hash = baseline;
-        let ok = handle_reload(
+        let mut referenced_files = Vec::new();
+        let outcome = handle_reload(
             config_path,
-            &[],
+            &mut referenced_files,
             &mut config,
             &mut hash,
             &registry,
@@ -2027,7 +2981,7 @@ mod tests {
             None,
         );
         let swapped = Arc::as_ptr(&pipelines.get("web").unwrap().load()) != started_with;
-        (ok, hash, swapped)
+        (outcome, hash, swapped)
     }
 
     /// Serializes tests that mutate the process working directory.
