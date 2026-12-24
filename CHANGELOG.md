@@ -371,6 +371,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   would refuse. A TLS handshake that fails or stalls does not fall back. Host
   and SNI are unchanged. Not yet on the hyper backend. (#1599)
 
+- Resilience and payload tests use the proxy Cargo built for the configured
+  target, even when an older proxy exists in the default build directory.
+
 - Response-body hooks in streaming filtered sub-requests now stop at the step
   deadline, for mid-stream chunks and the end-of-stream pass. A hook that
   blocks its thread past the deadline and then returns counts as timed out
