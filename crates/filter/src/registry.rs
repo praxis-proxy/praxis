@@ -5,15 +5,17 @@
 
 use std::collections::HashMap;
 
-#[cfg(feature = "iterative-request-router")]
-use praxis_core::config::InsecureOptions;
-use praxis_core::subrequest::SubRequestConnector;
+use praxis_core::{config::InsecureOptions, subrequest::SubRequestConnector};
 
+#[cfg(feature = "iterative-request-router")]
+use crate::binding::ChainBindingContext;
 #[cfg(feature = "chain-binding")]
 use crate::binding::ChainBindingHttpFactory;
+#[cfg(any(feature = "iterative-request-router", feature = "policy-engine"))]
+use crate::filter::HttpFilter;
 use crate::{
     any_filter::AnyFilter,
-    binding::ChainBindingContext,
+    context_build::{ContextFilterFactory, PipelineBuildContext},
     factory::{FilterFactory, HttpFilterFactoryFn, TcpFilterFactoryFn, http_builtin, tcp_builtin},
     filter::FilterError,
 };
@@ -58,11 +60,18 @@ struct FilterRegistration {
 }
 
 /// A normal public factory or a built-in factory that also needs
-/// access to the registry currently resolving the pipeline.
+/// access to build-time context (the registry, named chains, or validated
+/// services) when a containing pipeline build is available.
 #[derive(Clone)]
 enum RegisteredFilterFactory {
-    /// A public factory whose configuration is self-contained.
-    Standard(FilterFactory),
+    /// A context-aware factory (HTTP, TCP, or UDP), plus whether it can only
+    /// build through a containing pipeline build context (`true`) or also
+    /// standalone (`false`).
+    ///
+    /// `true` makes [`FilterRegistry::create`] reject the filter with an
+    /// error directing the caller to the context-aware build path; `false`
+    /// builds through a standalone context (empty chains, fresh budgets).
+    Context(ContextFilterFactory, bool),
 
     /// Built-in with HTTP and TCP implementations; HTTP is the default.
     #[cfg(feature = "bandwidth")]
@@ -75,22 +84,8 @@ enum RegisteredFilterFactory {
         selected: Option<FilterFactory>,
     },
 
-    /// A built-in HTTP factory that resolves nested filters.
-    #[cfg(feature = "iterative-request-router")]
-    HttpWithRegistry(RegistryHttpFilterFactory),
-
-    /// An application HTTP factory that binds an outbound subrequest chain at
-    /// construction time via a [`ChainBindingContext`].
-    #[cfg(feature = "chain-binding")]
-    ChainBinding(ChainBindingHttpFactory),
-
     /// The built-in access log filter, which opens sinks only for serving candidates.
     AccessLog,
-
-    /// The built-in `policy` filter, which takes the registry's sub-request
-    /// connector at construction.
-    #[cfg(feature = "policy-engine")]
-    Policy,
 }
 
 /// Factory for a built-in HTTP filter that builds nested step pipelines as a
@@ -103,75 +98,64 @@ enum RegisteredFilterFactory {
 /// declared [`InsecureOptions`], so inline outbound clusters are gated
 /// (SSRF/TLS-verify) by the containing build's real posture rather than an
 /// unconditional strict default. Used by `iterative_request_router`.
+///
+/// [`ChainBindingContext`]: crate::ChainBindingContext
 #[cfg(feature = "iterative-request-router")]
 type RegistryHttpFilterFactory =
-    fn(&serde_yaml::Value, &ChainBindingContext<'_>) -> Result<Box<dyn crate::filter::HttpFilter>, FilterError>;
+    fn(&serde_yaml::Value, &ChainBindingContext<'_>) -> Result<Box<dyn HttpFilter>, FilterError>;
 
 impl RegisteredFilterFactory {
-    /// Instantiate the registered filter without an outbound-chain binding
-    /// context.
+    /// Instantiate the registered filter without a containing build.
     ///
-    /// A [`ChainBinding`](Self::ChainBinding) factory cannot resolve its
-    /// outbound chain without a [`ChainBindingContext`], so this path rejects
-    /// it and directs callers to [`FilterPipeline::build_with_chains`], which
-    /// supplies one.
+    /// A factory that requires the pipeline build context cannot resolve its
+    /// chains or services here, so this path rejects it with an error naming
+    /// the filter and directing the caller to [`FilterPipeline::build_with_chains`]
+    /// or [`FilterPipeline::prepare_with_context`]. Context-free factories build
+    /// through a standalone context (empty chains, fresh budgets, strict
+    /// default posture).
     ///
     /// [`FilterPipeline::build_with_chains`]: crate::FilterPipeline::build_with_chains
-    fn create(&self, config: &serde_yaml::Value, registry: &FilterRegistry) -> Result<AnyFilter, FilterError> {
+    /// [`FilterPipeline::prepare_with_context`]: crate::FilterPipeline::prepare_with_context
+    fn create(
+        &self,
+        name: &str,
+        config: &serde_yaml::Value,
+        registry: &FilterRegistry,
+    ) -> Result<AnyFilter, FilterError> {
         match self {
-            Self::Standard(factory) => factory.create(config),
+            Self::Context(factory, false) => {
+                PipelineBuildContext::with_standalone(registry, &InsecureOptions::default(), |ctx| {
+                    factory.create(config, ctx)
+                })
+            },
+            Self::Context(_, true) => Err(format!(
+                "filter '{name}' requires the pipeline build context (it binds chains or references services) \
+                 and must be built through FilterPipeline::build_with_chains or FilterPipeline::prepare_with_context"
+            )
+            .into()),
             #[cfg(feature = "bandwidth")]
             Self::Dual { http, selected, .. } => selected
                 .as_ref()
                 .map_or_else(|| http(config).map(AnyFilter::Http), |factory| factory.create(config)),
             Self::AccessLog => registry.build_access_log(config),
-            // No containing build here, so there is no named-chain table, no
-            // shared budgets, and no operator posture: build with a standalone
-            // context (empty chains, strict default posture). The real server
-            // path builds through `create_with_binding`, which threads the true
-            // `ChainBindingContext` from `FilterPipeline::build_with_chains`.
-            #[cfg(feature = "iterative-request-router")]
-            Self::HttpWithRegistry(factory) => {
-                ChainBindingContext::with_standalone(registry, &InsecureOptions::default(), |ctx| factory(config, ctx))
-                    .map(AnyFilter::Http)
-            },
-            #[cfg(feature = "chain-binding")]
-            Self::ChainBinding(_) => Err(FilterError::from(
-                "this filter binds an outbound subrequest chain and must be built via \
-                 FilterPipeline::build_with_chains",
-            )),
-            #[cfg(feature = "policy-engine")]
-            Self::Policy => registry
-                .build_policy(config)
-                .map(|filter| AnyFilter::Http(Box::new(filter))),
         }
     }
 
-    /// Instantiate the registered filter, supplying an outbound-chain binding
-    /// context to [`ChainBinding`](Self::ChainBinding) and
-    /// [`HttpWithRegistry`](Self::HttpWithRegistry) factories.
-    ///
-    /// The context carries the active registry, so no separate registry argument
-    /// is needed.
-    fn create_with_binding(
+    /// Instantiate the registered filter as part of the containing build
+    /// behind `ctx`, which carries the active registry, named-chain table,
+    /// shared budgets, and validated services.
+    fn create_with_context(
         &self,
         config: &serde_yaml::Value,
-        ctx: &ChainBindingContext<'_>,
+        ctx: &PipelineBuildContext<'_>,
     ) -> Result<AnyFilter, FilterError> {
         match self {
-            Self::Standard(factory) => factory.create(config),
+            Self::Context(factory, _) => ctx.staged(|ctx| factory.create(config, ctx)),
             #[cfg(feature = "bandwidth")]
-            Self::Dual { .. } => self.create(config, ctx.registry()),
-            Self::AccessLog => ctx.registry().build_access_log(config),
-            #[cfg(feature = "iterative-request-router")]
-            Self::HttpWithRegistry(factory) => Ok(AnyFilter::Http(factory(config, ctx)?)),
-            #[cfg(feature = "chain-binding")]
-            Self::ChainBinding(factory) => Ok(AnyFilter::Http(factory(config, ctx)?)),
-            #[cfg(feature = "policy-engine")]
-            Self::Policy => ctx
-                .registry()
-                .build_policy(config)
-                .map(|filter| AnyFilter::Http(Box::new(filter))),
+            Self::Dual { http, selected, .. } => selected
+                .as_ref()
+                .map_or_else(|| http(config).map(AnyFilter::Http), |factory| factory.create(config)),
+            Self::AccessLog => ctx.server.filters.build_access_log(config),
         }
     }
 }
@@ -320,7 +304,7 @@ impl FilterRegistry {
         self.filters.insert(
             name.to_owned(),
             FilterRegistration {
-                factory: RegisteredFilterFactory::Standard(factory),
+                factory: RegisteredFilterFactory::Context(ContextFilterFactory::from(factory), false),
                 security_class,
             },
         );
@@ -450,7 +434,60 @@ impl FilterRegistry {
         self.filters.insert(
             name.to_owned(),
             FilterRegistration {
-                factory: RegisteredFilterFactory::ChainBinding(factory),
+                // A chain-binding factory resolves its `outbound_chain` (and
+                // any service references) through the build context, so it
+                // cannot build standalone; `create` points the caller at the
+                // context-aware build path.
+                factory: RegisteredFilterFactory::Context(factory.into(), true),
+                security_class,
+            },
+        );
+        Ok(())
+    }
+
+    /// Registers a context-aware filter factory with [`SecurityClass::Standard`].
+    ///
+    /// The factory's closure receives the unified
+    /// [`PipelineBuildContext`]
+    /// and may resolve named chains, clusters, and validated services
+    /// (`ctx.reference::<T>(name)`). Both HTTP and TCP factories register
+    /// through [`ContextFilterFactory::http`] and [`ContextFilterFactory::tcp`].
+    /// Because such a factory needs the containing build, standalone
+    /// [`create`](Self::create) rejects it with an error directing the caller
+    /// to [`FilterPipeline::build_with_chains`] or
+    /// [`FilterPipeline::prepare_with_context`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError`] if the name is already registered.
+    ///
+    /// [`FilterPipeline::build_with_chains`]: crate::FilterPipeline::build_with_chains
+    /// [`FilterPipeline::prepare_with_context`]: crate::FilterPipeline::prepare_with_context
+    pub fn register_with_context(&mut self, name: &str, factory: ContextFilterFactory) -> Result<(), FilterError> {
+        self.register_with_context_and_class(name, factory, SecurityClass::Standard)
+    }
+
+    /// Registers a context-aware filter factory with an explicit
+    /// [`SecurityClass`].
+    ///
+    /// See [`register_with_context`](Self::register_with_context).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError`] if the name is already registered.
+    pub fn register_with_context_and_class(
+        &mut self,
+        name: &str,
+        factory: ContextFilterFactory,
+        security_class: SecurityClass,
+    ) -> Result<(), FilterError> {
+        if self.filters.contains_key(name) {
+            return Err(format!("duplicate filter name: '{name}'").into());
+        }
+        self.filters.insert(
+            name.to_owned(),
+            FilterRegistration {
+                factory: RegisteredFilterFactory::Context(factory, true),
                 security_class,
             },
         );
@@ -484,38 +521,43 @@ impl FilterRegistry {
             .filters
             .get(name)
             .ok_or_else(|| -> FilterError { format!("unknown filter type: '{name}'").into() })?;
-        registration.factory.create(config, self)
+        registration.factory.create(name, config, self)
     }
 
     /// Whether a registered factory owns its outbound chain binding.
+    ///
+    /// True for factories that require the pipeline build context (registered
+    /// via `register_chain_binding*` or `register_with_context*`): they parse
+    /// their own `outbound_chain` and bind it through the context, so the
+    /// generic per-entry `outbound_chain` wrapper must not intercept the key.
     #[cfg(feature = "chain-binding")]
     pub(crate) fn owns_outbound_binding(&self, name: &str) -> bool {
         self.filters
             .get(name)
-            .is_some_and(|registration| matches!(registration.factory, RegisteredFilterFactory::ChainBinding(_)))
+            .is_some_and(|registration| matches!(registration.factory, RegisteredFilterFactory::Context(_, true)))
     }
 
-    /// Instantiates a filter, supplying a [`ChainBindingContext`] so
-    /// chain-binding filters can bind their outbound chains.
+    /// Instantiates a filter as part of the containing build behind `ctx`,
+    /// so context-aware factories can bind chains and resolve services.
     ///
-    /// Used by the branch-aware pipeline builder. Non-binding filters ignore
+    /// Used by the branch-aware pipeline builder. Non-context filters ignore
     /// the context and behave exactly as under [`create`](Self::create).
     ///
     /// # Errors
     ///
     /// Returns [`FilterError`] if the filter type is unknown or instantiation
     /// fails.
-    pub(crate) fn create_with_binding(
+    pub(crate) fn create_with_context(
         &self,
         name: &str,
         config: &serde_yaml::Value,
-        ctx: &ChainBindingContext<'_>,
+        ctx: &PipelineBuildContext<'_>,
     ) -> Result<AnyFilter, FilterError> {
         let registration = self
             .filters
             .get(name)
             .ok_or_else(|| -> FilterError { format!("unknown filter type: '{name}'").into() })?;
-        registration.factory.create_with_binding(config, ctx)
+        registration.factory.create_with_context(config, ctx)
     }
 
     /// Returns the names of all registered filter types.
@@ -610,6 +652,13 @@ impl FilterRegistry {
     pub fn with_validation_only(mut self, validation_only: bool) -> Self {
         self.validation_only = validation_only;
         self
+    }
+
+    /// Whether built-in policy plugins and access-log writers defer
+    /// initialization for this registry (crate-internal, read through the
+    /// pipeline build context).
+    pub(crate) fn validation_only(&self) -> bool {
+        self.validation_only
     }
 
     /// Resolve an access log filter without opening a sink during validation.
@@ -721,6 +770,12 @@ fn register_http(filters: &mut HashMap<String, FilterRegistration>, name: &str, 
 
 /// Registers a built-in HTTP filter whose nested configuration must
 /// resolve against the same registry as its containing pipeline.
+///
+/// The fn-pointer factory receives the unified build context (the historical
+/// `ChainBindingContext`), so a nested chain-binding filter resolves
+/// top-level named chains and the shared cycle-detection stack and budgets
+/// carry across the boundary. It also builds standalone (through a
+/// standalone context), matching the pre-unification behavior.
 #[cfg(feature = "iterative-request-router")]
 fn register_http_with_registry(
     filters: &mut HashMap<String, FilterRegistration>,
@@ -730,7 +785,15 @@ fn register_http_with_registry(
     let prev = filters.insert(
         name.to_owned(),
         FilterRegistration {
-            factory: RegisteredFilterFactory::HttpWithRegistry(factory_fn),
+            factory: RegisteredFilterFactory::Context(
+                ContextFilterFactory::Http(std::sync::Arc::new(
+                    move |config: &serde_yaml::Value, ctx: &PipelineBuildContext<'_>| {
+                        let binding = ChainBindingContext::new(ctx);
+                        factory_fn(config, &binding)
+                    },
+                )),
+                false,
+            ),
             security_class: SecurityClass::Standard,
         },
     );
@@ -739,13 +802,20 @@ fn register_http_with_registry(
 
 /// Registers the built-in `policy` filter under `name` with
 /// [`SecurityClass::Security`]. It takes the registry's sub-request connector
-/// at construction.
+/// at construction, resolved through the build context (or the standalone
+/// context under [`FilterRegistry::create`]).
 #[cfg(feature = "policy-engine")]
 fn register_http_policy(filters: &mut HashMap<String, FilterRegistration>, name: &str) {
+    let context_factory = ContextFilterFactory::http(|config: &serde_yaml::Value, ctx: &PipelineBuildContext<'_>| {
+        ctx.server.filters.build_policy(config).map(|filter| {
+            let boxed: Box<dyn HttpFilter> = Box::new(filter);
+            boxed
+        })
+    });
     let prev = filters.insert(
         name.to_owned(),
         FilterRegistration {
-            factory: RegisteredFilterFactory::Policy,
+            factory: RegisteredFilterFactory::Context(context_factory, false),
             security_class: SecurityClass::Security,
         },
     );
@@ -813,7 +883,7 @@ fn insert_registration(
     let prev = filters.insert(
         name.to_owned(),
         FilterRegistration {
-            factory: RegisteredFilterFactory::Standard(factory),
+            factory: RegisteredFilterFactory::Context(ContextFilterFactory::from(factory), false),
             security_class,
         },
     );
