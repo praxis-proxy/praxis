@@ -32,7 +32,7 @@ use ppe::{
 use tempfile::TempDir;
 
 use super::{
-    config::{AuthenticateAtHead, BodyAccessMode, ContextMetaConfig, PolicyFilterConfig, PolicyMode, SecretRefreshConfig},
+    config::{AuthenticateAtHead, BodyAccessMode, ContextMetaConfig, PolicyFilterConfig, SecretRefreshConfig},
     filter::{DeclaredStages, PolicyFilter},
     register_policy_plugin_factory,
     request_state::state_mut,

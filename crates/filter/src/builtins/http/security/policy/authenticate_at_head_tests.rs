@@ -15,46 +15,62 @@ use crate::{
     test_utils::{make_filter_context, make_request},
 };
 
-const RULE: &str = r#"  pdp:
-    - kind: cel
-  authorization:
-    pre_invocation:
-      - cel:
-          expr: >-
-            subject.id == 'alice' && custom.mcp.method == 'tools/call' &&
-            mcp.tool.name == 'lookup' && mcp.tool.server_id == 'weather' &&
-            args.units == 'metric'
-"#;
+const RULE: &str = concat!(
+    "  pdp:\n",
+    "    - kind: cel\n",
+    "  authorization:\n",
+    "    pre_invocation:\n",
+    "      - cel:\n",
+    "          expr: >-\n",
+    "            subject.id == 'alice' && custom.mcp.method == 'tools/call' &&\n",
+    "            mcp.tool.name == 'lookup' && mcp.tool.server_id == 'weather' &&\n",
+    "            args.units == 'metric'\n",
+);
+const HTTP_ALLOW_ALICE_RULE: &str = concat!(
+    "  pdp:\n",
+    "    - kind: cel\n",
+    "  authorization:\n",
+    "    pre_invocation:\n",
+    "      - cel:\n",
+    "          expr: subject.id == 'alice'\n",
+);
 const BODY: Bytes = Bytes::from_static(
     br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"weather_lookup","arguments":{"units":"metric"}}}"#,
 );
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the shared auth fixture writes both key and policy files"
+)]
 fn policy_dir(rule: &str) -> TempDir {
     let dir = TempDir::new().unwrap();
     let keys = dir.path().join("keys.yaml");
     std::fs::write(
         &keys,
-        "keys:\n  - hash: sha256:3bf23421e8a26de93d2517fbd2c368a0962fe571018575f35e2dcaec3ccdaa94\n    user: alice\n",
+        "keys:\n  - hash: sha256:3bf23421e8a26de93d2517fbd2c368a0962fe571018575f35e2dcaec3ccdaa94\n    user: alice\n  - hash: sha256:930d7b2ea3a8003dbb96d1e59173b35865091f55256e6261042232a610f1eb95\n    user: bob\n",
     )
     .unwrap();
     std::fs::write(
         dir.path().join("policy.yaml"),
         format!(
-            r#"plugins:
-  - name: demo-keys
-    kind: identity/api-key
-    hooks: [identity.resolve]
-    on_error: fail
-    config:
-      credential: {{kind: header, name: Authorization}}
-      prefix: 'Bearer '
-      provider: {{kind: file, path: '{}', index: sha256}}
-      record_map:
-        subject: {{id: user}}
-global:
-  authentication: [demo-keys]
-{rule}"#,
+            concat!(
+                "plugins:\n",
+                "  - name: demo-keys\n",
+                "    kind: identity/api-key\n",
+                "    hooks: [identity.resolve]\n",
+                "    on_error: fail\n",
+                "    config:\n",
+                "      credential: {{kind: header, name: Authorization}}\n",
+                "      prefix: 'Bearer '\n",
+                "      provider: {{kind: file, path: '{}', index: sha256}}\n",
+                "      record_map:\n",
+                "        subject: {{id: user}}\n",
+                "global:\n",
+                "  authentication: [demo-keys]\n",
+                "{}"
+            ),
             keys.display(),
+            rule,
         ),
     )
     .unwrap();
@@ -84,6 +100,14 @@ fn context(request: &Request) -> HttpFilterContext<'_> {
     ctx.current_filter_id = Some(0);
     ctx
 }
+fn bodyless_call() -> Request {
+    let mut request = make_request(Method::GET, "/mcp");
+    request
+        .headers
+        .insert("authorization", HeaderValue::from_static("Bearer mcp-demo-bob"));
+    request
+}
+
 
 fn resolve(ctx: &mut HttpFilterContext<'_>, server_id: &str) -> PreparedMcpTool {
     ctx.filter_metadata.insert("mcp.method", "tools/call").unwrap();
@@ -156,6 +180,54 @@ async fn no_applicable_rule_still_authorizes_the_resolved_tool() {
     let action = filter.on_request_body(&mut ctx, &mut Some(BODY), true).await.unwrap();
     assert!(matches!(action, FilterAction::BodyDone), "{action:?}");
     assert!(ctx.extensions.get::<AuthorizedMcpTool>().unwrap().matches(&prepared));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn required_head_authentication_records_bytes_before_a_final_empty_chunk() {
+    let dir = policy_dir(HTTP_ALLOW_ALICE_RULE);
+    let filter = build(&dir);
+    let request = call();
+    let mut ctx = context(&request);
+    assert!(matches!(
+        filter.on_request_head(&mut ctx).await.unwrap(),
+        FilterAction::Continue
+    ));
+
+    let mut partial = Some(Bytes::from_static(b"{"));
+    assert!(matches!(
+        filter.on_request_body(&mut ctx, &mut partial, false).await.unwrap(),
+        FilterAction::Continue
+    ));
+    let mut final_chunk = None;
+    let action = filter.on_request_body(&mut ctx, &mut final_chunk, true).await.unwrap();
+    assert!(
+        matches!(
+            &action,
+            FilterAction::Reject(rejection) if rejection.status == 500
+        ),
+        "{action:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn required_head_authentication_keeps_http_authorization_for_bodyless_sessions() {
+    let dir = policy_dir(HTTP_ALLOW_ALICE_RULE);
+    let filter = build(&dir);
+    let request = bodyless_call();
+    let mut ctx = context(&request);
+    assert!(matches!(
+        filter.on_request_head(&mut ctx).await.unwrap(),
+        FilterAction::Continue
+    ));
+    let mut body = None;
+    let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+    assert!(
+        matches!(
+            &action,
+            FilterAction::Reject(rejection) if rejection.status == 403
+        ),
+        "{action:?}"
+    );
 }
 
 #[test]

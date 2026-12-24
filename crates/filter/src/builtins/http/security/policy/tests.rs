@@ -19,8 +19,7 @@ use tempfile::TempDir;
 
 use super::{
     config::{
-        AuthenticateAtHead, BodyAccessMode, ContextField, ContextMetaConfig, PolicyFilterConfig, PolicyMode,
-        SecretRefreshConfig,
+        AuthenticateAtHead, BodyAccessMode, ContextField, ContextMetaConfig, PolicyFilterConfig, SecretRefreshConfig,
     },
     context::{PolicyResponseContext, PolicyResponseOutput},
     filter::{HeadAdmission, PolicyFilter, ResponseCustomState},
@@ -1495,7 +1494,6 @@ fn filter_config(config_path: String) -> PolicyFilterConfig {
         session_id_header: None,
         context_meta: ContextMetaConfig::default(),
         secrets: SecretRefreshConfig::default(),
-        mode: PolicyMode::default(),
         authenticate_at_head: AuthenticateAtHead::default(),
     }
 }
@@ -10515,6 +10513,7 @@ async fn a_compressed_body_on_an_unclassified_mcp_policy_is_refused() {
             session_id_header: None,
             context_meta: ContextMetaConfig::default(),
             secrets: SecretRefreshConfig::default(),
+            authenticate_at_head: AuthenticateAtHead::default(),
         },
         None,
     )
