@@ -64,12 +64,19 @@ impl FormattedErrorResponse {
 
 /// Formats classified proxy failures for a downstream API protocol.
 ///
-/// External filters can install an [`ErrorResponseFormatterHandle`] in
-/// [`HttpFilterContext::extensions`] during request processing. The protocol
-/// layer invokes it only when synthesizing a fatal proxy response. When no
-/// formatter is installed, Praxis emits RFC 9457 Problem Details.
+/// External filters install an [`ErrorResponseFormatterHandle`] in
+/// [`HttpFilterContext::extensions`]. The protocol layer invokes it only
+/// when synthesizing a fatal proxy response.
+///
+/// Oversized `Content-Length` and `StreamBuffer` pre-read overflow can
+/// trigger a `413` before `on_request` runs. If the filter can choose a
+/// formatter without reading the body, install it in
+/// [`HttpFilter::on_request_head`] to cover these early rejections. When no
+/// formatter is installed at the time of rejection, Praxis emits RFC 9457
+/// Problem Details.
 ///
 /// [`HttpFilterContext::extensions`]: crate::HttpFilterContext::extensions
+/// [`HttpFilter::on_request_head`]: crate::HttpFilter::on_request_head
 pub trait ErrorResponseFormatter: Send + Sync {
     /// Format a classified proxy failure.
     fn format(&self, context: &ErrorResponseContext<'_>) -> FormattedErrorResponse;
