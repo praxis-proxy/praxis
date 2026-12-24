@@ -42,19 +42,28 @@
 //! the start of drain. Keep request-visible state in consumer-owned handles
 //! that remain usable while current requests finish.
 //!
+//! Service factories registered via `ServerComposition::add_service_factory`
+//! define the `type:` taxonomy of the `services:` section: every candidate —
+//! startup, reload, and offline validation — validates the section against
+//! them, and filter factories and pipeline extensions alike declare
+//! late-bound references that bind when the candidate is activated.
+//!
 //! The composition never exposes mutable pipelines, watchers, listeners, or
 //! publication handles. It is a description consumed by the server, not a hook
 //! into a running one.
 //!
 //! [`SubRequestClient`]: praxis_core::subrequest::SubRequestClient
 
-use std::{fmt, sync::Arc};
+use std::{cell::RefCell, collections::BTreeSet, fmt, sync::Arc};
 
 use praxis_core::{
     config::{Config, ConfigFile, DEFAULT_CONFIG, DeprecationWarnings, FilterEntry, Listener},
     subrequest::SubRequestClient,
 };
-use praxis_filter::{FilterPipeline, FilterRegistry, PipelineExtension};
+use praxis_filter::{
+    ErasedRef, FilterPipeline, FilterRegistry, PipelineExtension, ServiceBuildView, ServiceError, ServiceFactory,
+    ServiceFactoryRegistry, ServiceRef,
+};
 
 // -----------------------------------------------------------------------------
 // Function Types
@@ -128,6 +137,12 @@ impl From<&str> for CompositionError {
     }
 }
 
+impl From<ServiceError> for CompositionError {
+    fn from(err: ServiceError) -> Self {
+        Self::new(err.to_string())
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Contexts
 // -----------------------------------------------------------------------------
@@ -168,7 +183,10 @@ impl<'ctx> RegistryContext<'ctx> {
 /// Extension factories typically use this to inspect the listener's configuration
 /// and construct pipeline-scoped resources (model registries, connection pools,
 /// lookup tables) that are later injected into per-request extensions via
-/// [`PipelineExtension::prepare`].
+/// [`PipelineExtension::prepare`]. A factory that needs a registry-managed
+/// service declares a late-bound reference with [`ExtensionContext::reference`];
+/// the reference resolves once the listener's pipeline is activated against a
+/// serving service generation.
 pub struct ExtensionContext<'ctx> {
     /// The full effective configuration.
     config: &'ctx Config,
@@ -176,19 +194,33 @@ pub struct ExtensionContext<'ctx> {
     listener: &'ctx Listener,
     /// The server-owned shared sub-request client.
     subrequest_client: &'ctx SubRequestClient,
+    /// The validated `services:` section the listener's filters also resolve
+    /// against, so extension references type-check against the same
+    /// declarations.
+    services: ServiceBuildView<'ctx>,
+    /// Activation slots for extension-declared references, merged into the
+    /// listener's `PreparedPipeline` after the extension factories run.
+    refs: RefCell<Vec<ErasedRef>>,
+    /// Names of every service the extensions reference.
+    usage: RefCell<BTreeSet<String>>,
 }
 
 impl<'ctx> ExtensionContext<'ctx> {
-    /// Construct an extension context.
+    /// Construct an extension context over the same validated services the
+    /// listener's filters resolve against.
     pub(crate) fn new(
         config: &'ctx Config,
         listener: &'ctx Listener,
         subrequest_client: &'ctx SubRequestClient,
+        services: ServiceBuildView<'ctx>,
     ) -> Self {
         Self {
             config,
             listener,
             subrequest_client,
+            services,
+            refs: RefCell::new(Vec::new()),
+            usage: RefCell::new(BTreeSet::new()),
         }
     }
 
@@ -208,6 +240,40 @@ impl<'ctx> ExtensionContext<'ctx> {
     #[must_use]
     pub fn subrequest_client(&self) -> &SubRequestClient {
         self.subrequest_client
+    }
+
+    /// Resolve a late-bound, typed reference to the configured service
+    /// `name`.
+    ///
+    /// The name and payload type are checked against the validated
+    /// `services:` section now, at build time; the returned
+    /// [`ServiceRef`] resolves only once the
+    /// listener's pipeline is activated against a serving
+    /// [`ServiceGeneration`](praxis_filter::ServiceGeneration). The reference
+    /// is recorded on the listener's activation ledger alongside every
+    /// reference its filters declared, so extension references and filter
+    /// references activate — and roll back — together.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`ServiceError`] from the
+    /// build view: `UnknownService` for an undeclared name and
+    /// `TypeMismatch` for a wrong payload type. No service is constructed
+    /// either way.
+    pub fn reference<T: Send + Sync + 'static>(&self, name: &str) -> Result<ServiceRef<T>, ServiceError> {
+        let reference = self.services.reference::<T>(name)?;
+        self.refs.borrow_mut().push(ErasedRef::new(&reference));
+        self.usage.borrow_mut().insert(name.to_owned());
+        Ok(reference)
+    }
+
+    /// Take the references extension factories recorded, to merge into the
+    /// listener's `PreparedPipeline` (crate-internal).
+    pub(crate) fn take_recorded_references(&self) -> (Vec<ErasedRef>, BTreeSet<String>) {
+        (
+            std::mem::take(&mut *self.refs.borrow_mut()),
+            std::mem::take(&mut *self.usage.borrow_mut()),
+        )
     }
 }
 
@@ -277,7 +343,8 @@ impl<'ctx> ValidatorContext<'ctx> {
 /// (consumed once) and this reload-durable `PipelineComposition` (cloned into the
 /// config-reload watcher). This struct holds the pipeline-extension factories and
 /// validators applied on every pipeline rebuild, both at startup and on every
-/// config reload.
+/// config reload, plus the service factories those rebuilds validate the
+/// `services:` section against.
 ///
 /// The default value applies no extensions and no validators, which is what the
 /// standard non-embedded `praxis` binary uses when calling [`run_server`](crate::run_server).
@@ -290,9 +357,25 @@ pub(crate) struct PipelineComposition {
     extension_factories: Arc<[ExtensionFactory]>,
     /// Read-only validators run against each built pipeline.
     validators: Arc<[PipelineValidator]>,
+    /// Service factories the `services:` section validates against, shared
+    /// from the startup-only composition.
+    service_factories: Arc<ServiceFactoryRegistry>,
+    /// The first `add_service_factory` registration error, surfaced at
+    /// candidate resolution instead of panicking inside the builder.
+    service_factory_error: Option<String>,
 }
 
 impl PipelineComposition {
+    /// The embedder-registered service factories.
+    pub(crate) fn service_factories(&self) -> &ServiceFactoryRegistry {
+        &self.service_factories
+    }
+
+    /// The first service-factory registration error, if any occurred.
+    pub(crate) fn service_factory_error(&self) -> Option<&str> {
+        self.service_factory_error.as_deref()
+    }
+
     /// Apply every extension factory to `pipeline` for the given context.
     ///
     /// Each factory produces a fresh [`PipelineExtension`]; a factory error
@@ -369,6 +452,12 @@ pub struct ServerComposition {
     extension_factories: Vec<ExtensionFactory>,
     /// Read-only validators run against each built pipeline.
     validators: Vec<PipelineValidator>,
+    /// Service factories the `services:` section validates against, keyed by
+    /// their `type:` name.
+    service_factories: ServiceFactoryRegistry,
+    /// The first `add_service_factory` registration error, surfaced at
+    /// candidate resolution instead of panicking inside the builder.
+    service_factory_error: Option<String>,
     /// Required process-lifetime resources started by the serving backend.
     #[cfg(feature = "runtime-services")]
     runtime_services: Vec<praxis_core::server::RuntimeServiceRegistration>,
@@ -414,6 +503,8 @@ impl ServerComposition {
             registry_factory: Box::new(factory),
             extension_factories: Vec::new(),
             validators: Vec::new(),
+            service_factories: ServiceFactoryRegistry::new(),
+            service_factory_error: None,
             #[cfg(feature = "runtime-services")]
             runtime_services: Vec::new(),
         }
@@ -520,6 +611,24 @@ impl ServerComposition {
         self
     }
 
+    /// Register a [`ServiceFactory`] under its `type:` name.
+    ///
+    /// The factories registered here are what the `services:` section
+    /// validates against — both at startup and on every reload — so filters
+    /// and pipeline extensions can declare late-bound references to the
+    /// instances they build. Registering the same `type_name` twice does not
+    /// panic here; the first registration error is recorded and surfaces
+    /// deterministically when the next candidate resolves.
+    ///
+    /// [`ServiceFactory`]: praxis_filter::ServiceFactory
+    #[must_use]
+    pub fn add_service_factory<F: ServiceFactory>(mut self, type_name: &'static str, factory: F) -> Self {
+        if let Err(err) = self.service_factories.register(type_name, factory) {
+            self.service_factory_error = Some(err.to_string());
+        }
+        self
+    }
+
     /// Contribute a required process-lifetime service to the serving backend.
     ///
     /// Each service starts once per server run. Proxy listeners wait for all
@@ -554,6 +663,8 @@ impl ServerComposition {
             PipelineComposition {
                 extension_factories: Arc::from(self.extension_factories),
                 validators: Arc::from(self.validators),
+                service_factories: Arc::new(self.service_factories),
+                service_factory_error: self.service_factory_error,
             },
         )
     }
@@ -630,6 +741,19 @@ mod tests {
     }
 
     #[test]
+    fn composition_error_converts_from_service_error() {
+        let err: CompositionError = ServiceError::UnknownService {
+            name: "svc:main".to_owned(),
+        }
+        .into();
+        assert_eq!(
+            err.message(),
+            "unknown service 'svc:main'",
+            "the ServiceError message must render verbatim"
+        );
+    }
+
+    #[test]
     fn default_composition_has_no_extensions_or_validators() {
         let (_factory, pipeline) = ServerComposition::default().into_parts();
         assert!(
@@ -639,6 +763,60 @@ mod tests {
         assert!(
             pipeline.validators.is_empty(),
             "the standard composition applies no validators"
+        );
+    }
+
+    #[test]
+    fn existing_server_composition_methods_compile_and_pass_unchanged() {
+        let client = empty_subrequest_client();
+        let registry_ctx = RegistryContext::new(&client);
+
+        // Every public constructor keeps its signature and produces a
+        // composition whose registry factory builds.
+        let compositions = [
+            ("standard", ServerComposition::standard()),
+            (
+                "with_registry",
+                ServerComposition::with_registry(FilterRegistry::with_builtins()),
+            ),
+            (
+                "with_registry_factory",
+                ServerComposition::with_registry_factory(|_ctx: &RegistryContext<'_>| {
+                    Ok(FilterRegistry::with_builtins())
+                }),
+            ),
+        ];
+        for (label, composition) in compositions {
+            let (factory, _pipeline) = composition.into_parts();
+            assert!(
+                factory(&registry_ctx).is_ok(),
+                "the {label} registry factory must still build a registry unchanged"
+            );
+        }
+
+        // The extension and validator builders keep accepting their closures,
+        // and the split keeps the (RegistryFactory, PipelineComposition)
+        // shape the server consumes.
+        let (_factory, pipeline_composition) = ServerComposition::standard()
+            .add_pipeline_extension_factory(|_ctx| {
+                let ext: Box<dyn PipelineExtension> = Box::new(Marker(3));
+                Ok(ext)
+            })
+            .add_pipeline_validator(|_ctx| Ok(()))
+            .into_parts();
+        let config = single_listener_config();
+        let listener = &config.listeners[0];
+        let mut pipeline = empty_pipeline();
+        let ext_ctx = ExtensionContext::new(&config, listener, &client, ServiceBuildView::empty());
+        pipeline_composition
+            .apply_extensions(&mut pipeline, &ext_ctx)
+            .expect("extension application should succeed");
+        let mut request_extensions = RequestExtensions::new();
+        pipeline.prepare_extensions(&mut request_extensions);
+        assert_eq!(
+            request_extensions.get::<Marker>(),
+            Some(&Marker(3)),
+            "the unchanged extension path still injects its resource per request"
         );
     }
 
@@ -676,7 +854,7 @@ mod tests {
         let config = single_listener_config();
         let listener = &config.listeners[0];
         let mut pipeline = empty_pipeline();
-        let ext_ctx = ExtensionContext::new(&config, listener, &client);
+        let ext_ctx = ExtensionContext::new(&config, listener, &client, ServiceBuildView::empty());
         pipeline_composition
             .apply_extensions(&mut pipeline, &ext_ctx)
             .expect("extension application should succeed");
@@ -706,7 +884,7 @@ mod tests {
         let config = single_listener_config();
         let listener = &config.listeners[0];
         let mut pipeline = empty_pipeline();
-        let ext_ctx = ExtensionContext::new(&config, listener, &client);
+        let ext_ctx = ExtensionContext::new(&config, listener, &client, ServiceBuildView::empty());
         let err = pipeline_composition
             .apply_extensions(&mut pipeline, &ext_ctx)
             .expect_err("a failing factory must reject");
