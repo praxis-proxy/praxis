@@ -45,6 +45,10 @@ mod http;
 mod http_utils;
 /// Public pipeline introspection snapshots for admin surfaces.
 pub(crate) mod introspection;
+#[cfg(feature = "local-http")]
+pub(crate) mod local_http;
+#[cfg(feature = "local-http")]
+mod local_validation;
 /// Sub-request execution for iterative request routing.
 pub(crate) mod subrequest;
 mod tcp;
@@ -133,6 +137,18 @@ pub struct FilterPipeline {
 
     /// Compression configuration, if a compression filter is present.
     compression: Option<CompressionConfig>,
+
+    /// Construction-time safety result retained for programmatic-use guards.
+    #[cfg(feature = "local-http")]
+    pub(crate) local_http_valid: bool,
+
+    /// Local ownership inside unsupported filter-owned pipelines.
+    #[cfg(feature = "local-http")]
+    nested_local_routes: bool,
+
+    /// Route declarations frozen at pipeline construction.
+    #[cfg(feature = "local-http")]
+    pub(crate) local_routes: Vec<(usize, crate::local_http::LocalRoute)>,
 
     /// Ordered list of filters with their conditions and branches.
     pub(crate) filters: Vec<PipelineFilter>,
@@ -311,6 +327,24 @@ impl FilterPipeline {
             || protocol.eq_ignore_ascii_case("websocket"),
             |policy| policy.action_for(protocol) == UpgradeAction::Passthrough,
         )
+    }
+
+    /// Whether this pipeline or an embedded pipeline owns local HTTP routes.
+    /// Adapters can check this even when built without the local coordinator.
+    #[must_use]
+    #[cfg_attr(
+        not(feature = "local-http"),
+        expect(clippy::unused_self, reason = "builds without local HTTP have no routes")
+    )]
+    pub fn has_local_http_routes(&self) -> bool {
+        #[cfg(feature = "local-http")]
+        {
+            self.nested_local_routes || local_validation::owns_routes(&self.filters)
+        }
+        #[cfg(not(feature = "local-http"))]
+        {
+            false
+        }
     }
 
     /// Whether this pipeline requires downstream managed WebSocket admission.

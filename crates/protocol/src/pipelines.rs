@@ -151,8 +151,9 @@ impl ListenerPipelines {
 
     /// Atomically replace the pipeline for a listener.
     ///
-    /// No-op if the listener name is absent. An unsupported managed WebSocket
-    /// reservation retains the installed pipeline and logs a configuration error.
+    /// No-op if the listener name is absent. Unsupported managed WebSocket
+    /// reservations or local HTTP routes retain the installed pipeline and log a
+    /// configuration error.
     /// Use [`Self::with_protocols`] to record the HTTP protocol for reservation swaps.
     ///
     /// ```
@@ -177,11 +178,9 @@ impl ListenerPipelines {
     /// ```
     pub fn swap(&self, listener_name: &str, new_pipeline: Arc<FilterPipeline>) {
         if let Some(slot) = self.pipelines.get(listener_name) {
-            if let Err(error) = crate::http::validate_managed_websocket_support(
-                listener_name,
-                self.protocol(listener_name),
-                &new_pipeline,
-            ) {
+            if let Err(error) =
+                crate::http::validate_pipeline_support(listener_name, self.protocol(listener_name), &new_pipeline)
+            {
                 tracing::warn!(%error, "refusing incompatible listener pipeline");
                 return;
             }

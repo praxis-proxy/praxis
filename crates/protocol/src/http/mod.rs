@@ -20,6 +20,9 @@ mod body_limit;
 /// admin glue.
 #[cfg(feature = "hyper")]
 pub mod hyper;
+/// Adapter-neutral local lifecycle and transport contract.
+#[cfg(feature = "local-http")]
+pub mod local;
 /// Pingora-backed HTTP implementation, plus the backend-neutral health,
 /// metrics and admin modules it grew up around.
 pub mod pingora;
@@ -38,6 +41,32 @@ pub use pingora::{
     handler::{HttpHandlerOptions, load_http_handler, load_http_handler_with_options},
 };
 pub use pingora::{health, metrics};
+
+/// Validate a single pipeline generation before registration or replacement.
+/// The filter crate can enable route declarations independently of this crate.
+///
+/// # Errors
+/// Returns a configuration error if the adapter cannot serve the declared routes.
+pub fn validate_pipeline_support(
+    listener_name: &str,
+    protocol: Option<praxis_core::config::ProtocolKind>,
+    pipeline: &praxis_filter::FilterPipeline,
+) -> Result<(), praxis_core::ProxyError> {
+    validate_managed_websocket_support(listener_name, protocol, pipeline)?;
+    validate_local_http_support(pipeline)
+        .map_err(|error| praxis_core::ProxyError::Config(format!("listener '{listener_name}': {error}")))
+}
+
+/// Live adapters currently cannot install local-handler pipelines.
+///
+/// # Errors
+/// Returns an error until the adapter implements all local transport duties.
+pub fn validate_local_http_support(pipeline: &praxis_filter::FilterPipeline) -> Result<(), praxis_filter::FilterError> {
+    if pipeline.has_local_http_routes() {
+        return Err("local HTTP serving is unsupported by this adapter; see praxis-proxy/praxis#854".into());
+    }
+    Ok(())
+}
 
 /// Check that the selected adapter can enforce the pipeline's reserved GET paths.
 /// Called before registering a listener or installing its replacement pipeline.

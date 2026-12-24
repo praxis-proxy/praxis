@@ -211,6 +211,13 @@ pub(crate) fn reload_pipelines(
         },
     };
 
+    // Reject unsupported candidate pipelines before publishing the reload.
+    for name in new_pipelines.listener_names() {
+        if let Some(slot) = new_pipelines.get(name) {
+            praxis_protocol::http::validate_local_http_support(&slot.load())?;
+        }
+    }
+
     // Filesystem metadata can block. Keep advisory permission checks outside
     // the publication lock and before a new logging baseline can hide warnings.
     warn_insecure_key_permissions(new_config);
@@ -764,6 +771,62 @@ fn spawn_health_worker(
     reason = "tests"
 )]
 mod tests {
+    /// An unsupported local candidate rejects the reload for every listener.
+    #[cfg(feature = "local-http")]
+    #[test]
+    fn local_http_reload_rejection_preserves_live_generation_despite_overrides() {
+        let with_api = |mut config: Config, status| {
+            config.listeners.insert(
+                0,
+                serde_yaml::from_str("name: api\naddress: '127.0.0.1:8081'\nfilter_chains: [api]").unwrap(),
+            );
+            config.filter_chains.push(
+                serde_yaml::from_str(&format!(
+                    "name: api\nfilters:\n  - filter: static_response\n    status: {status}"
+                ))
+                .unwrap(),
+            );
+            config
+        };
+        let (live, old_config, mut registry, shutdown, meta, cluster_meta) =
+            setup_live_pipelines_from(with_api(valid_config(), 200));
+        crate::local_http_tests::register(&mut registry);
+        let originals = ["web", "api"].map(|name| (name, live.get(name).unwrap().load_full()));
+        for open in [false, true] {
+            let result = reload_pipelines(
+                &with_api(crate::local_http_tests::config(open), 201),
+                &old_config,
+                &registry,
+                &live,
+                &meta,
+                &cluster_meta,
+                &shutdown,
+                None,
+                &empty_kv_stores(),
+                &empty_session_stores(),
+                &empty_slow_start_registry(),
+                &empty_subrequest_client(),
+                None,
+                &PipelineComposition::default(),
+                None,
+            );
+            let error = result.unwrap_err().to_string();
+            let expected = if open {
+                "route owners require failure_mode: closed"
+            } else {
+                "listener 'web': local HTTP serving is unsupported by this adapter"
+            };
+            assert!(error.contains(expected), "{error}");
+            for (name, original) in &originals {
+                assert!(
+                    Arc::ptr_eq(original, &live.get(name).unwrap().load_full()),
+                    "{name} must keep its installed pipeline"
+                );
+            }
+            assert!(!shutdown.lock().unwrap().is_cancelled());
+        }
+    }
+
     use std::{
         collections::{BTreeMap, HashMap},
         sync::atomic::{AtomicUsize, Ordering},

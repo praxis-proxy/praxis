@@ -19,6 +19,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- Experimental `local-http` handler contracts with route and pipeline validation.
+  The feature is off by default. Startup and reload reject local routes on
+  Pingora and Hyper. Custom policies can preserve response-header writes and
+  removals across replacements using `local_http::record_response_header_effects`.
+  Handler hop-by-hop headers are removed before policies run, so `Connection`
+  nominations cannot remove policy-set headers. Local request admission returns
+  400 for malformed `Content-Length` and 413 for oversized lengths. The local
+  response writer skips empty payload chunks. Local routes match path-bearing
+  request targets. See `docs/architecture/local-http.md`.
+
 - Experimental `path-normalization` feature: HTTP listeners take
   `path_normalization: none | canonical` (default `none`) and
   `escaped_slashes: reject | keep` (default `reject`), refused on TCP and UDP

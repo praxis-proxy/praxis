@@ -264,6 +264,19 @@ pub(crate) struct FilteredStreamingBody {
 }
 
 impl FilteredStreamingBody {
+    /// Release staged state and detach the transport before awaiting cancellation.
+    fn begin_cancel(&mut self) -> Option<Box<SubResponseBody>> {
+        self.release_in_progress = false;
+        self.filter_in_progress = false;
+        self.buffer = None;
+        self.pending_chunks.clear();
+        self.deferred_completion_output = None;
+        self.continuation.extensions.remove::<PendingStreamChunks>();
+        crate::cancel_bandwidth(&mut self.continuation.extensions);
+        self.finished = true;
+        self.upstream.take()
+    }
+
     /// Create a new streaming body for a sub-request's response.
     pub(crate) fn new(mut upstream: Box<SubResponseBody>, continuation: FilteredSubrequestContinuation) -> Self {
         // Attach the deadline before the caller can cancel or drop an unread body.
@@ -314,11 +327,10 @@ impl FilteredStreamingBody {
         end_of_stream: bool,
         bounded: bool,
     ) -> Result<bool, FilterError> {
-        // A header-only chain finishes the pass without a hook future, so
-        // only chains with body hooks pay for boxing one per chunk.
+        // A header-only chain can record the chunk without allocating a hook future.
         let (result, remaining_read_timeout, stream_deadline) = if self.continuation.pipeline.has_response_body_hooks()
         {
-            Box::pin(self.run_marked_body_hooks(body, end_of_stream, bounded)).await
+            self.run_marked_body_hooks(body, end_of_stream, bounded).await
         } else {
             self.record_step_body(body.as_ref())
         };
@@ -347,7 +359,8 @@ impl FilteredStreamingBody {
         let step_deadline = self.continuation.step_deadline;
         let pass = {
             let marked = HookPassMark::start(self);
-            let pass = marked.body.run_step_body_hooks(body, end_of_stream);
+            // Keep the retained response context out of the timeout's stack storage.
+            let pass = Box::pin(marked.body.run_step_body_hooks(body, end_of_stream));
             let pass = if bounded {
                 let timed = tokio::time::timeout_at(std_instant_to_tokio(step_deadline), pass).await;
                 super::on_time(timed, step_deadline)
@@ -865,15 +878,7 @@ impl StreamingResponseBody for FilteredStreamingBody {
     }
 
     async fn cancel(&mut self) {
-        self.release_in_progress = false;
-        self.filter_in_progress = false;
-        self.buffer = None;
-        self.pending_chunks.clear();
-        self.deferred_completion_output = None;
-        self.continuation.extensions.remove::<PendingStreamChunks>();
-        crate::cancel_bandwidth(&mut self.continuation.extensions);
-        self.finished = true;
-        if let Some(upstream_body) = self.upstream.take() {
+        if let Some(upstream_body) = self.begin_cancel() {
             (*upstream_body).cancel().await;
         }
     }
@@ -989,6 +994,19 @@ pub(crate) struct CalloutStreamingBody {
 }
 
 impl CalloutStreamingBody {
+    /// Restore parent state synchronously so even a dropped cancellation
+    /// future cannot expose executor-only extensions to the caller.
+    fn begin_cancel(&mut self) -> Option<Box<SubResponseBody>> {
+        self.pending.clear();
+        self.pending_completion = None;
+        self.deferred_error = None;
+        self.finished = true;
+        let mut inner = self.inner.take()?;
+        let upstream = inner.begin_cancel();
+        self.held_extensions = Some(inner.into_continuation().into_parent_extensions());
+        upstream
+    }
+
     /// Wrap an opened streaming body with completion flushing and a byte ceiling.
     pub(crate) fn new(inner: FilteredStreamingBody, max_response_bytes: usize) -> Self {
         Self {
@@ -1221,14 +1239,13 @@ impl StreamingResponseBody for CalloutStreamingBody {
     }
 
     async fn cancel(&mut self) {
-        self.pending.clear();
-        self.pending_completion = None;
-        self.deferred_error = None;
-        if let Some(mut inner) = self.inner.take() {
-            inner.cancel().await;
-            self.held_extensions = Some(inner.into_continuation().into_parent_extensions());
+        // Recover the parent extensions synchronously, but keep the
+        // cluster slot until teardown finishes or cancellation is dropped.
+        #[cfg(feature = "chain-binding")]
+        let _lease = self.inner.as_mut().and_then(|inner| inner.continuation.lease.take());
+        if let Some(upstream) = self.begin_cancel() {
+            (*upstream).cancel().await;
         }
-        self.finished = true;
     }
 
     async fn cancel_with_extensions(&mut self, extensions: &mut RequestExtensions) {
@@ -1554,6 +1571,30 @@ pub(crate) mod tests {
             }
             Ok(crate::FilterAction::Continue)
         }
+    }
+
+    #[cfg(feature = "bandwidth")]
+    #[tokio::test]
+    async fn callout_restores_parent_state_before_transport_cancellation() {
+        use crate::StreamingResponseBody as _;
+
+        let (addr, backend) = spawn_stalling_backend().await;
+        let (mut inner, _) = paced_output(1, 1000, 0, 0);
+        inner.upstream = Some(Box::new(open_stream(addr).await));
+        inner.continuation.extensions.insert(super::StreamBodySuppressed);
+        inner.continuation.extensions.insert(42_u32);
+        let mut callout = CalloutStreamingBody::new(inner, 1024);
+        let transport = callout.begin_cancel().expect("transport still pending cancellation");
+        let mut parent = crate::RequestExtensions::default();
+        callout.swap_extensions(&mut parent);
+        drop(callout);
+        assert_eq!(parent.get::<u32>(), Some(&42));
+        assert!(
+            parent.get::<super::StreamBodySuppressed>().is_none(),
+            "executor state must not reach the caller even before transport cleanup"
+        );
+        drop(transport);
+        backend.abort();
     }
 
     #[cfg(feature = "bandwidth")]
