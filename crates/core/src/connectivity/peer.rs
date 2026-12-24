@@ -788,9 +788,10 @@ async fn owner_resolve<L: BlockingLookup>(
 ///
 /// Wraps [`resolve_address`] with the runtime SSRF / DNS-rebinding control
 /// documented for `insecure_options.allow_private_upstreams`: a hostname
-/// that resolves into loopback, RFC 1918, link-local (including
-/// `169.254.169.254`), CGNAT, the unspecified address, or IPv6
-/// unique-local space is refused unless `allow_private` is `true`.
+/// that resolves to an address that is not globally reachable
+/// ([`is_private_upstream_ip`]) is refused unless `allow_private` is `true`.
+///
+/// [`is_private_upstream_ip`]: crate::connectivity::is_private_upstream_ip
 ///
 /// Literal socket addresses bypass the check. They are not forgeable,
 /// the operator wrote the exact address Praxis connects to, and they are
