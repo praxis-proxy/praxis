@@ -371,6 +371,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   would refuse. A TLS handshake that fails or stalls does not fall back. Host
   and SNI are unchanged. Not yet on the hyper backend. (#1599)
 
+- On Linux amd64, `make test-container-run` can launch h2spec and write its
+  XML report in the cache volume even when the checkout is read-only.
+
 - Response-body hooks in streaming filtered sub-requests now stop at the step
   deadline, for mid-stream chunks and the end-of-stream pass. A hook that
   blocks its thread past the deadline and then returns counts as timed out
