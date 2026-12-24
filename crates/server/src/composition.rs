@@ -572,6 +572,9 @@ impl ServerComposition {
     /// effective YAML, including resolved chains and best-effort redaction.
     /// Custom factories run in validation mode. Runtime services stay stopped.
     ///
+    /// Delegates to [`crate::dump_with_composition`] so the CLI flag and
+    /// embedded callers run the exact same validation and redaction path.
+    ///
     /// # Errors
     ///
     /// Returns load, validation, serialization or output errors. Validation
@@ -581,13 +584,13 @@ impl ServerComposition {
         explicit: Option<&str>,
         writer: &mut W,
     ) -> Result<(), crate::StartupError> {
-        let (config, file) = self.load_and_validate(explicit)?;
+        let (config, file, warnings) = self.load_config(explicit)?;
+        warnings.emit();
         let source = file
             .as_ref()
             .and_then(|file| file.path.to_str())
             .unwrap_or("<built-in default>");
-        let dump = crate::dump::build_dump(&config, source)?;
-        crate::dump::write_dump(&dump, writer)
+        crate::dump::dump_with_composition(&config, source, self, writer)
     }
 
     /// Register a pipeline-extension factory.
@@ -694,13 +697,19 @@ impl Default for ServerComposition {
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::indexing_slicing,
+    clippy::manual_async_fn,
+    clippy::panic,
+    clippy::single_char_lifetime_names,
     clippy::too_many_lines,
-    reason = "tests"
+    reason = "tests use unwrap/expect/indexing/panic for brevity; factories keep the frozen RPITIT 'a signatures"
 )]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use praxis_filter::RequestExtensions;
+    use praxis_filter::{
+        ConfigChange, NamespaceKey, RequestExtensions, Service, ServiceCtx, ServiceDeps, StartupMigration,
+    };
+    use serde::{Deserialize, Serialize};
 
     use super::*;
 
@@ -758,6 +767,178 @@ mod tests {
             err.message(),
             "unknown service 'svc:main'",
             "the ServiceError message must render verbatim"
+        );
+    }
+
+    /// Payload of `ProbeFactory`.
+    struct ProbePayload;
+
+    /// A payload type `ProbeFactory` never builds, for type-mismatch probes.
+    struct WrongPayload;
+
+    /// Config of `ProbeFactory`.
+    #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct ProbeConfig {
+        /// Instances this one depends on (empty in the fixtures).
+        #[serde(default)]
+        deps: Vec<String>,
+    }
+
+    /// A factory whose migration and `create` futures panic if polled, so a
+    /// passing test proves validation performs no service I/O.
+    struct ProbeFactory;
+
+    impl ServiceFactory for ProbeFactory {
+        type Config = ProbeConfig;
+        type Service = ProbePayload;
+
+        fn startup_migration<'a>(
+            &'a self,
+            _cfg: &'a ProbeConfig,
+        ) -> Result<Option<StartupMigration<'a>>, ServiceError> {
+            Ok(Some(StartupMigration {
+                namespace: NamespaceKey::new("probe:ns")?,
+                run: Box::pin(async { panic!("startup migration must not run during validation") }),
+            }))
+        }
+
+        fn create<'a>(
+            &'a self,
+            _cfg: &'a ProbeConfig,
+            _ctx: &'a ServiceCtx,
+        ) -> impl Future<Output = Result<Service<ProbePayload>, ServiceError>> + Send + 'a {
+            async { panic!("create must not be polled during validation") }
+        }
+
+        fn validate_config(&self, cfg: &ProbeConfig, deps: &mut ServiceDeps<'_>) -> Result<(), ServiceError> {
+            for dep in &cfg.deps {
+                deps.require::<ProbePayload>(dep)?;
+            }
+            Ok(())
+        }
+
+        fn redact_config(&self, cfg: &ProbeConfig) -> ProbeConfig {
+            cfg.clone()
+        }
+
+        fn classify_change(&self, _old: &ProbeConfig, _new: &ProbeConfig) -> ConfigChange {
+            ConfigChange::Restart
+        }
+    }
+
+    const PROBE_SERVICE_YAML: &str = r#"
+listeners:
+  - name: web
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters: []
+services:
+  instances:
+    db:
+      type: probe_db
+      deps: []
+"#;
+
+    #[test]
+    fn validate_with_composition_checks_custom_service_and_extension_refs_without_io() {
+        let config = Config::from_yaml(PROBE_SERVICE_YAML).unwrap();
+
+        // An extension factory declaring a late-bound reference: the name and
+        // payload type are checked now; binding happens only at activation.
+        let referencing = ServerComposition::standard()
+            .add_pipeline_extension_factory(|ctx| {
+                ctx.reference::<ProbePayload>("db")?;
+                Ok(Box::new(Marker(7)))
+            })
+            .add_service_factory("probe_db", ProbeFactory);
+        crate::validate_with_composition(&config, referencing)
+            .expect("a declared service reference must validate without activation");
+
+        let unknown_name = ServerComposition::standard()
+            .add_pipeline_extension_factory(|ctx| {
+                ctx.reference::<ProbePayload>("missing")?;
+                Ok(Box::new(Marker(7)))
+            })
+            .add_service_factory("probe_db", ProbeFactory);
+        let unknown_err = crate::validate_with_composition(&config, unknown_name)
+            .unwrap_err()
+            .to_string();
+        assert!(unknown_err.contains("unknown service 'missing'"), "{unknown_err}");
+
+        let wrong_type = ServerComposition::standard()
+            .add_pipeline_extension_factory(|ctx| {
+                ctx.reference::<WrongPayload>("db")?;
+                Ok(Box::new(Marker(7)))
+            })
+            .add_service_factory("probe_db", ProbeFactory);
+        let mismatch_err = crate::validate_with_composition(&config, wrong_type)
+            .unwrap_err()
+            .to_string();
+        assert!(mismatch_err.contains("type mismatch"), "{mismatch_err}");
+
+        // An unknown `F::Config` field is rejected when the typed config is
+        // parsed by its factory during Step 1.
+        let bad_field = Config::from_yaml(
+            r#"
+listeners:
+  - name: web
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters: []
+services:
+  instances:
+    db:
+      type: probe_db
+      bogus: true
+"#,
+        )
+        .unwrap();
+        let bad_field_err = crate::validate_with_composition(
+            &bad_field,
+            ServerComposition::standard().add_service_factory("probe_db", ProbeFactory),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            bad_field_err.contains("services.instances['db']") && bad_field_err.contains("unknown field `[REDACTED]`"),
+            "the unknown typed-config field must be rejected naming the instance: {bad_field_err}"
+        );
+
+        // A `ServiceDeps` cycle is rejected with the full cycle path.
+        let cyclic = Config::from_yaml(
+            r#"
+listeners:
+  - name: web
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters: []
+services:
+  instances:
+    a:
+      type: probe_db
+      deps: [b]
+    b:
+      type: probe_db
+      deps: [a]
+"#,
+        )
+        .unwrap();
+        let cycle_err = crate::validate_with_composition(
+            &cyclic,
+            ServerComposition::standard().add_service_factory("probe_db", ProbeFactory),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            cycle_err.contains("cycle") && cycle_err.contains("a -> b -> a"),
+            "the dependency cycle must be rejected with the full path: {cycle_err}"
         );
     }
 
