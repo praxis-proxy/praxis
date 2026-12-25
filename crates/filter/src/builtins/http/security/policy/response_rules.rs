@@ -1041,6 +1041,38 @@ routes:
     }
 
     #[test]
+    fn metadata_only_policy_keeps_the_configured_session_store() -> Result<(), FilterError> {
+        for store in [
+            "{ kind: memory, max_sessions: 7 }",
+            "{ kind: valkey, endpoint: \"valkey:6379\" }",
+        ] {
+            let yaml = format!(
+                r#"
+global:
+  session_store: {store}
+routes:
+  - llm: "*"
+    authorization:
+      post_invocation:
+        - "taint(responded, session)"
+"#,
+            );
+            let filtered: Option<Value> = metadata_only_policy(&yaml)?
+                .map(|filtered| serde_yaml::from_str(&filtered))
+                .transpose()?;
+            let expected: Value = serde_yaml::from_str(store)?;
+            assert_eq!(
+                filtered
+                    .as_ref()
+                    .and_then(|policy| policy.get("global")?.get("session_store")),
+                Some(&expected),
+                "{store}",
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn quoted_result_literal_in_pdp_expression_is_not_content() {
         let yaml = format!(
             r#"{PLUGINS}

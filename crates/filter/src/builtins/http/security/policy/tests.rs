@@ -9520,7 +9520,12 @@ async fn a_label_saved_on_a_response_reaches_the_next_request() -> Result<(), cr
             let req = request_for_alice();
             let mut response = crate::test_utils::make_response();
             let mut ctx = make_filter_context(&req);
-            admit_inference(&filter, &mut ctx).await;
+            let mut request = Some(bytes::Bytes::from_static(INFERENCE_REQUEST));
+            let action = filter.on_request_body(&mut ctx, &mut request, true).await?;
+            assert!(
+                matches!(action, FilterAction::BodyDone),
+                "store {session_store:?}: {action:?}"
+            );
             ctx.extensions.insert(PolicyResponseContext::new(HashMap::new()));
             finish_inference_response(&filter, &mut ctx, &mut response, body).await?;
 
