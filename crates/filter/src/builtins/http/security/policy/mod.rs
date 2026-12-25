@@ -335,6 +335,7 @@ mod response_rules;
 mod routed_credential;
 mod secret_providers;
 mod secret_refresh;
+mod session_store;
 mod transport;
 
 pub use context::{PolicyResponseContext, PolicyResponseOutput};

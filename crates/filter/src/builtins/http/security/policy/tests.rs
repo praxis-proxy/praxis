@@ -7506,6 +7506,20 @@ routes:
     (dir, cfg_path.to_str().expect("utf8 path").to_owned())
 }
 
+/// Write a policy that taints the session on a response and denies a tainted request.
+fn write_llm_response_taint_config(session_store: &str) -> Result<(TempDir, String), std::io::Error> {
+    let (dir, path) = write_llm_response_context_config(false);
+    let yaml = std::fs::read_to_string(&path)?
+        .replace("require(completion.tokens.total > 100)", "taint(answered, session)")
+        .replace(
+            "        - \"require(authenticated)\"\n",
+            "        - \"require(authenticated)\"\n        - \"security.labels contains 'answered': deny('answered')\"\n",
+        )
+        .replace("global:\n", &format!("global:\n{session_store}"));
+    std::fs::write(&path, yaml)?;
+    Ok((dir, path))
+}
+
 /// Write a policy that observes trusted metadata without also checking content.
 fn write_llm_metadata_only_config(deny: bool) -> (TempDir, String) {
     let (dir, path) = write_llm_response_context_config(deny);
@@ -8169,6 +8183,28 @@ async fn admit_inference(filter: &PolicyFilter, ctx: &mut crate::HttpFilterConte
             .await
             .expect("request phase ran"),
     );
+}
+
+/// Run both response phases; `None` is a response that ends at its headers.
+async fn finish_inference_response<'a>(
+    filter: &PolicyFilter,
+    ctx: &mut crate::HttpFilterContext<'a>,
+    response: &'a mut crate::Response,
+    body: Option<&'static str>,
+) -> Result<(), crate::FilterError> {
+    if body.is_none() {
+        response.status = http::StatusCode::NO_CONTENT;
+    }
+    ctx.response_header = Some(response);
+    let head = filter.on_response(ctx).await?;
+    assert!(matches!(head, FilterAction::Continue), "{head:?}");
+    ctx.response_header = None;
+    if let Some(body) = body {
+        let mut body = Some(bytes::Bytes::from_static(body.as_bytes()));
+        let action = filter.on_response_body(ctx, &mut body, true).await?;
+        assert!(matches!(action, FilterAction::Continue), "{action:?}");
+    }
+    Ok(())
 }
 
 /// Return a chat request containing redactable text.
@@ -9473,6 +9509,32 @@ async fn accept_encoding_survives_a_request_only_inference_policy() {
             .any(|(name, _)| name == http::header::ACCEPT_ENCODING),
         "a pre-invocation-only policy reads no completion, so compression should survive",
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_label_saved_on_a_response_reaches_the_next_request() -> Result<(), crate::FilterError> {
+    for session_store in ["", "  session_store: { kind: memory }\n"] {
+        for body in [Some(WITHIN_BUDGET_RESPONSE), Some("[1]"), Some(NON_JSON_RESPONSE), None] {
+            let (_dir, path) = write_llm_response_taint_config(session_store)?;
+            let filter = build_read_write_filter(path);
+            let req = request_for_alice();
+            let mut response = crate::test_utils::make_response();
+            let mut ctx = make_filter_context(&req);
+            admit_inference(&filter, &mut ctx).await;
+            ctx.extensions.insert(PolicyResponseContext::new(HashMap::new()));
+            finish_inference_response(&filter, &mut ctx, &mut response, body).await?;
+
+            let next = request_for_alice();
+            let mut ctx = make_filter_context(&next);
+            let mut request = Some(bytes::Bytes::from_static(INFERENCE_REQUEST));
+            let action = filter.on_request_body(&mut ctx, &mut request, true).await?;
+            assert!(
+                matches!(action, FilterAction::Reject(_)),
+                "store {session_store:?}, response {body:?}: {action:?}",
+            );
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]

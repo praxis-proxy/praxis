@@ -77,6 +77,7 @@ use super::{
     routed_credential::{self, CredentialContract, Refusal, ReplyFormat},
     secret_providers::secret_provider_registry,
     secret_refresh::SecretRefresher,
+    session_store::SessionStores,
     transport::PolicyHttpTransport,
 };
 use crate::{
@@ -1245,9 +1246,9 @@ impl PolicyFilter {
         })?;
 
         let replay = DpopReplay::from_config(cfg.dpop_replay_store, &yaml)?;
-        let session_store: Arc<dyn ppe::SessionStore> = Arc::new(ppe::MemorySessionStore::new());
+        let session_stores = SessionStores::new();
         let mgr = Arc::new(PolicyEngine::default());
-        Self::install_plugins(&mgr, Arc::clone(&session_store));
+        Self::install_plugins(&mgr, &session_stores);
         replay.install(&mgr);
 
         // The lazy connection pool must not bind to the temporary init runtime.
@@ -1390,7 +1391,7 @@ impl PolicyFilter {
                         Arc::clone(&transport),
                         (!validation_only)
                             .then(|| (init_key(&cfg.config_path, &yaml, "response"), cfg.init_timeout_secs)),
-                        Arc::clone(&session_store),
+                        &session_stores,
                         &host,
                         &replay,
                     )
@@ -1550,12 +1551,12 @@ impl PolicyFilter {
         source: &str,
         transport: Arc<PolicyHttpTransport>,
         init: Option<(u64, u64)>,
-        session_store: Arc<dyn ppe::SessionStore>,
+        session_stores: &SessionStores,
         host: &super::HostRegistrations,
         replay: &DpopReplay,
     ) -> Result<Arc<PolicyEngine>, FilterError> {
         let manager = Arc::new(PolicyEngine::default());
-        Self::install_plugins(&manager, session_store);
+        Self::install_plugins(&manager, session_stores);
         replay.install(&manager);
         if !manager.set_secret_providers(secret_provider_registry(&transport, &host.secret_providers)?) {
             tracing::warn!(
@@ -2428,7 +2429,7 @@ impl PolicyFilter {
         clippy::too_many_lines,
         reason = "the feature-gated factory list mirrors Cargo's independently selectable Policy builtins"
     )]
-    fn install_plugins(mgr: &Arc<PolicyEngine>, session_store: Arc<dyn ppe::SessionStore>) {
+    fn install_plugins(mgr: &Arc<PolicyEngine>, session_stores: &SessionStores) {
         #[cfg(any(
             feature = "policy-builtins",
             feature = "policy-api-key",
@@ -2446,17 +2447,11 @@ impl PolicyFilter {
         ))]
         {
             ppe::register_builtin_plugins(mgr);
-            ppe::register_apl(
-                mgr,
-                ppe::AplOptions {
-                    dispatch_cache: Arc::new(ppe::DispatchCache::new()),
-                    session_store,
-                    pdps: Vec::new(),
-                    pdp_factories: ppe::builtin_pdp_factories(),
-                    session_store_factories: ppe::builtin_session_store_factories(),
-                    base_capabilities: None,
-                },
-            );
+            let mut options = ppe::AplOptions::in_process();
+            options.pdp_factories = ppe::builtin_pdp_factories();
+            options.session_store_factories = ppe::builtin_session_store_factories();
+            session_stores.install(&mut options);
+            let _visitor = ppe::register_apl(mgr, options);
         }
         #[cfg(not(any(
             feature = "policy-builtins",
@@ -2475,7 +2470,7 @@ impl PolicyFilter {
         )))]
         {
             let mut options = ppe::AplOptions::in_process();
-            options.session_store = session_store;
+            session_stores.install(&mut options);
             let _visitor = ppe::register_apl(mgr, options);
         }
     }

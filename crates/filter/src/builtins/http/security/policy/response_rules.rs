@@ -381,12 +381,6 @@ fn filter_document(document: &mut Value) -> Result<usize, FilterError> {
     let Some(root) = document.as_mapping_mut() else {
         return Ok(0);
     };
-    // The response view must observe labels written by the request view. Its
-    // visitor starts with the shared store supplied by the host; do not let a
-    // second `global.session_store` declaration replace that handle.
-    if let Some(global) = root.get_mut("global").and_then(Value::as_mapping_mut) {
-        global.remove("session_store");
-    }
     let metadata_plugins = retain_metadata_response_plugins(root);
     // Keep a copy of explicit plugin references before content-dependent
     // steps are removed. A capable plugin referenced only by a dropped

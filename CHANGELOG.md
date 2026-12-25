@@ -298,6 +298,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- Session labels that `cmf.llm_output` rules save through a host's
+  `PolicyResponseContext` now go to the policy's `global.session_store`. They
+  went to a separate in-memory store, so later requests missed them.
+
 - `trace_context` reuses an inbound `x-request-id` only when the `request_id`
   filter would accept it (at most 128 bytes of ASCII alphanumerics, `-`, `_`,
   `.` and `:`), and generates a fresh one otherwise. Without a trace context,
