@@ -841,7 +841,9 @@ pub(super) enum ResponseCustomState {
 /// receives HTTP 415 with violation code `policy.unsupported_content_encoding`
 /// and `Accept-Encoding: identity`, even with `llm.require_model: false` or
 /// `require_protocol_metadata: false`. Clients on these routes send
-/// uncompressed bodies.
+/// uncompressed bodies. A nonempty body whose `Content-Type` names a `charset`
+/// other than UTF-8 receives HTTP 415 with violation code
+/// `policy.unsupported_charset` in the same cases.
 ///
 /// Rules see every request header line the upstream receives. A value is
 /// read as UTF-8, and bytes that are not UTF-8 (`obs-text`) are replaced by
@@ -4219,6 +4221,40 @@ fn encoded_body_rejection() -> Rejection {
         ))
 }
 
+/// Whether every `charset` that the Content-Type fields of `headers` declare is
+/// UTF-8. No charset at all counts as UTF-8.
+///
+/// Finds the word anywhere in the value, since upstreams differ in how they
+/// split parameters. Some also skip a comment or an odd space before the `=`,
+/// so a `charset` with any `=` after it must have the plain form, and nothing
+/// may follow its value but the next parameter.
+fn charsets_are_utf8(headers: &http::HeaderMap) -> bool {
+    headers.get_all(http::header::CONTENT_TYPE).iter().all(|value| {
+        let value = String::from_utf8_lossy(value.as_bytes()).to_ascii_lowercase();
+        value.match_indices("charset").all(|(at, word)| {
+            let after = value.split_at(at + word.len()).1.trim_start();
+            let Some(named) = after.strip_prefix('=') else {
+                return !after.contains('=');
+            };
+            let named = named.trim_start();
+            ["\"utf-8\"", "\"utf8\"", "utf-8", "utf8"]
+                .iter()
+                .find_map(|utf8| named.strip_prefix(utf8))
+                .map(str::trim_start)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with([';', ',']))
+        })
+    })
+}
+
+/// HTTP 415 rejection for an entity request body in a charset policy does not
+/// decode.
+fn charset_rejection() -> Rejection {
+    Rejection::status(415)
+        .with_header("Content-Type", "text/plain")
+        .with_header(VIOLATION_HEADER, "policy.unsupported_charset")
+        .with_body(Bytes::from_static(b"policy: the request body must be UTF-8"))
+}
+
 /// Build a missing inference model violation.
 fn missing_model_violation() -> PluginViolation {
     PluginViolation::new("llm.model_missing", "request body carries no usable top-level `model`")
@@ -4495,6 +4531,15 @@ impl HttpFilter for PolicyFilter {
 
         // A streamed body arrives in chunks, so remember whether any carried bytes.
         if body.as_ref().is_some_and(|chunk| !chunk.is_empty()) {
+            // Policy reads the body as UTF-8, so an upstream that honors another
+            // charset would act on other text than policy judged.
+            if !charsets_are_utf8(&ctx.request.headers) {
+                tracing::debug!(
+                    target: "policy.filter",
+                    "entity request body declares a charset other than UTF-8; refusing (fail-closed)",
+                );
+                return Ok(FilterAction::Reject(charset_rejection()));
+            }
             state_mut(ctx).request_body_seen = true;
         }
 

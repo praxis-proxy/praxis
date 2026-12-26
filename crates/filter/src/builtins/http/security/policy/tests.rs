@@ -10749,6 +10749,106 @@ async fn a_compressed_inference_body_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[expect(clippy::too_many_lines, reason = "each header is one way to name a charset")]
+async fn a_body_in_another_charset_is_refused() -> Result<(), crate::FilterError> {
+    let (_dir, models) = write_llm_route_config();
+    let (_tools_dir, tools) = write_tool_route_config();
+    let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}}"#;
+    let inference = r#"{"model":"allowed-model","messages":[]}"#;
+    for (content_type, refused) in [
+        ("application/json", false),
+        ("application/json; charset=utf-8", false),
+        ("application/json; Charset = \"UTF-8\"", false),
+        ("application/json;charset=utf8; v=1", false),
+        ("application/json; charset=utf-7", true),
+        ("application/json; charset=\"utf-16\"", true),
+        ("application/json; CHARSET=iso-8859-1", true),
+        ("application/json; charset=utf-8; charset=utf-7", true),
+        ("application/json; v=\"a;\"; charset=utf-7", true),
+        ("application/json; charset*=utf-7''x", true),
+        ("application/json; charset=utf-80", true),
+        ("application/json; charset=utf-8''utf-7", true),
+        ("application/json; charset=utf-8 ''utf-7", true),
+        ("application/json; charset=\"utf-8;\"''utf-7", true),
+        ("application/json; charset(x)=utf-7", true),
+        ("application/json; charset (;) =utf-7", true),
+        ("application/json; charset(charset=utf-8 )=utf-7", true),
+        ("application/json; charset\u{a0}=utf-7", true),
+        ("application/json; charset", false),
+        ("multipart/form-data; boundary=charset-1", false),
+    ] {
+        let header: Vec<u8> = content_type.chars().map(u8::try_from).collect::<Result<_, _>>()?;
+        for (path, body, method) in [(&tools, call, Some("tools/call")), (&models, inference, None)] {
+            let filter = build_filter(path.clone());
+            let mut req = request_for_alice();
+            req.headers.insert("content-type", HeaderValue::from_bytes(&header)?);
+            let mut ctx = make_filter_context(&req);
+            if let Some(method) = method {
+                ctx.filter_metadata.insert("mcp.method", method)?;
+                ctx.filter_metadata.insert("mcp.name", "echo")?;
+            }
+
+            let action = filter
+                .on_request_body(&mut ctx, &mut Some(bytes::Bytes::from(body)), true)
+                .await?;
+
+            let charset = matches!(
+                &action,
+                FilterAction::Reject(rejection)
+                    if rejection.status == 415
+                        && has_header(rejection, "x-policy-violation", "policy.unsupported_charset")
+            );
+            assert_eq!(charset, refused, "{content_type}: {body}: {action:?}");
+            assert_eq!(
+                matches!(action, FilterAction::BodyDone),
+                !refused,
+                "{content_type}: {body}: {action:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_content_type_line_cannot_hide_a_charset() -> Result<(), crate::FilterError> {
+    let (_dir, path) = write_llm_route_config();
+    let filter = build_filter(path);
+    let mut req = request_for_alice();
+    for content_type in ["application/json", "application/json; charset=utf-7"] {
+        req.headers
+            .append("content-type", HeaderValue::from_static(content_type));
+    }
+    let mut ctx = make_filter_context(&req);
+    let mut body = Some(bytes::Bytes::from_static(br#"{"model":"allowed-model","messages":[]}"#));
+
+    let action = filter.on_request_body(&mut ctx, &mut body, true).await?;
+
+    assert!(
+        matches!(&action, FilterAction::Reject(rejection) if rejection.status == 415),
+        "{action:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bodyless_request_may_name_any_charset() -> Result<(), crate::FilterError> {
+    let (_dir, path) = write_llm_route_config();
+    let filter = build_filter(path);
+    let mut req = request_for_alice();
+    req.method = Method::GET;
+    req.headers.insert(
+        "content-type",
+        HeaderValue::from_static("text/plain; charset=iso-8859-1"),
+    );
+    let mut ctx = make_filter_context(&req);
+
+    let action = filter.on_request_body(&mut ctx, &mut None, true).await?;
+
+    assert!(matches!(action, FilterAction::BodyDone), "{action:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_compressed_body_on_an_unclassified_mcp_policy_is_refused() {
     let (_dir, path) = write_tool_route_config();
     let filter = PolicyFilter::new(

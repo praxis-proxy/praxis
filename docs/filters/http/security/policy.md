@@ -135,7 +135,7 @@ A lone differently cased field such as `Tools` is not a duplicate. `llm.request`
 
 The `cmf.llm_input` message includes Anthropic document titles, context, and inline text, in that order. Search results contribute title, source, and content. This includes blocks inside tool results. Document URL and file references and base64 data are skipped.
 
-Policy reads a request body as sent and decodes no content coding. On a policy with entity or `llm:` routes, a request whose `Content-Encoding` names anything but `identity` (such as `gzip`, `deflate` or `br`) receives HTTP 415 with violation code `policy.unsupported_content_encoding` and `Accept-Encoding: identity`, even with `llm.require_model: false` or `require_protocol_metadata: false`. Clients on these routes send uncompressed bodies.
+Policy reads a request body as sent and decodes no content coding. On a policy with entity or `llm:` routes, a request whose `Content-Encoding` names anything but `identity` (such as `gzip`, `deflate` or `br`) receives HTTP 415 with violation code `policy.unsupported_content_encoding` and `Accept-Encoding: identity`, even with `llm.require_model: false` or `require_protocol_metadata: false`. Clients on these routes send uncompressed bodies. A nonempty body whose `Content-Type` names a `charset` other than UTF-8 receives HTTP 415 with violation code `policy.unsupported_charset` in the same cases.
 
 Rules see every request header line the upstream receives. A value is read as UTF-8, and bytes that are not UTF-8 (`obs-text`) are replaced by U+FFFD, so such a header is still present to policy, though no rule can match its exact bytes.
 
