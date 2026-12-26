@@ -9,7 +9,7 @@ use http::{HeaderValue, Method};
 use super::{
     config::{BodyAccessMode, LlmOptions, PolicyFilterConfig},
     filter::PolicyFilter,
-    rate_limit_tests::{context, filter_config, recorded_policy, rejection, request},
+    rate_limit_tests::{context, filter_config, plugins as plugins_that_ran, recorded_policy, rejection, request},
     tests::{
         OVER_BUDGET_RESPONSE, ROOMY_MCP_RESPONSE, build_read_write_filter, json_response, mint_jwt, post_only_exchange,
         standard_claims, write_entity_config_with_global_authz, write_entity_config_with_routes,
@@ -398,6 +398,62 @@ async fn an_unrouted_model_streams_when_no_rule_reads_its_answer() -> Result<(),
     let head = stream_head_for(&unlisted_model_filter(path), "gpt-4o").await?;
 
     assert!(matches!(head, FilterAction::Continue), "{head:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[expect(clippy::too_many_lines, reason = "one policy per level a limit can sit at")]
+async fn a_rate_limit_at_any_level_loads_beside_a_rule_without_a_body() -> Result<(), crate::FilterError> {
+    let limits = "rate_limits: [llm-limit]";
+    let rule = "authorization: { post_invocation: [\"require(http.status == 200)\"] }";
+    let levels = [
+        ("global", format!("  {limits}\n  defaults: {{ llm: {{ {rule} }} }}\n")),
+        ("default", format!("  defaults: {{ llm: {{ {limits}, {rule} }} }}\n")),
+        (
+            "group",
+            format!("groups:\n  g: {{ {limits}, {rule} }}\nroutes:\n  - {{ llm: gpt-4o, groups: g }}\n"),
+        ),
+        ("route", format!("routes:\n  - {{ llm: gpt-4o, {limits}, {rule} }}\n")),
+    ];
+    let (plugins, _) = LLM_DEFAULT_POST_WITHOUT_ROUTES
+        .split_once("  rate_limits:")
+        .ok_or("the fixture declares a limit")?;
+    // This limiter could also run without a body, but no step runs it there.
+    let capable = plugins
+        .replace("[ratelimit.llm_input]", "[ratelimit.llm_input, cmf.llm_output]")
+        .replace("[read_subject]", "[read_subject, metadata_only_response]");
+    let policies = levels
+        .iter()
+        .flat_map(|(level, policy)| [plugins, capable.as_str()].map(|plugins| (level, format!("{plugins}{policy}"))));
+    for (level, policy) in policies {
+        let (_dir, path, calls) = recorded_policy("test/limit-without-body-recorder", &policy);
+
+        let filter = PolicyFilter::new(
+            PolicyFilterConfig {
+                body_access: BodyAccessMode::ReadWrite,
+                llm: LlmOptions {
+                    require_route: false,
+                    ..LlmOptions::default()
+                },
+                ..filter_config(path)
+            },
+            None,
+        )
+        .map_err(|error| format!("{level}: {error}"))?;
+
+        assert!(
+            filter.response_context_engine().is_some(),
+            "{level}: the rule runs without a body"
+        );
+        let head = stream_head_for(&filter, "gpt-4o").await?;
+        assert!(matches!(head, FilterAction::Continue), "{level}: {head:?}");
+        let ran = plugins_that_ran(&calls);
+        assert_eq!(
+            ran.iter().filter(|plugin| *plugin == "llm-limit").count(),
+            1,
+            "{level}: the limiter runs once"
+        );
+    }
     Ok(())
 }
 

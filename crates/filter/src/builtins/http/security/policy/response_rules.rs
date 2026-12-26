@@ -329,7 +329,7 @@ fn prune_unreachable_metadata_plugins(
     });
 }
 
-/// Collect explicit `run(plugin)` references from a YAML value.
+/// Collect the plugins that a `run(plugin)` step or a `rate_limits:` list names.
 fn plugin_references(value: &Value) -> HashSet<String> {
     let mut references = HashSet::new();
     collect_plugin_references(value, &mut references);
@@ -353,9 +353,16 @@ fn collect_plugin_references(value: &Value, references: &mut HashSet<String>) {
         Value::Sequence(values) => values
             .iter()
             .for_each(|value| collect_plugin_references(value, references)),
-        Value::Mapping(values) => values
-            .values()
-            .for_each(|value| collect_plugin_references(value, references)),
+        Value::Mapping(values) => {
+            for (key, value) in values {
+                if key.as_str() == Some("rate_limits") {
+                    let steps = value.get("steps").unwrap_or(value);
+                    let names = steps.as_sequence().into_iter().flatten().filter_map(Value::as_str);
+                    references.extend(names.map(str::to_owned));
+                }
+                collect_plugin_references(value, references);
+            }
+        },
         Value::Tagged(tagged) => collect_plugin_references(&tagged.value, references),
         Value::Null | Value::Bool(_) | Value::Number(_) => {},
     }
@@ -410,6 +417,8 @@ fn filter_policy_block(
     mapping.remove("result");
     mapping.remove("authentication");
     mapping.remove("credential_bind");
+    // The full engine runs the limiters, and their plugins are dropped here.
+    mapping.remove("rate_limits");
     let Some(authorization) = mapping.get_mut("authorization").and_then(Value::as_mapping_mut) else {
         return Ok(0);
     };

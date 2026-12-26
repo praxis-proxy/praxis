@@ -317,6 +317,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `read_write` the other responses the filter cannot inspect, such as encoded
   ones, are now withheld for these models too.
 
+- A policy with `rate_limits:` loads when it also has a `cmf.llm_output` rule
+  that needs no response body. It failed with "references unknown plugin".
+
 - `assertions.response` in the `policy` filter now removes a governed response
   header whose value is not ASCII, and one whose asserted value cannot be
   sent. The upstream's own value reached the client in both cases. Response
