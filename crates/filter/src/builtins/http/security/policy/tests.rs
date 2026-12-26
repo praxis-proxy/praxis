@@ -6000,6 +6000,88 @@ global:
     (dir, cfg_path.to_str().expect("utf8 path").to_owned())
 }
 
+/// Answer `subject` with `header`, then return the header the client receives.
+async fn governed_header_after(
+    subject: &str,
+    header: &'static str,
+    upstream: &[u8],
+) -> Result<Option<HeaderValue>, crate::FilterError> {
+    let (_dir, path) = write_response_assertions_config();
+    let filter = build_filter(path);
+    let token = mint_jwt(&standard_claims(subject));
+    let mut req = make_request(Method::GET, "/");
+    req.headers
+        .insert("Authorization", HeaderValue::from_str(&format!("Bearer {token}"))?);
+    let mut ctx = make_filter_context(&req);
+    let admitted = filter.on_request(&mut ctx).await?;
+    assert!(matches!(admitted, FilterAction::Continue), "{admitted:?}");
+    let mut response = crate::test_utils::make_response();
+    response.headers.append(header, HeaderValue::from_bytes(upstream)?);
+    ctx.response_header = Some(&mut response);
+    let answered = filter.on_response(&mut ctx).await?;
+    assert!(matches!(answered, FilterAction::Continue), "{answered:?}");
+    let modified = ctx.response_headers_modified;
+    ctx.response_header = None;
+    assert!(modified, "an edited response must be marked as modified");
+    Ok(response.headers.remove(header))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stripped_response_header_goes_whatever_its_value() -> Result<(), crate::FilterError> {
+    for value in [&b"gunicorn"[..], b"Jos\xc3\xa9", b"\xff"] {
+        let left = governed_header_after("alice", "server", value).await?;
+
+        assert_eq!(left, None, "`strip: server` must remove {value:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_header_another_route_strips_keeps_its_bytes() -> Result<(), crate::FilterError> {
+    let (_dir, path, _calls) = super::rate_limit_tests::recorded_policy(
+        "test/strip-on-one-route",
+        "global:
+  authorization: { pre_invocation: [allow] }
+routes:
+  - http: { path_prefix: /private }
+    assertions: { response: { strip: [content-disposition] } }
+  - http: { path_prefix: /open }
+",
+    );
+    let filter = build_filter(path);
+    for value in [&b"a.pdf"[..], b"Jos\xc3\xa9.pdf", b"\xff.pdf"] {
+        for (target, kept) in [("/private", false), ("/open", true)] {
+            let req = make_request(Method::GET, target);
+            let mut ctx = make_filter_context(&req);
+            let admitted = filter.on_request(&mut ctx).await?;
+            assert!(matches!(admitted, FilterAction::Continue), "{admitted:?}");
+            let mut response = crate::test_utils::make_response();
+            response
+                .headers
+                .insert("content-disposition", HeaderValue::from_bytes(value)?);
+            ctx.response_header = Some(&mut response);
+
+            let _answered = filter.on_response(&mut ctx).await?;
+
+            ctx.response_header = None;
+            let left = response.headers.get("content-disposition").map(HeaderValue::as_bytes);
+            assert_eq!(left, kept.then_some(value), "{target}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_asserted_value_that_cannot_be_sent_leaves_no_upstream_value() -> Result<(), crate::FilterError> {
+    let left = governed_header_after("ali\u{1}ce", "x-decided-for", b"root").await?;
+
+    assert_eq!(
+        left, None,
+        "the upstream must not choose who the answer was decided for"
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_response_that_echoes_the_callers_token_loses_it() {
     let (_dir, path) = write_single_plugin_config();

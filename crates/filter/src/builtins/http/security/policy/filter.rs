@@ -49,7 +49,7 @@ use praxis_core::{connectivity::CidrRange, subrequest::SubRequestConnector};
 use super::{
     assertions::{
         GovernedNames, apply_request_assertions, apply_response_assertions, remove_governed_request_headers,
-        snapshot_response_headers, unreachable_response_levels,
+        unreachable_response_levels,
     },
     common_message_format::{entity_for_protocol_method, entity_for_protocol_method_post, mcp_entity_extension},
     config::{BodyAccessMode, PolicyFilterConfig},
@@ -70,7 +70,7 @@ use super::{
         reserialize_json_rpc_response_body, uninspectable_reason,
     },
     llm::{ParsedLlmRequest, ParsedLlmResponse, may_name_json_rpc_call, request_message, response_message},
-    request_facts::{RequestFacts, RequestView},
+    request_facts::{RequestFacts, RequestView, snapshot_headers},
     request_headers,
     request_state::{InferenceResponseKind, MetadataResponseDispatch, RequestState, state, state_mut},
     response_rules::{StreamResponsePolicy, metadata_only_policy, stream_response_policy},
@@ -1962,7 +1962,7 @@ impl PolicyFilter {
     ///
     /// [`RequestFacts`]: RequestFacts
     pub(super) fn snapshot_headers(ctx: &HttpFilterContext<'_>) -> std::collections::HashMap<String, String> {
-        super::request_facts::snapshot_headers(&ctx.request.headers)
+        snapshot_headers(&ctx.request.headers)
     }
 
     /// Capture this pipeline instance's [`RequestFacts`] at its first callback.
@@ -3858,7 +3858,7 @@ impl PolicyFilter {
         let Some(response) = ctx.response_header.as_ref() else {
             return;
         };
-        let headers = snapshot_response_headers(&response.headers);
+        let headers = snapshot_headers(&response.headers);
         let status = response.status.as_u16();
         let state = state_mut(ctx);
         state.response_headers = headers;
@@ -3878,7 +3878,7 @@ impl PolicyFilter {
         };
         let extensions = Self::response_extensions(
             ctx,
-            snapshot_response_headers(&response.headers),
+            snapshot_headers(&response.headers),
             response.status.as_u16(),
             &self.cfg,
             &self.trusted_proxies,

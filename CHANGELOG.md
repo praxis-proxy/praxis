@@ -310,6 +310,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   policy cannot parse but that starts as JSON and holds either name in quotes,
   such as request logs sent as NDJSON.
 
+- `assertions.response` in the `policy` filter now removes a governed response
+  header whose value is not ASCII, and one whose asserted value cannot be
+  sent. The upstream's own value reached the client in both cases. Response
+  rules now see a header whose value is not ASCII, as request rules do.
+
 - Session labels that `cmf.llm_output` rules save through a host's
   `PolicyResponseContext` now go to the policy's `global.session_store`. They
   went to a separate in-memory store, so later requests missed them.
