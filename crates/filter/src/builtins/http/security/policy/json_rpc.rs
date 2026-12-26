@@ -45,6 +45,16 @@ impl ParsedEnvelope {
         parse_unique_keys(body).map(Self)
     }
 
+    /// Whether the body was empty, not valid JSON or JSON `null`.
+    pub(super) fn is_null(&self) -> bool {
+        self.0.is_null()
+    }
+
+    /// Whether the body is a JSON array, the shape of a JSON-RPC batch.
+    pub(super) fn is_batch(&self) -> bool {
+        self.0.is_array()
+    }
+
     /// The raw `id` value (`Null` when absent), preserving the original
     /// shape so error envelopes echo exactly what the client sent.
     pub(super) fn id_value(&self) -> serde_json::Value {

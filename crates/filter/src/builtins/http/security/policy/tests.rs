@@ -7855,6 +7855,126 @@ async fn require_model_false_admits_a_request_with_no_model() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_json_rpc_batch_is_refused_like_the_calls_in_it() -> Result<(), crate::FilterError> {
+    let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}}"#;
+    let (_dir, path) = write_llm_and_tool_config();
+    let filter = build_filter_with_llm(
+        path,
+        super::config::LlmOptions {
+            require_model: false,
+            ..Default::default()
+        },
+    );
+    for body in [
+        call.to_owned(),
+        format!("[{call}]"),
+        format!(" [{call},{call}]"),
+        format!(r#"[{{}},"text",{call}]"#),
+        call.replace("jsonrpc", "JSONRPC").replace("method", "Method"),
+    ] {
+        let action = dispatch_inference_as(&filter, "alice", &body).await;
+
+        assert!(
+            matches!(&action, FilterAction::Reject(rejection) if rejection.status == 500),
+            "no classifier read {body}, so no tool rule ran; got {action:?}",
+        );
+    }
+    let action = dispatch_inference_as(&filter, "alice", r#"[{"text":"not JSON-RPC"}]"#).await;
+    assert!(
+        matches!(action, FilterAction::BodyDone),
+        "`require_model: false` admits other bodies; got {action:?}",
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[expect(clippy::too_many_lines, reason = "each body is one way to be unreadable")]
+async fn a_call_policy_cannot_parse_is_not_admitted_as_a_plain_body() -> Result<(), crate::FilterError> {
+    let call = |arguments: &str| {
+        format!(r#"{{"jsonrpc":"2.0","method":"tools/call","params":{{"name":"echo","arguments":{arguments}}}}}"#)
+    };
+    let deep = call(&format!("{}{}", "[".repeat(200), "]".repeat(200)));
+    let plain = call("{}");
+    let escaped = deep
+        .replace("jsonrpc", r"\u006asonrpc")
+        .replace("method", r"\u006dethod");
+    let (_dir, path) = write_llm_and_tool_config();
+    let filter = build_filter_with_llm(
+        path,
+        super::config::LlmOptions {
+            require_model: false,
+            ..Default::default()
+        },
+    );
+    for body in [
+        deep.clone(),
+        format!("[1,{deep}]"),
+        escaped,
+        format!("\u{feff}[{plain}]"),
+        format!("{plain}\n{plain}"),
+        deep.replace("jsonrpc", "JSONRPC").replace("method", "Method"),
+        plain.chars().flat_map(|letter| [letter, '\0']).collect(),
+        plain.chars().flat_map(|letter| ['\0', letter]).collect(),
+    ] {
+        let action = dispatch_inference_as(&filter, "alice", &body).await;
+
+        assert!(
+            matches!(&action, FilterAction::Reject(rejection) if rejection.status == 500),
+            "an upstream may still read the call in {body:?}; got {action:?}",
+        );
+    }
+    for body in [
+        "{\"text\":\"payment method failed\"}\n{\"text\":\"\\u0040\"}",
+        r"{\rtf1 The method}",
+        r#"[{"jsonrpc":"2.0","id":1,"result":{}},{"jsonrpc":"2.0","id":2,"error":{}}]"#,
+        "method=post&jsonrpc=no",
+        "\0\0\0\u{18}ftypmp42 method",
+        "{\"text\":\"cut off",
+        "{\"a\":1}\n{\"b\":2}",
+    ] {
+        let action = dispatch_inference_as(&filter, "alice", body).await;
+
+        assert!(
+            matches!(action, FilterAction::BodyDone),
+            "{body} is no call; got {action:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_classified_as_one_call_is_refused() -> Result<(), crate::FilterError> {
+    let allowed = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}}"#;
+    let hidden = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"delete","arguments":{}}}"#;
+    let (_dir, path) = write_llm_and_tool_config();
+    let filter = build_filter(path);
+    let deep = hidden.replace("{}", &format!("{}{}", "[".repeat(200), "]".repeat(200)));
+    for (body, refused) in [
+        (allowed.to_owned(), false),
+        (format!("[{allowed},{hidden}]"), true),
+        (format!("[{allowed},{deep}]"), true),
+        (format!("\u{feff}[{allowed},{hidden}]"), true),
+        (format!("{allowed}\n{hidden}"), true),
+    ] {
+        let req = request_for_alice();
+        let mut ctx = make_filter_context(&req);
+        ctx.filter_metadata.insert("mcp.method", "tools/call")?;
+        ctx.filter_metadata.insert("mcp.name", "echo")?;
+
+        let action = filter
+            .on_request_body(&mut ctx, &mut Some(bytes::Bytes::from(body.clone())), true)
+            .await?;
+
+        assert_eq!(
+            matches!(&action, FilterAction::Reject(rejection) if rejection.status == 400),
+            refused,
+            "policy judged only the call the classifier named in {body}; got {action:?}",
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[expect(
     clippy::too_many_lines,
     reason = "linear scenario; seeded metadata writes span several lines"

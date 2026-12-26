@@ -298,6 +298,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- The `policy` filter refuses a JSON-RPC batch on a policy with `tool:`,
+  `prompt:` or `resource:` routes. Beside `llm:` routes with
+  `llm.require_model: false`, an unclassified batch was sent on without running
+  those rules. A batch classified as one call now gets HTTP 400 with
+  `mcp.batch_unsupported`, since policy judged only that call, and a classified
+  body that policy cannot parse gets HTTP 400 with `mcp.unreadable_body`.
+  Without a classifier, three more kinds of body are now handled as JSON-RPC,
+  as one object with a string `method` already was: an array with such an
+  object, one whose `jsonrpc` or `method` is in another case, and one that
+  policy cannot parse but that starts as JSON and holds either name in quotes,
+  such as request logs sent as NDJSON.
+
 - Session labels that `cmf.llm_output` rules save through a host's
   `PolicyResponseContext` now go to the policy's `global.session_store`. They
   went to a separate in-memory store, so later requests missed them.

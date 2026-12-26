@@ -260,6 +260,8 @@
 //! | Policy suspend (human-in-the-loop approval pending) | HTTP 200 with a JSON-RPC error envelope carrying the violation's `proto_error_code` (`-32120`) instead of the generic deny code, plus the elicitation bundle (`elicitation_id` / `approver` / `expires_at` / `channel`) in `error.data` — a distinct code so the client can retry rather than treat it as a flat deny. |
 //! | Generic-HTTP (L7) policy deny | Plain HTTP response (default 403) with status / body / headers from the policy's `denyWith`, plus `X-Policy-Violation: <code>` — a non-MCP client gets a real HTTP status, not a JSON-RPC envelope. |
 //! | Missing `mcp.method` metadata | HTTP 500 (server-side misconfiguration; protocol classifier filter from `praxis-ai` missing or misordered). |
+//! | JSON-RPC batch classified as one call | HTTP 400 with violation code `mcp.batch_unsupported`. |
+//! | Nonempty classified MCP body that policy cannot parse | HTTP 400 with violation code `mcp.unreadable_body`. |
 //! | Inference request deny | Plain HTTP response with an OpenAI-compatible error envelope and `X-Policy-Violation`. |
 //! | Inference response deny | The response body is replaced; the committed status and headers cannot change. |
 //! | Oversized inference request | HTTP 413 with violation code `llm.body_too_large`. |

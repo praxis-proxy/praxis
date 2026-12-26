@@ -69,7 +69,7 @@ use super::{
         ParsedEnvelope, build_content_for_method, build_response_content_for_method, reserialize_json_rpc_body,
         reserialize_json_rpc_response_body, uninspectable_reason,
     },
-    llm::{ParsedLlmRequest, ParsedLlmResponse, request_message, response_message},
+    llm::{ParsedLlmRequest, ParsedLlmResponse, may_name_json_rpc_call, request_message, response_message},
     request_facts::{RequestFacts, RequestView},
     request_headers,
     request_state::{InferenceResponseKind, MetadataResponseDispatch, RequestState, state, state_mut},
@@ -799,7 +799,9 @@ pub(super) enum ResponseCustomState {
 /// This covers bodies with no `model` and unclaimed JSON-RPC envelopes too.
 /// The response names neither the key nor any value. A body that is not
 /// valid JSON is not refused for being malformed: it carries no usable
-/// `model`, so it is handled like any other body without one.
+/// `model`, so it is handled like any other body without one. Beside entity
+/// routes, one that starts as a JSON object or array and holds the quoted name
+/// `jsonrpc` or `method` is handled as an unclassified JSON-RPC call.
 ///
 /// On a policy with entity routes, a request whose classifier set
 /// `mcp.method` metadata gets the same check before the body phase resolves
@@ -813,6 +815,15 @@ pub(super) enum ResponseCustomState {
 /// case-folding or first-wins upstream could otherwise read a method, tool
 /// name or argument that policy never judged. A policy without entity routes
 /// does not read MCP bodies and does not run this check.
+///
+/// Policy judges one JSON-RPC call per request, so a batch (a JSON array) never
+/// runs a tool, prompt or resource rule. On a policy with entity routes, a
+/// batch whose classifier set `mcp.method` receives HTTP 400 with violation
+/// code `mcp.batch_unsupported`. An unclassified one is refused for missing
+/// classification, as a single call is, unless `require_protocol_metadata` is
+/// `false`. A nonempty classified body that policy cannot parse, such as one
+/// nested more than 127 levels deep, receives HTTP 400 with violation code
+/// `mcp.unreadable_body`.
 ///
 /// A lone differently cased field such as `Tools` is not a duplicate.
 /// `llm.request` keeps the wire spelling, so a rule checking only `tools`
@@ -4238,8 +4249,33 @@ fn duplicate_key_rejection() -> Rejection {
 /// body that repeats a JSON object key. The `id` is `null`, since the body's
 /// own `id` may be the repeated key; nothing names the key or any value.
 fn json_rpc_duplicate_key_rejection() -> Rejection {
-    let violation = PluginViolation::new("mcp.duplicate_key", "request body repeats a JSON object key")
-        .with_proto_error_code(JSON_RPC_INVALID_REQUEST);
+    json_rpc_invalid_request(PluginViolation::new(
+        "mcp.duplicate_key",
+        "request body repeats a JSON object key",
+    ))
+}
+
+/// Build an HTTP 400 JSON-RPC Invalid Request rejection for a classified MCP
+/// body that holds a batch, which policy cannot judge as one call.
+fn json_rpc_batch_rejection() -> Rejection {
+    json_rpc_invalid_request(PluginViolation::new(
+        "mcp.batch_unsupported",
+        "policy does not accept a JSON-RPC batch",
+    ))
+}
+
+/// Build an HTTP 400 JSON-RPC Invalid Request rejection for a classified MCP
+/// body that policy cannot parse.
+fn json_rpc_unreadable_rejection() -> Rejection {
+    json_rpc_invalid_request(PluginViolation::new(
+        "mcp.unreadable_body",
+        "request body is not JSON that policy can read",
+    ))
+}
+
+/// Render `violation` as an HTTP 400 JSON-RPC Invalid Request with a `null` id.
+fn json_rpc_invalid_request(violation: PluginViolation) -> Rejection {
+    let violation = violation.with_proto_error_code(JSON_RPC_INVALID_REQUEST);
     Rejection::status(400)
         .with_header(VIOLATION_HEADER, violation.code.clone())
         .with_header("Content-Type", "application/json")
@@ -4513,7 +4549,10 @@ impl HttpFilter for PolicyFilter {
             };
 
             // A JSON-RPC envelope belongs to the classifier, not inference.
-            let carries_envelope = parsed.as_ref().is_some_and(ParsedLlmRequest::carries_json_rpc_envelope);
+            let carries_envelope = parsed.as_ref().is_some_and(|parsed| {
+                parsed.carries_json_rpc_envelope()
+                    || parsed.is_null() && body.as_deref().is_some_and(may_name_json_rpc_call)
+            });
 
             if let Some(parsed) = parsed {
                 match (carries_envelope, parsed.model().map(str::to_owned)) {
@@ -4580,6 +4619,26 @@ impl HttpFilter for PolicyFilter {
             );
             return Ok(FilterAction::Reject(json_rpc_duplicate_key_rejection()));
         };
+
+        // The upstream may read what policy cannot, such as a second call.
+        if envelope.is_null() && body.as_ref().is_some_and(|sent| !sent.is_empty()) {
+            tracing::debug!(
+                target: "policy.filter",
+                protocol_method = %method,
+                "JSON-RPC body is not JSON that policy can read; denying (fail-closed)",
+            );
+            return Ok(FilterAction::Reject(json_rpc_unreadable_rejection()));
+        }
+
+        // The metadata names one call, so policy would never judge the others.
+        if envelope.is_batch() {
+            tracing::debug!(
+                target: "policy.filter",
+                protocol_method = %method,
+                "JSON-RPC body is a batch; denying (fail-closed)",
+            );
+            return Ok(FilterAction::Reject(json_rpc_batch_rejection()));
+        }
 
         if self.credential.is_some() {
             Self::expect_reply(ctx, ReplyFormat::JsonRpc(envelope.id_value()));
