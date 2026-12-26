@@ -337,6 +337,70 @@ async fn an_unrouted_model_response_runs_the_llm_default() {
     );
 }
 
+/// The action at the head of an event stream answering `model`.
+async fn stream_head_for(filter: &PolicyFilter, model: &str) -> Result<FilterAction, crate::FilterError> {
+    let req = request(Some("alice"));
+    let mut ctx = context(&req, 1);
+    let mut inference = Some(bytes::Bytes::from(format!(r#"{{"model":"{model}","messages":[]}}"#)));
+    let admitted = filter.on_request_body(&mut ctx, &mut inference, true).await?;
+    assert!(matches!(admitted, FilterAction::BodyDone), "{model}: {admitted:?}");
+    let mut response = crate::test_utils::make_response();
+    response
+        .headers
+        .insert("content-type", HeaderValue::from_static("text/event-stream"));
+    ctx.response_header = Some(&mut response);
+    filter.on_response(&mut ctx).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unrouted_model_stream_is_held_to_the_llm_default() -> Result<(), crate::FilterError> {
+    let listed = "routes:\n  - llm: listed\n    authorization: { pre_invocation: [allow] }\n";
+    for routes in ["", listed] {
+        let policy = format!("{LLM_DEFAULT_POST_WITHOUT_ROUTES}{routes}");
+        let (_dir, path, _calls) = recorded_policy("test/unrouted-stream-recorder", &policy);
+        for body_access in [BodyAccessMode::ReadWrite, BodyAccessMode::ReadOnly] {
+            let filter = PolicyFilter::new(
+                PolicyFilterConfig {
+                    body_access,
+                    llm: LlmOptions {
+                        require_route: false,
+                        ..LlmOptions::default()
+                    },
+                    ..filter_config(path.clone())
+                },
+                None,
+            )?;
+
+            let head = stream_head_for(&filter, "gpt-4o").await?;
+
+            assert!(
+                matches!(&head, FilterAction::Reject(rejection) if rejection.status == 403),
+                "a stream cannot be checked, so it must be refused ({body_access:?}, routes: {routes:?}); got {head:?}",
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unrouted_model_streams_when_no_rule_reads_its_answer() -> Result<(), crate::FilterError> {
+    let policy = LLM_DEFAULT_BESIDE_TOOL
+        .replace(
+            "pre_invocation:\n          - \"deny",
+            "post_invocation:\n          - \"deny",
+        )
+        .replace(
+            "deny('models are closed', 'models_closed')",
+            "require(http.status == 200)",
+        );
+    let (_dir, path, _calls) = recorded_policy("test/unrouted-open-stream-recorder", &policy);
+
+    let head = stream_head_for(&unlisted_model_filter(path), "gpt-4o").await?;
+
+    assert!(matches!(head, FilterAction::Continue), "{head:?}");
+    Ok(())
+}
+
 /// A rule that closes every model, beside a single `tool:` route.
 const LLM_DEFAULT_BESIDE_TOOL: &str = "plugins:
   - name: who

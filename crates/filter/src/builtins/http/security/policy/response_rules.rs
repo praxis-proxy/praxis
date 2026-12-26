@@ -4,19 +4,17 @@
 //! Metadata-only response rules: the subset of a policy that runs without the
 //! response body.
 
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::{collections::HashSet, sync::Arc};
 
 use ppe::{
     praxis_policy_apl_core::{
         parser::compile_policy_block_value,
         rules::{CompiledRoute, Condition, Effect, Expression},
     },
+    praxis_policy_apl_runtime::AplRouteHandler,
     praxis_policy_core::{
         cmf::constants::ENTITY_LLM,
-        config::{PolicyConfig, RouteEntry, RouteQuery, resolve_route, route_bundle_names, route_entity_identity},
+        config::{PolicyConfig, RouteEntry, RouteQuery, resolve_route, route_bundle_names},
         engine::PolicyEngine,
         plugin::{PluginConfig, PluginMode},
         registry::PluginRef,
@@ -32,37 +30,19 @@ const LLM_OUTPUT_HOOK: &str = "cmf.llm_output";
 
 use crate::FilterError;
 
-/// Response obligations for one policy snapshot, indexed like PPE's output annotations.
+/// What decides, for one policy snapshot, whether output rules need a complete response.
 #[derive(Default)]
 pub(super) struct StreamResponsePolicy {
-    /// Effective APL obligations by selector and declared scope.
-    routes: HashMap<String, RouteResponsePolicies>,
+    /// The engine that runs the output rules. `None` when none can need a completion.
+    engine: Option<Arc<PolicyEngine>>,
     /// Hook-dispatch plugins that need an inspectable completion, with their declared conditions.
     pub(super) hooks: Vec<Arc<PluginRef>>,
     /// The engine can run a routed revocation check at the output boundary.
     revocation: bool,
 }
 
-/// Whether each kind of admitted request needs a buffered response.
-#[derive(Clone, Copy)]
-struct CompletionRequirement {
-    /// The subject has an ID, so PPE sets the authenticated marker.
-    authenticated: bool,
-    /// No authenticated subject was established.
-    anonymous: bool,
-}
-
-/// Post-phase annotations for one model selector.
-#[derive(Default)]
-struct RouteResponsePolicies {
-    /// An annotation that applies independently of request scope.
-    unscoped: Option<CompletionRequirement>,
-    /// Each scoped annotation's requirement for a non-streaming completion.
-    scoped: HashMap<String, CompletionRequirement>,
-}
-
 impl StreamResponsePolicy {
-    /// Resolve the output annotation in the same order as PPE 0.9.
+    /// Whether the policy PPE runs on `model`'s output needs a complete response.
     pub(super) fn requires_completion(
         &self,
         config: &PolicyConfig,
@@ -70,46 +50,29 @@ impl StreamResponsePolicy {
         scope: Option<&str>,
         authenticated: bool,
     ) -> bool {
-        let annotation = self.annotation(model, scope, authenticated);
-        if annotation == Some(true) {
-            return true;
-        }
-        if !self.revocation && (self.routes.is_empty() || annotation.is_some()) {
+        let Some(engine) = self.engine.as_ref() else {
             return false;
+        };
+        if self.revocation {
+            let matched = resolve_route(config, RouteQuery::named(ENTITY_LLM, model).with_scope(scope));
+            if revocation_applies(config, matched.as_ref().map(|matched| matched.route)) {
+                return true;
+            }
         }
-        let matched = resolve_route(config, RouteQuery::named(ENTITY_LLM, model).with_scope(scope));
-        if self.revocation && revocation_applies(config, matched.as_ref().map(|matched| matched.route)) {
-            return true;
-        }
-        annotation
-            .or_else(|| self.annotation(&matched?.name, scope, authenticated))
-            .unwrap_or_default()
-    }
-
-    /// A scoped output annotation takes precedence over an unscoped one.
-    fn annotation(&self, name: &str, scope: Option<&str>, authenticated: bool) -> Option<bool> {
-        let policies = self.routes.get(name)?;
-        scope
-            .and_then(|scope| policies.scoped.get(scope).copied())
-            .or(policies.unscoped)
-            .map(|need| {
-                if authenticated {
-                    need.authenticated
-                } else {
-                    need.anonymous
-                }
+        // A refusal, or a handler this filter cannot read, holds the stream back.
+        engine
+            .find_entity_handler(ENTITY_LLM, model, scope, LLM_OUTPUT_HOOK)
+            .map_or(true, |entry| {
+                entry.is_some_and(|entry| {
+                    entry
+                        .handler
+                        .as_any()
+                        .and_then(|handler| handler.downcast_ref::<AplRouteHandler>())
+                        .is_none_or(|handler| {
+                            route_requires_completion(handler.compiled_route(), config, authenticated)
+                        })
+                })
             })
-    }
-}
-
-impl RouteResponsePolicies {
-    /// Record the annotation installed at this scope.
-    fn insert(&mut self, scope: Option<&str>, requires_completion: CompletionRequirement) {
-        if let Some(scope) = scope {
-            self.scoped.insert(scope.to_owned(), requires_completion);
-        } else {
-            self.unscoped = Some(requires_completion);
-        }
     }
 }
 
@@ -140,26 +103,18 @@ fn revocation_applies(config: &PolicyConfig, route: Option<&RouteEntry>) -> bool
 }
 
 /// Build the guard for the full engine alongside the independently filtered metadata engine.
-pub(super) fn stream_response_policy(
-    yaml: &str,
-    config: &PolicyConfig,
-    engine: &PolicyEngine,
-) -> Result<StreamResponsePolicy, FilterError> {
+pub(super) fn stream_response_policy(config: &PolicyConfig, engine: &Arc<PolicyEngine>) -> StreamResponsePolicy {
     if !config.dispatch_mode().is_policy() {
-        return Ok(StreamResponsePolicy {
+        return StreamResponsePolicy {
             hooks: content_hooks(config, engine),
             ..StreamResponsePolicy::default()
-        });
+        };
     }
-    let document: Value = serde_yaml::from_str(yaml).map_err(|error| -> FilterError {
-        format!("policy: cannot classify streaming output rules: {error}").into()
-    })?;
-    let routes = stream_response_routes(&document, config)?;
-    Ok(StreamResponsePolicy {
-        routes,
+    StreamResponsePolicy {
+        engine: Some(Arc::clone(engine)),
         revocation: engine.has_hooks_for(HOOK_REVOCATION_CHECK),
         ..StreamResponsePolicy::default()
-    })
+    }
 }
 
 /// Use actual hook registrations, since factories can choose which handlers to install.
@@ -179,73 +134,8 @@ fn content_hooks(config: &PolicyConfig, engine: &PolicyEngine) -> Vec<Arc<Plugin
         .collect()
 }
 
-/// Compile and layer only the policy sections PPE can apply to inference output.
-fn stream_response_routes(
-    document: &Value,
-    config: &PolicyConfig,
-) -> Result<HashMap<String, RouteResponsePolicies>, FilterError> {
-    let global = document.get("global");
-    let defaults = global.and_then(|global| global.get("defaults"));
-    let mut inherited = compile_response_layer("global", global)?;
-    inherited.apply_layer(compile_response_layer(
-        "global.defaults.llm",
-        defaults.and_then(|defaults| defaults.get(ENTITY_LLM)),
-    )?);
-    let mut policies = HashMap::<String, RouteResponsePolicies>::new();
-    for (index, route) in config.routes.iter().enumerate() {
-        let Some((ENTITY_LLM, names)) = route_entity_identity(route) else {
-            continue;
-        };
-        let effective = effective_response_policy(document, &inherited, route, index)?;
-        if let Some(required) = route_requires_completion(&effective, config) {
-            let scope = route.meta.as_ref().and_then(|meta| meta.scope.as_deref());
-            for name in names {
-                policies.entry(name).or_default().insert(scope, required);
-            }
-        }
-    }
-    Ok(policies)
-}
-
-/// Add the selected route and its bundles in PPE's inheritance order.
-fn effective_response_policy(
-    document: &Value,
-    inherited: &CompiledRoute,
-    route: &RouteEntry,
-    index: usize,
-) -> Result<CompiledRoute, FilterError> {
-    let mut effective = inherited.clone();
-    let groups = document.get("groups");
-    for group in route_bundle_names(route) {
-        effective.apply_layer(compile_response_layer(
-            &group,
-            groups.and_then(|groups| groups.get(&group)),
-        )?);
-    }
-    effective.apply_layer(compile_response_layer(
-        "llm route",
-        document.get("routes").and_then(|routes| routes.get(index)),
-    )?);
-    Ok(effective)
-}
-
-/// Compile the same response steps, result fields and plugin overrides that PPE layers.
-fn compile_response_layer(source: &str, section: Option<&Value>) -> Result<CompiledRoute, FilterError> {
-    let mut block = serde_yaml::Mapping::new();
-    for key in ["authorization", "result", "plugins"] {
-        if let Some(value) = section.and_then(|section| section.get(key)) {
-            block.insert(Value::String(key.to_owned()), value.clone());
-        }
-    }
-    compile_policy_block_value(source, &Value::Mapping(block))
-        .map_err(|error| format!("policy: cannot classify streaming output at {source}: {error}").into())
-}
-
-/// An empty post phase installs no annotation and can fall back to another scope.
-fn route_requires_completion(route: &CompiledRoute, config: &PolicyConfig) -> Option<CompletionRequirement> {
-    if route.result.is_empty() && route.post_invocation.is_empty() {
-        return None;
-    }
+/// Whether any output rule of `route` needs a complete response.
+fn route_requires_completion(route: &CompiledRoute, config: &PolicyConfig, authenticated: bool) -> bool {
     let metadata_plugin = |name: &str| {
         config
             .plugins
@@ -253,17 +143,11 @@ fn route_requires_completion(route: &CompiledRoute, config: &PolicyConfig) -> Op
             .find(|plugin| plugin.name == name)
             .is_some_and(|plugin| plugin.mode == PluginMode::Disabled || route_supports_metadata_plugin(route, plugin))
     };
-    let required = |authenticated| {
-        !route.result.is_empty()
-            || route
-                .post_invocation
-                .iter()
-                .any(|effect| rejects_stream(effect, &metadata_plugin, false, authenticated))
-    };
-    Some(CompletionRequirement {
-        authenticated: required(true),
-        anonymous: required(false),
-    })
+    !route.result.is_empty()
+        || route
+            .post_invocation
+            .iter()
+            .any(|effect| rejects_stream(effect, &metadata_plugin, false, authenticated))
 }
 
 /// The EOF engine must retain the plugin, and the effective route must still grant its capability.
@@ -738,7 +622,60 @@ fn key_name(value: &Value) -> String {
     reason = "focused helper tests stay adjacent to the implementation and fail fast on setup errors"
 )]
 mod metadata_only_tests {
+    use ppe::{
+        praxis_policy_core::cmf::{CmfHook, MessagePayload},
+        prelude::{
+            Extensions, HookHandler, Plugin, PluginContext, PluginError, PluginFactory, PluginInstance, PluginResult,
+            TypedHandlerAdapter,
+        },
+    };
+
     use super::*;
+
+    /// A plugin that allows every inference output.
+    struct Output(PluginConfig);
+
+    impl Plugin for Output {
+        fn config(&self) -> &PluginConfig {
+            &self.0
+        }
+    }
+
+    impl HookHandler<CmfHook> for Output {
+        async fn handle(
+            &self,
+            _payload: &MessagePayload,
+            _extensions: &Extensions,
+            _ctx: &mut PluginContext,
+        ) -> PluginResult<MessagePayload> {
+            PluginResult::allow()
+        }
+    }
+
+    /// Builds [`Output`], which handles only the inference output hook.
+    struct OutputFactory;
+
+    impl PluginFactory for OutputFactory {
+        fn create(&self, config: &PluginConfig) -> Result<PluginInstance, Box<PluginError>> {
+            let plugin = Arc::new(Output(config.clone()));
+            let handler = Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(Arc::clone(&plugin)));
+            Ok(PluginInstance {
+                plugin,
+                handlers: vec![(LLM_OUTPUT_HOOK, handler)],
+            })
+        }
+    }
+
+    /// Load `yaml` into an engine as the filter does.
+    fn engine_for(yaml: &str) -> Result<Arc<PolicyEngine>, Box<PluginError>> {
+        let engine = Arc::new(PolicyEngine::default());
+        let _visitor = ppe::register_apl(&engine, ppe::AplOptions::in_process());
+        for kind in ["test/checker", "test/observer"] {
+            engine.register_factory(kind, Box::new(OutputFactory));
+        }
+        engine.load_config_yaml(yaml)?;
+        Ok(engine)
+    }
 
     /// A policy where exact, glob and scoped selectors share one namespace.
     const SCOPED_RESPONSE_POLICY: &str = r#"
@@ -761,18 +698,39 @@ routes:
     authorization:
       post_invocation:
         - "require(http.status == 200)"
+  - llm: unscoped-exact
+    groups: protected
+  - llm: [unscoped-exact, scoped-list]
+    meta: { scope: tenant }
+    authorization:
+      post_invocation:
+        - "require(http.status == 200)"
 "#;
 
     #[test]
-    fn completion_checks_follow_scoped_selectors_and_joined_bundles() {
-        let config = ppe::praxis_policy_core::config::parse_config(SCOPED_RESPONSE_POLICY).expect("parse policy");
-        let guard =
-            stream_response_policy(SCOPED_RESPONSE_POLICY, &config, &PolicyEngine::default()).expect("classify policy");
+    fn a_model_whose_policy_is_refused_cannot_stream() -> Result<(), Box<dyn std::error::Error>> {
+        let config = ppe::praxis_policy_core::config::parse_config(SCOPED_RESPONSE_POLICY)?;
+        let engine = engine_for(SCOPED_RESPONSE_POLICY)?;
+        let guard = stream_response_policy(&config, &engine);
+        assert!(!guard.requires_completion(&config, "unmatched", None, true));
+
+        engine.refuse_entity_catchall(ENTITY_LLM, LLM_OUTPUT_HOOK, true);
+
+        assert!(guard.requires_completion(&config, "unmatched", None, true));
+        Ok(())
+    }
+
+    #[test]
+    fn completion_checks_follow_scoped_selectors_and_joined_bundles() -> Result<(), Box<dyn std::error::Error>> {
+        let config = ppe::praxis_policy_core::config::parse_config(SCOPED_RESPONSE_POLICY)?;
+        let guard = stream_response_policy(&config, &engine_for(SCOPED_RESPONSE_POLICY)?);
         for (model, scope, expected) in [
             ("protected-glob", None, true),
             ("protected-sibling", None, false),
             ("protected-exact", None, false),
             ("protected-exact", Some("tenant"), true),
+            ("unscoped-exact", Some("tenant"), true),
+            ("scoped-list", Some("tenant"), false),
             ("unmatched", Some("tenant"), false),
         ] {
             assert_eq!(
@@ -781,10 +739,11 @@ routes:
                 "{model}, {scope:?}"
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn mixed_response_observation_requires_an_admitted_subject() {
+    fn mixed_response_observation_requires_an_admitted_subject() -> Result<(), Box<dyn std::error::Error>> {
         let yaml = r#"
 routes:
   - llm: quota
@@ -800,16 +759,17 @@ routes:
       post_invocation:
         - "authenticated | http.status == 429: deny('withheld', 'withheld')"
 "#;
-        let config = ppe::praxis_policy_core::config::parse_config(yaml).expect("parse policy");
-        let guard = stream_response_policy(yaml, &config, &PolicyEngine::default()).expect("classify policy");
+        let config = ppe::praxis_policy_core::config::parse_config(yaml)?;
+        let guard = stream_response_policy(&config, &engine_for(yaml)?);
         assert!(!guard.requires_completion(&config, "quota", None, true));
         assert!(guard.requires_completion(&config, "quota", None, false));
         assert!(guard.requires_completion(&config, "withheld", None, true));
         assert!(guard.requires_completion(&config, "either", None, true));
+        Ok(())
     }
 
     #[test]
-    fn a_result_pipeline_requires_completion_without_post_invocation_steps() {
+    fn a_result_pipeline_requires_completion_without_post_invocation_steps() -> Result<(), Box<dyn std::error::Error>> {
         let yaml = r#"
 routes:
   - llm: protected
@@ -817,14 +777,15 @@ routes:
       content: "redact(authenticated)"
   - llm: unprotected
 "#;
-        let config = ppe::praxis_policy_core::config::parse_config(yaml).expect("parse policy");
-        let guard = stream_response_policy(yaml, &config, &PolicyEngine::default()).expect("classify policy");
+        let config = ppe::praxis_policy_core::config::parse_config(yaml)?;
+        let guard = stream_response_policy(&config, &engine_for(yaml)?);
         assert!(guard.requires_completion(&config, "protected", None, false));
         assert!(!guard.requires_completion(&config, "unprotected", None, false));
+        Ok(())
     }
 
     #[test]
-    fn inference_defaults_require_completion_on_matched_routes() {
+    fn inference_defaults_require_completion_on_any_model() -> Result<(), Box<dyn std::error::Error>> {
         let yaml = r#"
 global:
   defaults:
@@ -835,15 +796,16 @@ global:
 routes:
   - llm: [one, two]
 "#;
-        let config = ppe::praxis_policy_core::config::parse_config(yaml).expect("parse policy");
-        let guard = stream_response_policy(yaml, &config, &PolicyEngine::default()).expect("classify policy");
+        let config = ppe::praxis_policy_core::config::parse_config(yaml)?;
+        let guard = stream_response_policy(&config, &engine_for(yaml)?);
         assert!(guard.requires_completion(&config, "one", None, false));
         assert!(guard.requires_completion(&config, "two", None, false));
-        assert!(!guard.requires_completion(&config, "three", None, false));
+        assert!(guard.requires_completion(&config, "unrouted", None, false));
+        Ok(())
     }
 
     #[test]
-    fn response_revocation_honors_replacement_in_the_matched_route() {
+    fn response_revocation_honors_replacement_in_the_matched_route() -> Result<(), Box<dyn std::error::Error>> {
         let yaml = "
 plugins:
   - name: checker
@@ -858,16 +820,17 @@ routes:
   - llm: exempt
     revocation: { replace_inherited: true, steps: [] }
 ";
-        let config = ppe::praxis_policy_core::config::parse_config(yaml).expect("parse policy");
-        let mut guard = stream_response_policy(yaml, &config, &PolicyEngine::default()).expect("classify policy");
+        let config = ppe::praxis_policy_core::config::parse_config(yaml)?;
+        let mut guard = stream_response_policy(&config, &engine_for(yaml)?);
         guard.revocation = true;
         assert!(guard.requires_completion(&config, "protected", None, false));
         assert!(!guard.requires_completion(&config, "exempt", None, false));
         assert!(guard.requires_completion(&config, "unmatched", None, false));
+        Ok(())
     }
 
     #[test]
-    fn effective_metadata_capability_can_be_removed_by_a_route_override() {
+    fn effective_metadata_capability_can_be_removed_by_a_route_override() -> Result<(), Box<dyn std::error::Error>> {
         let yaml = r#"
 plugins:
   - name: observer
@@ -887,10 +850,11 @@ routes:
       observer:
         capabilities: []
 "#;
-        let config = ppe::praxis_policy_core::config::parse_config(yaml).expect("parse policy");
-        let guard = stream_response_policy(yaml, &config, &PolicyEngine::default()).expect("classify policy");
+        let config = ppe::praxis_policy_core::config::parse_config(yaml)?;
+        let guard = stream_response_policy(&config, &engine_for(yaml)?);
         assert!(!guard.requires_completion(&config, "can-observe", None, false));
         assert!(guard.requires_completion(&config, "needs-completion", None, false));
+        Ok(())
     }
 
 

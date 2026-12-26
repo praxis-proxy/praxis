@@ -880,7 +880,8 @@ pub(super) enum ResponseCustomState {
 /// applies under `read_only` and when the request omits `stream`.
 /// Responses that end at the headers are exempt. For APL policies, the
 /// restriction covers the entire matched model route, even when a
-/// request condition would skip the completion check.
+/// request condition would skip the completion check. A model no route names
+/// is held to `global` and `global.defaults.llm` in the same way.
 ///
 /// Under `read_write`, a model with such a check also withholds any other
 /// nonempty successful body that is not a JSON object, such as multi-line
@@ -1389,7 +1390,7 @@ impl PolicyFilter {
 
         let dispatch_timeout = response_dispatch_timeout(policy_config.engine_settings.plugin_timeout);
         let stream_response_policy = if llm_post {
-            stream_response_policy(&yaml, &policy_config, &mgr)?
+            stream_response_policy(&policy_config, &mgr)
         } else {
             StreamResponsePolicy::default()
         };

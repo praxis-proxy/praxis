@@ -310,6 +310,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   policy cannot parse but that starts as JSON and holds either name in quotes,
   such as request logs sent as NDJSON.
 
+- The `policy` filter refuses an event stream for a model no route names when
+  `global` or `global.defaults.llm` has an output rule that needs the complete
+  response. Only models with a route were held to it, and one with both a
+  scoped and an unscoped route could be checked against the wrong one. Under
+  `read_write` the other responses the filter cannot inspect, such as encoded
+  ones, are now withheld for these models too.
+
 - `assertions.response` in the `policy` filter now removes a governed response
   header whose value is not ASCII, and one whose asserted value cannot be
   sent. The upstream's own value reached the client in both cases. Response
