@@ -325,6 +325,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `llm:` routes, since policy reads bodies as UTF-8. A client that declares
   another one, such as `iso-8859-1` or `us-ascii`, must send and declare UTF-8.
 
+- A policy with `revocation:` loads when it also has a `cmf.llm_output` rule
+  that needs no response body, and its checkers run before that rule's output
+  reaches the host. It failed with "references unknown plugin".
+
 - `assertions.response` in the `policy` filter now removes a governed response
   header whose value is not ASCII, and one whose asserted value cannot be
   sent. The upstream's own value reached the client in both cases. Response

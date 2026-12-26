@@ -379,7 +379,9 @@ pub(super) enum ResponseCustomState {
 /// `revocation:` lists `revocation.check` plugins, such as
 /// `oauth/introspection`, that confirm each resolved identity's token is
 /// still active. The engine runs them while evaluating the route, and a
-/// checker that cannot answer denies the request.
+/// checker that cannot answer denies the request. A policy that also has a
+/// `cmf.llm_output` rule that needs no response body builds each checker twice,
+/// since such rules run in an engine of their own.
 /// `engine_settings.require_revocation: true` fails the load when a route
 /// that authenticates callers has no checker.
 ///

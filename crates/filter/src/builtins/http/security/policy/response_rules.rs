@@ -265,7 +265,8 @@ fn filter_document(document: &mut Value) -> Result<usize, FilterError> {
     let Some(root) = document.as_mapping_mut() else {
         return Ok(0);
     };
-    let metadata_plugins = retain_metadata_response_plugins(root);
+    let checkers = revocation_checkers(root);
+    let metadata_plugins = retain_metadata_response_plugins(root, &checkers);
     // Keep a copy of explicit plugin references before content-dependent
     // steps are removed. A capable plugin referenced only by a dropped
     // `when`/PDP step would otherwise remain as an orphan declaration and
@@ -303,29 +304,63 @@ fn filter_document(document: &mut Value) -> Result<usize, FilterError> {
             )?);
         }
     }
-    prune_unreachable_metadata_plugins(root, &metadata_plugins, &declared_references);
+    prune_unreachable_metadata_plugins(root, &metadata_plugins, &declared_references, &checkers);
     Ok(retained)
 }
 
-/// Remove capable declarations that no retained policy step can invoke.
+/// The plugins that a `revocation:` list of any policy layer names.
+///
+/// PPE checks revocation on every engine that releases output, so the
+/// metadata-only engine needs them too.
+fn revocation_checkers(root: &serde_yaml::Mapping) -> HashSet<String> {
+    let global = root.get("global");
+    let defaults = global.and_then(|global| global.get("defaults"));
+    let sections = [defaults, root.get("groups")]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_mapping)
+        .flat_map(serde_yaml::Mapping::values);
+    let routes = root.get("routes").and_then(Value::as_sequence).into_iter().flatten();
+    global
+        .into_iter()
+        .chain(sections)
+        .chain(routes)
+        .filter_map(|block| block.get("revocation"))
+        .flat_map(step_names)
+        .collect()
+}
+
+/// The plugins a step list names, in its list or object form.
+fn step_names(list: &Value) -> Vec<String> {
+    list.get("steps")
+        .unwrap_or(list)
+        .as_sequence()
+        .into_iter()
+        .flatten()
+        .filter_map(|step| step.as_str().or_else(|| step.get("name").and_then(Value::as_str)))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Remove capable declarations that no retained policy step or `revocation:`
+/// list can invoke.
 fn prune_unreachable_metadata_plugins(
     root: &mut serde_yaml::Mapping,
     metadata_plugins: &HashSet<String>,
     declared_references: &HashSet<String>,
+    checkers: &HashSet<String>,
 ) {
     let retained_references = plugin_references(&Value::Mapping(root.clone()));
     let Some(plugins) = root.get_mut("plugins").and_then(Value::as_sequence_mut) else {
         return;
     };
     plugins.retain(|plugin| {
-        let Some(name) = plugin
-            .as_mapping()
-            .and_then(|mapping| mapping.get("name"))
-            .and_then(Value::as_str)
-        else {
+        let Some(name) = plugin.get("name").and_then(Value::as_str) else {
             return false;
         };
-        metadata_plugins.contains(name) && (!declared_references.contains(name) || retained_references.contains(name))
+        checkers.contains(name)
+            || (metadata_plugins.contains(name)
+                && (!declared_references.contains(name) || retained_references.contains(name)))
     });
 }
 
@@ -356,9 +391,7 @@ fn collect_plugin_references(value: &Value, references: &mut HashSet<String>) {
         Value::Mapping(values) => {
             for (key, value) in values {
                 if key.as_str() == Some("rate_limits") {
-                    let steps = value.get("steps").unwrap_or(value);
-                    let names = steps.as_sequence().into_iter().flatten().filter_map(Value::as_str);
-                    references.extend(names.map(str::to_owned));
+                    references.extend(step_names(value));
                 }
                 collect_plugin_references(value, references);
             }
@@ -368,37 +401,33 @@ fn collect_plugin_references(value: &Value, references: &mut HashSet<String>) {
     }
 }
 
-/// Retain response plugins that explicitly accept an empty message payload.
-fn retain_metadata_response_plugins(root: &mut serde_yaml::Mapping) -> HashSet<String> {
+/// Retain revocation checkers and the response plugins that explicitly accept
+/// an empty message payload, and name the latter.
+fn retain_metadata_response_plugins(root: &mut serde_yaml::Mapping, checkers: &HashSet<String>) -> HashSet<String> {
     let Some(plugins) = root.get_mut("plugins").and_then(Value::as_sequence_mut) else {
         return HashSet::new();
     };
     let mut metadata_plugins = HashSet::new();
     plugins.retain(|plugin| {
-        let Some(mapping) = plugin.as_mapping() else {
+        let Some(name) = plugin.get("name").and_then(Value::as_str) else {
             return false;
         };
-        let handles_output = mapping
-            .get("hooks")
-            .and_then(Value::as_sequence)
-            .is_some_and(|hooks| hooks.iter().any(|hook| hook.as_str() == Some(LLM_OUTPUT_HOOK)));
-        if !handles_output {
-            return false;
-        }
-        let capable = mapping
-            .get("capabilities")
-            .and_then(Value::as_sequence)
-            .is_some_and(|capabilities| {
-                capabilities
-                    .iter()
-                    .any(|capability| capability.as_str() == Some(METADATA_ONLY_RESPONSE_CAPABILITY))
-            });
-        if capable && let Some(name) = mapping.get("name").and_then(Value::as_str) {
+        let capable =
+            lists(plugin, "hooks", LLM_OUTPUT_HOOK) && lists(plugin, "capabilities", METADATA_ONLY_RESPONSE_CAPABILITY);
+        if capable {
             metadata_plugins.insert(name.to_owned());
         }
-        capable
+        capable || checkers.contains(name)
     });
     metadata_plugins
+}
+
+/// Whether the sequence under `key` of a plugin declaration has `item`.
+fn lists(plugin: &Value, key: &str, item: &str) -> bool {
+    plugin
+        .get(key)
+        .and_then(Value::as_sequence)
+        .is_some_and(|items| items.iter().any(|listed| listed.as_str() == Some(item)))
 }
 
 /// Drop result pipelines and response-content-dependent post steps from one layer.
