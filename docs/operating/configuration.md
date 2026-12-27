@@ -959,6 +959,27 @@ declaration: a diverged endpoint is routed but never health-gated, or probed
 but never routed. An inline `health_check` is rejected; probes are configured
 only at top level.
 
+With the experimental `candidate-constraints` feature, an HTTP cluster can
+declare operator-defined `http.labels` for policy candidate filtering. Labels
+describe the logical cluster as a whole, not individual endpoints; endpoints
+that differ by model, region, site, or cost tier belong in separate clusters.
+For example:
+
+```yaml
+http:
+  labels:
+    model: gpt-4.1
+    region: eu
+    cost_tier: standard
+```
+
+The `policy_candidates` load-balancer source reads labels from its inline
+cluster declaration. When that declaration references a top-level cluster,
+repeat its labels inline. See [cluster-candidate-labels.yaml] for a complete
+configuration.
+
+[cluster-candidate-labels.yaml]: ../../examples/configs/traffic-management/cluster-candidate-labels.yaml
+
 Filled endpoints are copied per reference, so the copies are capped at 16 MiB
 of endpoint string data (addresses, zones, and metadata). Config validation
 applies the cap across all filter chains, and pipeline construction applies

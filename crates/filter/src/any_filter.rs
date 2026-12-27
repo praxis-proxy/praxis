@@ -72,18 +72,13 @@ impl AnyFilter {
 
     /// Whether this filter publishes policy-eligible logical cluster names.
     pub fn publishes_policy_candidates(&self) -> bool {
-        match self {
-            Self::Http(f) => f.publishes_policy_candidates(),
-            Self::Tcp(_) => false,
-        }
+        self.http().is_some_and(HttpFilter::publishes_policy_candidates)
     }
 
     /// Whether this filter publishes policy candidate constraints after request filters run.
     pub fn defers_policy_candidate_constraint_until_request_body(&self) -> bool {
-        match self {
-            Self::Http(f) => f.defers_policy_candidate_constraint_until_request_body(),
-            Self::Tcp(_) => false,
-        }
+        self.http()
+            .is_some_and(HttpFilter::defers_policy_candidate_constraint_until_request_body)
     }
 
     /// Forward a deferred access-record claim to the selected HTTP filter.

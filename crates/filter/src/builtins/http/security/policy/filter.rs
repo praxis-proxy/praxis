@@ -80,11 +80,11 @@ use super::{
     transport::PolicyHttpTransport,
 };
 #[cfg(feature = "candidate-constraints")]
-use crate::extensions::{PolicyCandidateConstraint, PolicyCandidatePublisherConfigured};
+use crate::extensions::PolicyCandidatePublisherConfigured;
 use crate::{
     AuthenticatedIdentity, FilterAction, FilterError, FilterMetadata, Rejection,
     body::{BodyAccess, BodyMode},
-    extensions::InferenceResponseHead,
+    extensions::{InferenceResponseHead, PolicyCandidateConstraint},
     factory::parse_filter_config,
     filter::{HttpFilter, HttpFilterContext},
 };

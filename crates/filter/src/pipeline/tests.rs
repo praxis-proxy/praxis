@@ -11012,6 +11012,11 @@ async fn candidate_publisher_marker_is_cached_and_scoped_to_the_active_pipeline(
             .expect("outer pipeline should run"),
     );
     assert!(ctx.extensions.get::<PolicyCandidatePublisherConfigured>().is_some());
+    ctx.publish_policy_eligible_clusters(vec![Arc::from("eu")]);
+    assert!(
+        ctx.policy_eligible_clusters().is_some(),
+        "the outer pipeline should expose its published candidates"
+    );
 
     drop(
         step_pipeline
@@ -11020,6 +11025,10 @@ async fn candidate_publisher_marker_is_cached_and_scoped_to_the_active_pipeline(
             .expect("step pipeline should run"),
     );
     assert!(ctx.extensions.get::<PolicyCandidatePublisherConfigured>().is_none());
+    assert!(
+        ctx.policy_eligible_clusters().is_none(),
+        "a step without a publisher must not inherit the outer pipeline's candidates"
+    );
 }
 
 #[cfg(feature = "candidate-constraints")]

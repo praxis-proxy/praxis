@@ -135,6 +135,8 @@ impl FilterPipeline {
         ctx.extensions.remove::<PolicyCandidatePublisherConfigured>();
         if self.has_policy_candidate_publisher {
             ctx.extensions.insert(PolicyCandidatePublisherConfigured);
+        } else {
+            ctx.clear_policy_eligible_clusters();
         }
     }
 
