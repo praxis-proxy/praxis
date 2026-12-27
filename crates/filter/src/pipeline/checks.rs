@@ -245,8 +245,20 @@ fn policy_candidate_publisher_order_error(
                 .to_owned(),
         );
     }
+    if let Some(message) = streaming_policy_constraint_error(filters) {
+        return Some(message);
+    }
     publisher_has_prior_selection(filters, index).then_some(
         "load_balancer with cluster_source 'policy_candidates' must run before a cluster or endpoint is selected"
+            .to_owned(),
+    )
+}
+
+/// Return an error when the publisher would run before a streaming policy constraint exists.
+#[cfg(feature = "candidate-constraints")]
+fn streaming_policy_constraint_error(filters: &[PipelineFilter]) -> Option<String> {
+    policy_constraint_arrives_after_request(filters).then_some(
+        "load_balancer with cluster_source 'policy_candidates' cannot follow a policy constraint that is published in the streaming request-body phase; use a buffering policy configuration"
             .to_owned(),
     )
 }
@@ -259,6 +271,18 @@ fn policy_filter_follows_publisher(filters: &[PipelineFilter], publisher_index: 
         .unwrap_or_default()
         .iter()
         .any(contains_policy_filter)
+}
+
+/// Whether any policy restriction becomes available after request filters run.
+#[cfg(feature = "candidate-constraints")]
+fn policy_constraint_arrives_after_request(filters: &[PipelineFilter]) -> bool {
+    filters.iter().any(|filter| {
+        filter.filter.defers_policy_candidate_constraint_until_request_body()
+            || filter
+                .branches
+                .iter()
+                .any(|branch| policy_constraint_arrives_after_request(&branch.filters))
+    })
 }
 
 /// Whether a filter before this publisher can choose a destination.
@@ -1367,7 +1391,9 @@ mod tests {
     #[cfg(feature = "upstream-binding")]
     use crate::pipeline::test_filters::{binding_router, bound_lb, terminal_filter};
     #[cfg(feature = "candidate-constraints")]
-    use crate::pipeline::test_filters::{endpoint_selector_filter, noop_filter, policy_candidate_publisher};
+    use crate::pipeline::test_filters::{
+        endpoint_selector_filter, noop_filter, policy_candidate_publisher, streaming_policy_filter,
+    };
 
     #[test]
     fn invalid_condition_header_name_rejected_at_build() {
@@ -1713,6 +1739,18 @@ mod tests {
             "policy must publish its restriction before candidates are filtered"
         );
         assert!(errors[0].contains("must run after every policy filter"));
+    }
+
+    #[cfg(feature = "candidate-constraints")]
+    #[test]
+    fn candidate_publisher_after_streaming_policy_errors() {
+        let filters = vec![streaming_policy_filter(), policy_candidate_publisher(&["eu"])];
+        let mut errors = Vec::new();
+
+        check_policy_candidate_publisher_order(&filters, &mut errors);
+
+        assert_eq!(errors.len(), 1, "the publisher cannot precede a body-phase constraint");
+        assert!(errors[0].contains("streaming request-body phase"));
     }
 
     #[cfg(feature = "candidate-constraints")]

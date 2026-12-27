@@ -12,6 +12,8 @@
 # describe the whole cluster, not individual endpoints;
 # use separate clusters when endpoints differ by model, region, site, or
 # cost tier.
+# When an inline candidate references a top-level cluster, repeat its
+# http.labels here: policy_candidates reads the inline declaration.
 #
 # Usage:
 #   cargo run -p praxis-proxy --features candidate-constraints -- -c examples/configs/traffic-management/cluster-candidate-labels.yaml

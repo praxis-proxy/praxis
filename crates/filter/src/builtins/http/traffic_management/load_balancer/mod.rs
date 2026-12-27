@@ -144,6 +144,10 @@ enum ClusterSource {
 #[serde(deny_unknown_fields)]
 struct LoadBalancerConfig {
     /// Cluster definitions.
+    ///
+    /// An entry that references a top-level cluster may omit its endpoints,
+    /// but `policy_candidates` reads labels from this inline declaration.
+    /// Repeat `http.labels` here when policy filtering needs them.
     #[serde(default)]
     clusters: Vec<Cluster>,
 

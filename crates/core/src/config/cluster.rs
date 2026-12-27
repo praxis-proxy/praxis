@@ -180,7 +180,7 @@ pub struct ClusterHttpOptions {
     /// serialized form is deterministic. Available with the experimental
     /// `candidate-constraints` feature.
     #[cfg(feature = "candidate-constraints")]
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
 
     /// HTTP version used for upstream connections to this cluster.
@@ -604,6 +604,25 @@ http:
             cluster.http.labels.get("region").map(String::as_str),
             Some("eu"),
             "the logical cluster label should be retained in configuration"
+        );
+    }
+
+    #[cfg(feature = "candidate-constraints")]
+    #[test]
+    fn omits_empty_logical_cluster_labels_when_serializing() {
+        let cluster: Cluster = serde_yaml::from_str(
+            r#"
+name: "backend"
+endpoints: ["10.0.0.1:8080"]
+"#,
+        )
+        .expect("minimal cluster should parse");
+
+        let yaml = serde_yaml::to_string(&cluster).expect("cluster should serialize");
+
+        assert!(
+            !yaml.contains("labels:"),
+            "an empty feature-gated map must not appear in dumped configuration: {yaml}"
         );
     }
 

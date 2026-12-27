@@ -78,6 +78,14 @@ impl AnyFilter {
         }
     }
 
+    /// Whether this filter publishes policy candidate constraints after request filters run.
+    pub fn defers_policy_candidate_constraint_until_request_body(&self) -> bool {
+        match self {
+            Self::Http(f) => f.defers_policy_candidate_constraint_until_request_body(),
+            Self::Tcp(_) => false,
+        }
+    }
+
     /// Forward a deferred access-record claim to the selected HTTP filter.
     ///
     /// The pipeline selects only the first top-level `access_log` instance

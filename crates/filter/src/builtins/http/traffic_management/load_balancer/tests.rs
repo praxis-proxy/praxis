@@ -1802,6 +1802,41 @@ async fn policy_candidates_publish_the_only_matching_logical_cluster() {
 
 #[cfg(feature = "candidate-constraints")]
 #[tokio::test]
+async fn policy_candidates_publish_every_matching_logical_cluster_in_declaration_order() {
+    let lb = policy_candidate_load_balancer(&[
+        labelled_cluster("eu_z", "127.0.0.1:8080", [("region", "eu")]),
+        labelled_cluster("us", "127.0.0.1:8081", [("region", "us")]),
+        labelled_cluster("eu_a", "127.0.0.1:8082", [("region", "eu")]),
+    ]);
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    insert_constraint(
+        &mut ctx,
+        Some(vec!["eu".to_owned()]),
+        ppe::praxis_policy_core::extensions::OnEmpty::Deny,
+    );
+
+    let action = lb
+        .on_request(&mut ctx)
+        .await
+        .expect("candidate filtering should not fail");
+    let eligible: Vec<&str> = ctx
+        .policy_eligible_clusters()
+        .expect("candidate publisher must expose every matching cluster")
+        .iter()
+        .map(AsRef::as_ref)
+        .collect();
+
+    assert!(matches!(action, FilterAction::Continue));
+    assert_eq!(
+        eligible,
+        ["eu_z", "eu_a"],
+        "candidate publication must retain all matches in declaration order"
+    );
+}
+
+#[cfg(feature = "candidate-constraints")]
+#[tokio::test]
 async fn policy_candidates_denies_when_no_logical_cluster_matches() {
     let lb = policy_candidate_load_balancer(&[labelled_cluster("us", "127.0.0.1:8080", [("region", "us")])]);
     let req = crate::test_utils::make_request(http::Method::GET, "/");

@@ -186,7 +186,10 @@ experimental build in production. Details beyond the table:
   `cluster_source: policy_candidates` publishes logical cluster names whose
   labels match it. This requires `policy-engine` and
   `candidate-constraints`. It does not select a cluster or enforce the
-  downstream router's choice.
+  downstream router's choice. With `on_empty: deny`, no matching label rejects
+  the request. With `on_empty: fallback`, it publishes the original unfiltered
+  names, so a downstream consumer must not treat them as matching the
+  constraint.
 - **`upstream-binding`**: a `router` in a pipeline that reads the binding
   publishes the matched cluster once per request, `bound_upstream`
   conditions match on that cluster's application metadata, and a

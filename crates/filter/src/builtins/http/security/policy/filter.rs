@@ -4293,6 +4293,10 @@ impl HttpFilter for PolicyFilter {
         "policy"
     }
 
+    fn defers_policy_candidate_constraint_until_request_body(&self) -> bool {
+        self.entity_routes && matches!(self.request_body_mode(), BodyMode::Stream)
+    }
+
     fn request_body_access(&self) -> BodyAccess {
         // `ReadOnly` is the minimum that gets us into `on_request_body`
         // (we need the body phase to fire so we can dispatch CMF after
