@@ -3354,6 +3354,7 @@ dependencies = [
 [[package]]
 name = "praxis-policy"
 version = "0.10.0"
+source = "git+https://github.com/praxis-proxy/policy?branch=fix%2Fpolicy-hardening-2026-12#e9675d57f73a14c835fe0b1a9734cf8b35e095dc"
 dependencies = [
  "praxis-policy-apl-cmf",
  "praxis-policy-apl-core",
@@ -3366,6 +3367,7 @@ dependencies = [
 [[package]]
 name = "praxis-policy-apl-cmf"
 version = "0.10.0"
+source = "git+https://github.com/praxis-proxy/policy?branch=fix%2Fpolicy-hardening-2026-12#e9675d57f73a14c835fe0b1a9734cf8b35e095dc"
 dependencies = [
  "chrono",
  "praxis-policy-apl-core",
@@ -3377,6 +3379,7 @@ dependencies = [
 [[package]]
 name = "praxis-policy-apl-core"
 version = "0.10.0"
+source = "git+https://github.com/praxis-proxy/policy?branch=fix%2Fpolicy-hardening-2026-12#e9675d57f73a14c835fe0b1a9734cf8b35e095dc"
 dependencies = [
  "async-trait",
  "futures",
@@ -3392,6 +3395,7 @@ dependencies = [
 [[package]]
 name = "praxis-policy-apl-runtime"
 version = "0.10.0"
+source = "git+https://github.com/praxis-proxy/policy?branch=fix%2Fpolicy-hardening-2026-12#e9675d57f73a14c835fe0b1a9734cf8b35e095dc"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3408,6 +3412,7 @@ dependencies = [
 [[package]]
 name = "praxis-policy-builtins"
 version = "0.10.0"
+source = "git+https://github.com/praxis-proxy/policy?branch=fix%2Fpolicy-hardening-2026-12#e9675d57f73a14c835fe0b1a9734cf8b35e095dc"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3453,6 +3458,7 @@ dependencies = [
 [[package]]
 name = "praxis-policy-core"
 version = "0.10.0"
+source = "git+https://github.com/praxis-proxy/policy?branch=fix%2Fpolicy-hardening-2026-12#e9675d57f73a14c835fe0b1a9734cf8b35e095dc"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3485,6 +3491,7 @@ dependencies = [
 [[package]]
 name = "praxis-policy-orchestration"
 version = "0.10.0"
+source = "git+https://github.com/praxis-proxy/policy?branch=fix%2Fpolicy-hardening-2026-12#e9675d57f73a14c835fe0b1a9734cf8b35e095dc"
 dependencies = [
  "futures",
  "tokio",

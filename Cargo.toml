@@ -489,7 +489,7 @@ invalid_html_tags = "deny"
 missing_crate_level_docs = "deny"
 private_doc_tests = "allow"
 
-# Until a Policy release has `MemorySessionStoreFactory`, build against a
-# checkout of its `fix/extension-changes` branch beside this one.
+# Until a Policy release has `MemorySessionStoreFactory`, build against the
+# branch of praxis-proxy/policy#496.
 [patch.crates-io]
-praxis-policy = { path = "../praxis-policy-fixes/crates/ppe" }
+praxis-policy = { git = "https://github.com/praxis-proxy/policy", branch = "fix/policy-hardening-2026-12" }
