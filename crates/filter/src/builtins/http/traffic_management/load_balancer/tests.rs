@@ -2422,6 +2422,7 @@ fn capped_cluster(name: &str, endpoints: &[&str], max_connections: u32) -> Clust
 }
 
 #[cfg(feature = "candidate-constraints")]
+/// Build a logical cluster with labels for policy-candidate tests.
 fn labelled_cluster(
     name: &str,
     endpoint: &str,
@@ -2436,12 +2437,14 @@ fn labelled_cluster(
 }
 
 #[cfg(feature = "candidate-constraints")]
+/// Build a policy-candidate publisher from `clusters`.
 fn policy_candidate_load_balancer(clusters: &[Cluster]) -> LoadBalancerFilter {
     LoadBalancerFilter::try_new_with_source_and_cost_tiers(clusters, super::ClusterSource::PolicyCandidates, &[])
         .expect("valid candidate clusters should build")
 }
 
 #[cfg(feature = "candidate-constraints")]
+/// Store a non-empty regional policy constraint in `ctx`.
 fn insert_constraint(
     ctx: &mut crate::filter::HttpFilterContext<'_>,
     allow_regions: Option<Vec<String>>,

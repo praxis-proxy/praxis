@@ -342,7 +342,7 @@ impl PolicyCandidateConstraint {
         (!constraint.is_empty()).then_some(Self(constraint))
     }
 
-    /// Borrow the policy engine's typed constraint without copying it.
+    /// Borrow the policy engine's typed constraint.
     pub(crate) fn as_ref(&self) -> &CandidateConstraintExtension {
         &self.0
     }

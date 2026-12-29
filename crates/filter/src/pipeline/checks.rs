@@ -332,11 +332,11 @@ fn branch_skipping_policy_candidate_publisher(filters: &[PipelineFilter], publis
         .map(|branch| branch.name.as_ref())
 }
 
-/// Return a later top-level branch that can run the publisher for a second time.
+/// Return a top-level branch that can run the publisher for a second time.
 #[cfg(feature = "candidate-constraints")]
 fn branch_reentering_policy_candidate_publisher(filters: &[PipelineFilter], publisher_index: usize) -> Option<&str> {
     filters
-        .get(publisher_index.saturating_add(1)..)
+        .get(publisher_index..)
         .unwrap_or_default()
         .iter()
         .flat_map(|filter| &filter.branches)
@@ -1768,6 +1768,23 @@ mod tests {
         check_policy_candidate_publisher_order(&filters, &mut errors);
 
         assert_eq!(errors.len(), 1, "a publisher may not run again after the router");
+        assert!(errors[0].contains("repeat") && errors[0].contains("only once"));
+    }
+
+    #[cfg(feature = "candidate-constraints")]
+    #[test]
+    fn candidate_publisher_reentered_from_its_own_branch_errors() {
+        let mut publisher = policy_candidate_publisher(&["eu"]);
+        publisher.branches = vec![conditional_branch(
+            "repeat",
+            vec![selector_filter("router", &["eu"])],
+            RejoinTarget::ReEnter(0),
+        )];
+        let mut errors = Vec::new();
+
+        check_policy_candidate_publisher_order(&[publisher], &mut errors);
+
+        assert_eq!(errors.len(), 1, "a publisher may not re-enter from its own branch");
         assert!(errors[0].contains("repeat") && errors[0].contains("only once"));
     }
 

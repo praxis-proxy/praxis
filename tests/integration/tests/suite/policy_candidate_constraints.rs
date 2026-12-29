@@ -115,7 +115,6 @@ fn request(addr: &str) -> String {
     )
 }
 
-/// A PPE restriction reaches the publisher and removes ineligible cluster names.
 #[test]
 fn ppe_restrict_publishes_only_matching_logical_clusters() {
     let (eu, eu_hits) = start_request_counting_backend("eu backend");
@@ -152,7 +151,6 @@ fn ppe_restrict_publishes_only_matching_logical_clusters() {
     );
 }
 
-/// An unmatched `on_empty: deny` restriction stops the request before routing.
 #[test]
 fn unmatched_ppe_restrict_denies_before_any_upstream_request() {
     let (eu, eu_hits) = start_request_counting_backend("eu backend");
