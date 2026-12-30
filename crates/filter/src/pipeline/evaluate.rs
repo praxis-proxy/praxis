@@ -377,8 +377,6 @@ mod tests {
     ) -> Result<BranchOutcome, FilterError> {
         super::evaluate_branches(branches, ctx, false).await
     }
-
-
     #[test]
     fn suspended_branch_hooks_are_active_until_cancelled() {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();

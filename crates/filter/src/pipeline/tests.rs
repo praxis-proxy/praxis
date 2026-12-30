@@ -36,6 +36,11 @@ use crate::{
     body::{BodyAccess, BodyCapabilities, BodyMode},
     filter::HttpFilter,
 };
+#[cfg(feature = "candidate-constraints")]
+use crate::{
+    builtins::http::LoadBalancerFilter,
+    extensions::{PolicyCandidateConstraint, PolicyCandidatePublisherConfigured},
+};
 
 // -----------------------------------------------------------------------------
 // Tests
@@ -3849,6 +3854,8 @@ async fn skip_to_excludes_skipped_filters_from_response() {
         has_request_completion_observer: false,
         compression: None,
         filters: vec![filter_a, filter_b, filter_c],
+        #[cfg(feature = "candidate-constraints")]
+        has_policy_candidate_publisher: false,
         record_filter_duration_metrics: false,
         route_templates: Arc::default(),
         health_registry: None,
@@ -3941,6 +3948,8 @@ async fn skip_to_excludes_skipped_filters_from_body_hooks() {
         has_request_completion_observer: false,
         compression: None,
         filters: vec![filter_a, filter_b, filter_c],
+        #[cfg(feature = "candidate-constraints")]
+        has_policy_candidate_publisher: false,
         record_filter_duration_metrics: false,
         route_templates: Arc::default(),
         health_registry: None,
@@ -4035,6 +4044,8 @@ async fn body_hooks_run_for_every_filter_before_the_request_phase() {
                 vec![],
             ),
         ],
+        #[cfg(feature = "candidate-constraints")]
+        has_policy_candidate_publisher: false,
         record_filter_duration_metrics: false,
         route_templates: Arc::default(),
         health_registry: None,
@@ -4118,6 +4129,8 @@ async fn all_executed_filters_run_on_response() {
                 vec![],
             ),
         ],
+        #[cfg(feature = "candidate-constraints")]
+        has_policy_candidate_publisher: false,
         record_filter_duration_metrics: false,
         route_templates: Arc::default(),
         health_registry: None,
@@ -4338,6 +4351,8 @@ async fn skipped_filter_skips_its_branches() {
         has_request_completion_observer: false,
         compression: None,
         filters: vec![parent],
+        #[cfg(feature = "candidate-constraints")]
+        has_policy_candidate_publisher: false,
         record_filter_duration_metrics: false,
         route_templates: Arc::default(),
         health_registry: None,
@@ -5973,6 +5988,13 @@ impl HttpFilter for StreamBufferBodyDoneFilter {
 /// pipeline literal, mirroring what [`FilterPipeline::build`] does.
 fn with_body_indices(mut pipeline: FilterPipeline) -> FilterPipeline {
     pipeline.has_request_completion_observer = super::pipeline_has_request_completion_observer(&pipeline.filters);
+    #[cfg(feature = "candidate-constraints")]
+    {
+        pipeline.has_policy_candidate_publisher = pipeline
+            .filters
+            .iter()
+            .any(|filter| filter.filter.publishes_policy_candidates());
+    }
     let (request, response) = super::body::body_filter_indices(&pipeline.filters);
     pipeline.request_head_filter_indices = super::body::request_head_filter_indices(&pipeline.filters);
     pipeline.shielded_admitter_indices = super::body::shielded_admitter_indices(&pipeline.filters);
@@ -6000,6 +6022,8 @@ fn test_pipeline(body_capabilities: BodyCapabilities, filters: Vec<PipelineFilte
         has_request_completion_observer: false,
         compression: None,
         filters,
+        #[cfg(feature = "candidate-constraints")]
+        has_policy_candidate_publisher: false,
         record_filter_duration_metrics: false,
         route_templates: Arc::default(),
         health_registry: None,
@@ -6452,6 +6476,8 @@ fn make_pipeline(filters: Vec<Box<dyn HttpFilter>>) -> FilterPipeline {
         has_request_completion_observer: false,
         compression: None,
         filters,
+        #[cfg(feature = "candidate-constraints")]
+        has_policy_candidate_publisher: false,
         record_filter_duration_metrics: false,
         route_templates: Arc::default(),
         health_registry: None,
@@ -6502,6 +6528,8 @@ fn make_pipeline_with_conditions(
         has_request_completion_observer: false,
         compression: None,
         filters,
+        #[cfg(feature = "candidate-constraints")]
+        has_policy_candidate_publisher: false,
         record_filter_duration_metrics: false,
         route_templates: Arc::default(),
         health_registry: None,
@@ -6552,6 +6580,8 @@ fn make_pipeline_with_response_conditions(
         has_request_completion_observer: false,
         compression: None,
         filters,
+        #[cfg(feature = "candidate-constraints")]
+        has_policy_candidate_publisher: false,
         record_filter_duration_metrics: false,
         route_templates: Arc::default(),
         health_registry: None,
@@ -7275,6 +7305,8 @@ fn streaming_capability_detected_when_filter_declares_it() {
         has_request_completion_observer: false,
         compression: None,
         filters: vec![streaming_pf],
+        #[cfg(feature = "candidate-constraints")]
+        has_policy_candidate_publisher: false,
         health_registry: None,
         id_generator: Arc::new(praxis_core::id::IdGenerator::new()),
         kv_stores: None,
@@ -10958,6 +10990,84 @@ async fn a_held_rejection_past_the_end_of_the_walk_keeps_its_response_hook() {
         ctx.executed_filter_indices,
         vec![true, true],
         "the holder must stay paired with its on_response"
+    );
+}
+
+#[cfg(feature = "candidate-constraints")]
+#[tokio::test]
+async fn candidate_publisher_marker_is_cached_and_scoped_to_the_active_pipeline() {
+    let publisher = super::test_filters::policy_candidate_publisher(&["eu"]);
+    let outer_pipeline = FilterPipeline::from_filters(vec![publisher]);
+    let step_pipeline = FilterPipeline::from_filters(vec![named_noop_pf(0, "step_policy")]);
+    assert!(outer_pipeline.has_policy_candidate_publisher);
+    assert!(!step_pipeline.has_policy_candidate_publisher);
+
+    let request = crate::test_utils::make_request(Method::POST, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&request);
+    let mut body = None;
+    drop(
+        outer_pipeline
+            .execute_http_request_body(&mut ctx, &mut body, true)
+            .await
+            .expect("outer pipeline should run"),
+    );
+    assert!(ctx.extensions.get::<PolicyCandidatePublisherConfigured>().is_some());
+    ctx.publish_policy_eligible_clusters(vec![Arc::from("eu")]);
+    assert!(
+        ctx.policy_eligible_clusters().is_some(),
+        "the outer pipeline should expose its published candidates"
+    );
+
+    drop(
+        step_pipeline
+            .execute_http_request_body(&mut ctx, &mut body, true)
+            .await
+            .expect("step pipeline should run"),
+    );
+    assert!(ctx.extensions.get::<PolicyCandidatePublisherConfigured>().is_none());
+    assert!(
+        ctx.policy_eligible_clusters().is_none(),
+        "a step without a publisher must not inherit the outer pipeline's candidates"
+    );
+}
+
+#[cfg(feature = "candidate-constraints")]
+#[tokio::test]
+async fn candidate_publisher_deny_precedes_a_later_body_admitter() {
+    let config: serde_yaml::Value = serde_yaml::from_str(
+        "cluster_source: policy_candidates\nclusters:\n  - name: us\n    endpoints: [127.0.0.1:8080]",
+    )
+    .expect("candidate publisher config should parse");
+    let publisher = PipelineFilter::new(
+        0,
+        AnyFilter::Http(LoadBalancerFilter::from_config(&config).expect("publisher should build")),
+        vec![],
+        vec![],
+    );
+    let pipeline = held_pipeline(publisher);
+    let request = crate::test_utils::make_request(Method::POST, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&request);
+    let constraint = ppe::praxis_policy_core::extensions::CandidateConstraintExtension {
+        allow_regions: Some(vec!["eu".to_owned()]),
+        on_empty: ppe::praxis_policy_core::extensions::OnEmpty::Deny,
+        ..Default::default()
+    };
+    let restriction = PolicyCandidateConstraint::new(Arc::new(constraint)).expect("region restriction is non-empty");
+    ctx.extensions.insert(restriction);
+
+    let pre_read_action = pre_read(&pipeline, &mut ctx).await;
+    let request_action = pipeline
+        .execute_http_request(&mut ctx)
+        .await
+        .expect("publisher should run");
+
+    assert!(
+        matches!(pre_read_action, FilterAction::Continue),
+        "the later denial must be held: {pre_read_action:?}"
+    );
+    assert!(
+        matches!(&request_action, FilterAction::Reject(rejection) if rejection.status == 403),
+        "on_empty: deny must take precedence over the later body admitter: {request_action:?}"
     );
 }
 

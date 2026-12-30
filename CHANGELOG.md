@@ -19,6 +19,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- Experimental `candidate-constraints` lets the `policy` filter retain PPE's
+  candidate constraint. A `load_balancer` with
+  `cluster_source: policy_candidates` publishes the logical HTTP clusters
+  whose `http.labels` satisfy that constraint for a later AI routing filter.
+  It returns 403 for `on_empty: deny` and restores the original candidates for
+  `on_empty: fallback`.
+  ([#1271](https://github.com/praxis-proxy/praxis/issues/1271))
+
 - Experimental `path-normalization` feature: HTTP listeners take
   `path_normalization: none | canonical` (default `none`) and
   `escaped_slashes: reject | keep` (default `reject`), refused on TCP and UDP

@@ -251,6 +251,26 @@ pub trait HttpFilter: Send + Sync {
         Vec::new()
     }
 
+    /// Whether this filter publishes policy-eligible logical cluster names.
+    ///
+    /// A publisher does not itself set the request's selected cluster; a later
+    /// AI routing filter consumes the names and makes that decision.
+    fn publishes_policy_candidates(&self) -> bool {
+        false
+    }
+
+    /// Whether this filter can publish a policy candidate constraint only from
+    /// its request-body hook after ordinary request filters have run.
+    ///
+    /// A policy-candidate publisher runs in [`on_request`], so pipeline
+    /// validation rejects this combination rather than publishing an
+    /// unrestricted list before the constraint is available.
+    ///
+    /// [`on_request`]: HttpFilter::on_request
+    fn defers_policy_candidate_constraint_until_request_body(&self) -> bool {
+        false
+    }
+
     /// The handle this router publishes its [`RouteDecision`] through.
     ///
     /// A router that returns one is a decision publisher. A pipeline with a

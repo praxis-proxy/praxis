@@ -70,6 +70,17 @@ impl AnyFilter {
         self.http().is_some_and(HttpFilter::consumes_bound_upstream)
     }
 
+    /// Whether this filter publishes policy-eligible logical cluster names.
+    pub fn publishes_policy_candidates(&self) -> bool {
+        self.http().is_some_and(HttpFilter::publishes_policy_candidates)
+    }
+
+    /// Whether this filter publishes policy candidate constraints after request filters run.
+    pub fn defers_policy_candidate_constraint_until_request_body(&self) -> bool {
+        self.http()
+            .is_some_and(HttpFilter::defers_policy_candidate_constraint_until_request_body)
+    }
+
     /// Forward a deferred access-record claim to the selected HTTP filter.
     ///
     /// The pipeline selects only the first top-level `access_log` instance

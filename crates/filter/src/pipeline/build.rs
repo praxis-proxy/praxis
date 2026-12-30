@@ -198,6 +198,8 @@ impl FilterPipeline {
         #[cfg(feature = "bound-upstream-request-body")]
         let bound_upstream_request_body_filter_indices = super::body::bound_upstream_request_body_indices(&filters);
         let response_trailer_filter_indices = super::body::response_trailer_filter_indices(&filters);
+        #[cfg(feature = "candidate-constraints")]
+        let has_policy_candidate_publisher = filters.iter().any(|filter| filter.filter.publishes_policy_candidates());
         let id_generator = Arc::new(IdGenerator::new());
         let time_source: Arc<dyn praxis_core::time::TimeSource> = Arc::new(SystemTimeSource);
         let mut pipeline = Self {
@@ -208,6 +210,8 @@ impl FilterPipeline {
             has_request_completion_observer,
             compression,
             filters,
+            #[cfg(feature = "candidate-constraints")]
+            has_policy_candidate_publisher,
             request_head_filter_indices,
             shielded_admitter_indices,
             request_body_filter_indices,
@@ -350,6 +354,8 @@ impl FilterPipeline {
         if !skip.lb_without_router {
             super::checks::check_lb_without_cluster_selector(&self.filters, &mut errors);
         }
+        #[cfg(feature = "candidate-constraints")]
+        super::checks::check_policy_candidate_publisher_order(&self.filters, &mut errors);
         if !skip.unreachable_filters {
             super::checks::check_unconditional_static_response(&names, &self.filters, &mut errors);
         }
@@ -361,7 +367,7 @@ impl FilterPipeline {
             super::checks::check_duplicate_routers(&names, &mut errors);
         }
         if !skip.duplicate_load_balancers {
-            super::checks::check_duplicate_load_balancers(&names, &mut errors);
+            super::checks::check_duplicate_load_balancers(&self.filters, &mut errors);
         }
         if !skip.conflicting_cluster_selectors {
             super::checks::check_conflicting_cluster_selectors(&self.filters, &mut errors);
