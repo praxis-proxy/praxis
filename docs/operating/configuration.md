@@ -126,7 +126,9 @@ watch exists) is applied on the watcher's first pass.
 - A change to a bound TCP listener's `upstream`, `cluster`,
   `tcp_session_timeout_ms` or `tcp_max_duration_secs`, removal of a bound TCP
   listener, or a change to `insecure_options.allow_private_upstreams` while
-  TCP listeners exist. The TCP service captures these at startup.
+  a TCP listener is bound. The TCP service captures these at startup.
+  You can edit or remove a TCP listener added by an earlier reload until
+  the next restart binds it.
 - A change to a bound HTTP listener's `forward_proxy` block (`forward-proxy`
   builds; including adding or removing the block), removal of a bound
   listener that has one, or a change to

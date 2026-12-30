@@ -424,6 +424,31 @@ insecure_options:
 // ---------------------------------------------------------------------------
 
 #[test]
+fn removing_unbound_tcp_listener_applies_concurrent_http_edit() {
+    let http_port = free_port();
+    let tcp_port = free_port();
+    let proxy = start_reloadable_proxy(&static_yaml(http_port, "before"));
+    let listener = format!(
+        r#"
+  - name: planned
+    address: "127.0.0.1:{tcp_port}"
+    upstream: "127.0.0.1:{http_port}"
+    protocol: tcp"#
+    );
+
+    for (expected, extra) in [("staged", listener.as_str()), ("after", "")] {
+        let yaml = static_yaml_with_listener(http_port, expected, extra);
+        let (status, body) = proxy.reload_until(
+            &yaml,
+            || http_get(proxy.addr(), "/", None),
+            |(_, body)| body == expected,
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body, expected, "the bound listener should serve each HTTP edit");
+    }
+}
+
+#[test]
 fn reload_listener_address_change_keeps_old_address() {
     let backend = start_backend_with_shutdown("served");
     let proxy_port = free_port();
@@ -925,12 +950,17 @@ impl Drop for ProbeBackend {
 }
 
 fn static_yaml(proxy_port: u16, body: &str) -> String {
+    static_yaml_with_listener(proxy_port, body, "")
+}
+
+/// Serve a static response alongside an optional listener in the same config.
+fn static_yaml_with_listener(proxy_port: u16, body: &str, extra: &str) -> String {
     format!(
         r#"
 listeners:
   - name: default
     address: "127.0.0.1:{proxy_port}"
-    filter_chains: [main]
+    filter_chains: [main]{extra}
 filter_chains:
   - name: main
     filters:
