@@ -250,6 +250,7 @@ impl ProxyHttp for PingoraHttpHandler {
     where
         Self::CTX: Send + Sync,
     {
+        ctx._drain = Some(self.lifecycle.track_work());
         ctx.lifecycle = Some(self.lifecycle.clone());
         // Defensively clear upstream-contact state at the first per-request hook.
         // The current Pingora fork builds a fresh context per request

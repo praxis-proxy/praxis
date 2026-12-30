@@ -119,10 +119,7 @@ for active work to finish: watch `praxis_http_active_requests` for HTTP,
 `praxis_tcp_active_connections` for TCP, and the access logs. Long-lived
 streams may need their own drain window.
 
-With the default Pingora backend, requests get at most five seconds after
-SIGTERM, however high `shutdown_timeout_secs` is, so long-lived and streaming
-responses are cut when that expires. Drain them before SIGTERM if they need
-longer, and allow time for logs and spans to flush before forcing the
-process to exit. See [Graceful Shutdown] for the timing.
+See [Graceful Shutdown] for the time available after SIGTERM and the
+cleanup budget for logs and spans.
 
 [Graceful Shutdown]: configuration.md#graceful-shutdown

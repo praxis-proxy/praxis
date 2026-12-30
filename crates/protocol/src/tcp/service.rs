@@ -7,7 +7,11 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use arc_swap::ArcSwap;
 use pingora_core::services::listening::Service;
-use praxis_core::{ProxyError, config::Config};
+use praxis_core::{
+    ProxyError,
+    config::Config,
+    server::{LifecycleHandle, ServerRuntime as _},
+};
 use praxis_filter::{FilterPipeline, FilterRegistry};
 use tokio::sync::watch;
 
@@ -46,7 +50,11 @@ impl Protocol for PingoraTcp {
         let mut cert_watcher_shutdowns = crate::cert_watcher_shutdowns::RegistrationWatchers::default();
         let ordered: BTreeMap<_, _> = grouped.into_iter().collect();
         for (group_key, listeners) in ordered {
-            let mut service = build_tcp_service(&group_key, &listeners, pipelines, &fallback_pipeline, config);
+            let mut service = build_tcp_service(
+                &group_key,
+                proxy::build_group_proxy(&group_key, &listeners, pipelines, &fallback_pipeline, config),
+                server.lifecycle(),
+            );
             tls::register_tcp_listeners(
                 &mut service,
                 &listeners,
@@ -67,19 +75,18 @@ impl Protocol for PingoraTcp {
 /// Build the TCP proxy service for one listener group.
 fn build_tcp_service(
     group_key: &TcpGroupKey,
-    listeners: &[&praxis_core::config::Listener],
-    pipelines: &ListenerPipelines,
-    fallback_pipeline: &Arc<ArcSwap<FilterPipeline>>,
-    config: &Config,
+    mut app: proxy::PingoraTcpProxy,
+    lifecycle: LifecycleHandle,
 ) -> Service<proxy::PingoraTcpProxy> {
     let (upstream_opt, cluster_opt, ..) = group_key;
-    let app = proxy::build_group_proxy(group_key, listeners, pipelines, fallback_pipeline, config);
+    app.lifecycle = Some(lifecycle);
     let callback = app.pre_tls_callback();
+    let filter = crate::overload::AdmissionFilter(Arc::clone(&app.overload));
     let mut service = Service::new(
         proxy::tcp_service_name(upstream_opt.as_deref(), cluster_opt.as_deref()),
         app,
     );
     service.endpoints().set_pre_tls_callback(callback);
-    service.set_connection_filter(Arc::new(crate::overload::AdmissionFilter(pipelines.overload())));
+    service.set_connection_filter(Arc::new(filter));
     service
 }

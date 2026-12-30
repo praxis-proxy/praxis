@@ -534,8 +534,7 @@ fn validate_logging(logging: &crate::config::LoggingConfig) -> Result<(), ProxyE
     Ok(())
 }
 
-/// Reject a drain delay above the one-hour safety ceiling or above the
-/// shutdown timeout it consumes.
+/// Limit the readiness delay to both one hour and the configured shutdown timeout.
 fn validate_shutdown_drain_delay(secs: u64, timeout_secs: u64) -> Result<(), ProxyError> {
     if secs > MAX_SHUTDOWN_TIMEOUT_SECS {
         return Err(ProxyError::Config(format!(
@@ -1940,7 +1939,7 @@ filter_chains:
         let err = Config::from_yaml(yaml).unwrap_err();
         assert!(
             err.to_string().contains("must not exceed shutdown_timeout_secs"),
-            "delay must fit within the shutdown budget: {err}"
+            "delay must not exceed the shutdown timeout: {err}"
         );
     }
 

@@ -49,6 +49,7 @@ pub(crate) fn http_app<T>(
     inner: T,
     listener: &praxis_core::config::Listener,
     signal: Arc<praxis_core::overload::Signal>,
+    lifecycle: praxis_core::server::LifecycleHandle,
 ) -> InitialHeader<HttpApp<T>> {
     let header_timeout = listener
         .downstream_keepalive_timeout_ms
@@ -58,6 +59,7 @@ pub(crate) fn http_app<T>(
     let initial_deadlines = Arc::default();
     let app = HttpApp {
         inner: Arc::new(inner),
+        lifecycle,
         signal: Arc::clone(&signal),
         header_timeout,
         initial_deadlines: Arc::clone(&initial_deadlines),
@@ -101,9 +103,19 @@ impl Drop for InitialDeadline {
     }
 }
 
+#[cfg(feature = "pingora")]
+tokio::task_local! {
+    /// Pingora selects H2 inside the connection driver and spawns the stream
+    /// handlers separately. Keep tracking the driver until it flushes its last
+    /// frames and completes graceful shutdown, independently of those handlers.
+    static H2_DRAIN: std::cell::OnceCell<tokio::sync::watch::Receiver<bool>>;
+}
+
 /// Delegates HTTP serving after setting only the next HTTP/1 header deadline.
 #[cfg(feature = "pingora")]
 pub(crate) struct HttpApp<T> {
+    /// Runtime whose graceful drain owns this listener.
+    lifecycle: praxis_core::server::LifecycleHandle,
     /// Backend proxy responsible for parsing, framing, and streaming.
     pub inner: Arc<T>,
     /// Controller shared by listeners belonging to this server.
@@ -156,6 +168,10 @@ where
     }
 
     fn h2_options(&self) -> Option<pingora_core::protocols::http::v2::server::H2Options> {
+        // Pingora calls this only for a connection it selected for HTTP/2.
+        let _driver = H2_DRAIN.try_with(|guard| {
+            guard.get_or_init(|| self.lifecycle.track_work());
+        });
         self.inner.h2_options()
     }
 
@@ -203,7 +219,8 @@ impl<T: pingora_core::apps::ServerApp + Send + Sync + 'static> pingora_core::app
                 .insert(id, (deadline, generation));
             initial = Some(InitialDeadline(Arc::clone(&self.initial_deadlines), id, generation));
         }
-        let result = self.inner.process_new(session, shutdown).await;
+        let serving = self.inner.process_new(session, shutdown);
+        let result = H2_DRAIN.scope(std::cell::OnceCell::new(), serving).await;
         drop(initial);
         result
     }
@@ -243,6 +260,29 @@ mod tests {
     }
 
     #[cfg(feature = "pingora")]
+    #[tokio::test]
+    async fn h2_driver_holds_the_drain_independently_of_stream_handlers() {
+        use pingora_core::apps::HttpServerApp as _;
+
+        let app = super::HttpApp {
+            inner: std::sync::Arc::new(HeaderReader(std::sync::atomic::AtomicBool::new(false))),
+            signal: std::sync::Arc::default(),
+            header_timeout: Duration::from_secs(30),
+            initial_deadlines: std::sync::Arc::default(),
+            lifecycle: praxis_core::server::LifecycleHandle::new(),
+        };
+        super::H2_DRAIN
+            .scope(std::cell::OnceCell::new(), async {
+                assert!(super::H2_DRAIN.with(|guard| guard.get().is_none()));
+                let _options = app.h2_options();
+                tokio::task::yield_now().await;
+                assert!(super::H2_DRAIN.with(|guard| guard.get().is_some()));
+            })
+            .await;
+        assert!(super::H2_DRAIN.try_with(|_| ()).is_err());
+    }
+
+    #[cfg(feature = "pingora")]
     #[tokio::test(start_paused = true)]
     #[expect(
         clippy::unwrap_used,
@@ -267,6 +307,7 @@ mod tests {
         let reader = std::sync::Arc::new(HeaderReader(std::sync::atomic::AtomicBool::new(false)));
         let app = std::sync::Arc::new(super::HttpApp {
             inner: std::sync::Arc::clone(&reader),
+            lifecycle: praxis_core::server::LifecycleHandle::new(),
             signal,
             header_timeout: Duration::from_secs(120),
             initial_deadlines: std::sync::Arc::default(),

@@ -33,7 +33,7 @@ admin:                 # Optional. Admin health endpoint.
 body_limits:           # Optional. Global body size ceilings.
 metrics:               # Optional. Prometheus metric collection toggles.
 runtime:               # Optional. Thread pool and logging tuning.
-shutdown_timeout_secs: # Optional. Shutdown budget (default: 30 seconds).
+shutdown_timeout_secs: # Optional. Graceful drain timeout (default: 30 seconds).
 shutdown_drain_delay_secs: # Optional. Readiness-first drain delay (default: 0).
 insecure_options:      # Optional. Dev/test overrides. See developing/getting-started.md.
 ```
@@ -854,41 +854,38 @@ defined in the `praxis_core::kv` module docs.
 
 ## Graceful Shutdown
 
-With the default Pingora backend, `shutdown_timeout_secs` is the total
-SIGTERM-to-exit budget, including the readiness-first drain delay:
+On SIGTERM, Praxis fails readiness immediately and keeps accepting connections
+for `shutdown_drain_delay_secs` (default zero). The delay must not exceed
+`shutdown_timeout_secs` (1 to 3600 seconds, default 30). During the handoff,
+eligible HTTP/1 responses carry `Connection: close`. HTTP/2 and upgraded
+connections do not use that header.
 
 ```yaml
-shutdown_timeout_secs: 60    # default: 30
-shutdown_drain_delay_secs: 2 # optional readiness-first handoff delay
+shutdown_timeout_secs: 60
+shutdown_drain_delay_secs: 2
 ```
 
-On SIGTERM, listeners become unready immediately but keep accepting new
-connections during `shutdown_drain_delay_secs`. Eligible HTTP/1 responses on
-connections accepted during this handoff carry `Connection: close`; HTTP/2 and
-upgraded connections do not use that header. The delay must not exceed
-`shutdown_timeout_secs` and consumes that budget; zero keeps the immediate
-handoff.
+With the default Pingora backend, the full `shutdown_timeout_secs` window
+starts after the handoff. Listeners stop accepting connections. In-flight
+HTTP requests, including admin requests, and TCP sessions can finish until
+the window ends. Praxis also waits for contributed services to stop and for
+HTTP/2 connection drivers to flush pending frames during graceful shutdown.
+Idle HTTP/1 keep-alive connections do not hold the drain open. Existing
+request and session timeouts still apply.
 
-After the delay, listeners stop accepting and graceful connection shutdown
-begins. In-flight requests get
-`min(shutdown_timeout_secs - shutdown_drain_delay_secs, 5)` seconds. Runtime
-shutdown then cancels remaining async tasks, and the rest of the budget
-bounds the wait for blocking work. So a setting of `60` still gives requests
-at most five seconds, and the full grace period is spent even when nothing is
-in flight.
+At the deadline, TCP forwarding stops. Active TCP sessions get up to one
+second to run disconnect hooks and record final byte counts. The runtime
+then cancels remaining async tasks and allows up to four seconds for blocking
+work. Clients may need to reconnect after a stream closes early. Retry only
+idempotent requests. If a stream needs longer,
+[drain traffic before SIGTERM](diagnostics.md#draining-before-shutdown).
 
-The requests cut at the end of the grace period are the long-running ones:
-streaming and SSE responses, slow uploads and downloads, and WebSocket or
-other upgraded connections. Their clients see the connection or stream close
-early and should reconnect, retrying only idempotent requests. When requests
-need longer, drain traffic before SIGTERM; see
-[Diagnostics](diagnostics.md#draining-before-shutdown).
-
-On Kubernetes, `terminationGracePeriodSeconds` must cover
-`shutdown_timeout_secs` (which already includes `shutdown_drain_delay_secs`),
-any `preStop` hook, and time for final cleanup, or the kubelet kills the
-container before the shutdown budget completes. Streams still open when the
-window ends are closed on every pod deletion, rolling update, and node drain.
+Budget `shutdown_drain_delay_secs + shutdown_timeout_secs + 5` seconds from
+SIGTERM through Pingora runtime shutdown. The example allows 67 seconds
+and the defaults allow 35 seconds. For Kubernetes, set
+`terminationGracePeriodSeconds` to cover that budget plus any `preStop` hook
+and final cleanup. Allow up to two seconds for background tasks, another
+two for access-log sinks, and time to flush process logs and spans.
 
 On the experimental hyper backend, HTTP listeners let in-flight connections
 finish for up to `shutdown_timeout_secs` minus `shutdown_drain_delay_secs`

@@ -100,6 +100,8 @@ mod payload_transport;
 mod per_listener_pipeline;
 #[cfg(any(feature = "pingora", feature = "hyper"))]
 mod pingora_response_trailers;
+#[cfg(all(unix, feature = "pingora"))]
+mod pingora_shutdown;
 mod pipelines_admin;
 #[cfg(feature = "policy-builtins")]
 mod policy_boundary;

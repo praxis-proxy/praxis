@@ -83,15 +83,11 @@ launch that are easy to miss, not every option in the configuration.
   fails before shutdown.
   [Admin health endpoints](health-checking.md#admin-health-endpoints),
   [/ready](health-checking.md#ready-readiness)
-- [ ] Set `shutdown_timeout_secs` to fit the orchestrator's grace period, then
-  size `terminationGracePeriodSeconds` as that budget (which already includes
-  `shutdown_drain_delay_secs`) plus any `preStop` hook plus a cleanup margin
-  for log and span flushing.
+- [ ] Size `terminationGracePeriodSeconds` for the backend's shutdown budget,
+  any `preStop` hook and final cleanup.
   [Graceful shutdown](configuration.md#graceful-shutdown)
 - [ ] Drain traffic before SIGTERM when requests or streams need longer than
-  the post-SIGTERM window. After `shutdown_drain_delay_secs` ends, in-flight
-  requests get at most five seconds with the default Pingora backend, however
-  high `shutdown_timeout_secs` is.
+  the configured drain window.
   [Draining before shutdown](diagnostics.md#draining-before-shutdown)
 - [ ] Choose load-balancing and health settings for each cluster.
   [Load balancing](load-balancing.md)

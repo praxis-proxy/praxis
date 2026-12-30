@@ -156,12 +156,13 @@ pub struct Config {
     #[serde(default)]
     pub runtime: RuntimeConfig,
 
-    /// Delay after shutdown begins before graceful connection shutdown; it
-    /// counts against `shutdown_timeout_secs`.
+    /// Readiness handoff before listeners stop accepting connections.
+    /// Cannot exceed [`Self::shutdown_timeout_secs`].
     #[serde(default)]
     pub shutdown_drain_delay_secs: u64,
 
-    /// Total budget for a graceful shutdown, including the drain delay.
+    /// Graceful drain window in seconds. Pingora starts the window after the
+    /// readiness handoff. The experimental hyper backend includes the handoff.
     #[serde(default = "default_shutdown_timeout_secs")]
     pub shutdown_timeout_secs: u64,
 
