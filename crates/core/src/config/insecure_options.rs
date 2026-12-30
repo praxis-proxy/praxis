@@ -196,9 +196,9 @@ pub struct InsecureOptions {
 
     /// Allow upstream connections to resolve to private or reserved IP
     /// addresses at runtime. Without this flag, DNS-resolved upstream
-    /// addresses in RFC 1918, loopback, link-local, CGNAT, and IPv6
-    /// unique-local ranges are rejected to prevent DNS rebinding and
-    /// SSRF attacks, on the TCP and HTTP data planes alike.
+    /// addresses that are not globally reachable ([`is_private_upstream_ip`])
+    /// are rejected to prevent DNS rebinding and SSRF attacks, on the TCP
+    /// and HTTP data planes alike.
     ///
     /// UDP checks numeric targets as well as DNS answers at socket setup.
     /// For the HTTP data plane, literal `host:port` upstreams cannot be
@@ -209,6 +209,7 @@ pub struct InsecureOptions {
     /// Prefer a cluster's [`trusted_private_endpoints`] to trust one hostname.
     ///
     /// [`allow_private_endpoints`]: InsecureOptions::allow_private_endpoints
+    /// [`is_private_upstream_ip`]: crate::connectivity::is_private_upstream_ip
     /// [`trusted_private_endpoints`]: crate::config::Cluster::trusted_private_endpoints
     pub allow_private_upstreams: bool,
 

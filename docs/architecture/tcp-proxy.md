@@ -127,19 +127,18 @@ termination.
 ## SSRF Protection
 
 Before connecting to any upstream, the proxy resolves DNS and refuses the
-connection if any returned IP is in a private or reserved range:
+connection if any returned IP is not globally reachable: loopback, RFC 1918,
+link-local (cloud metadata included), CGNAT, `0.0.0.0/8`, IPv6 unspecified and
+unique-local, multicast, broadcast, deprecated IPv6 site-local (`fec0::/10`),
+and every block the IANA
+[IPv4](https://www.iana.org/assignments/iana-ipv4-special-registry/iana-ipv4-special-registry.xhtml)
+and
+[IPv6](https://www.iana.org/assignments/iana-ipv6-special-registry/iana-ipv6-special-registry.xhtml)
+special-purpose registries mark not globally reachable, such as
+`198.18.0.0/15`, `240.0.0.0/4`, 6to4 (`2002::/16`) and Teredo.
 
-- IPv4 loopback (`127.0.0.0/8`)
-- RFC 1918 (`10/8`, `172.16/12`, `192.168/16`)
-- Link-local (`169.254.0.0/16`)
-- Current network (`0.0.0.0/8`)
-- CGNAT (`100.64.0.0/10`, RFC 6598)
-- IPv6 loopback (`::1`)
-- IPv6 unspecified (`::`)
-- IPv6 link-local (`fe80::/10`)
-- IPv6 unique local (`fc00::/7`)
-
-IPv4-mapped IPv6 addresses (`::ffff:A.B.C.D`) are normalized first, so
+IPv4-mapped IPv6 addresses (`::ffff:A.B.C.D`) and NAT64 addresses
+(`64:ff9b::/96`) are classified by the IPv4 address they carry, so
 mixed-family resolution can't bypass the check. The check runs at connection
 time, which defeats DNS rebinding (a name that resolves publicly at config
 time and privately later). `insecure_options.allow_private_upstreams` turns it
