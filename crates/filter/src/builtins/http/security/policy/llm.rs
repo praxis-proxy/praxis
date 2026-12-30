@@ -153,6 +153,60 @@ pub(super) fn parse_unique_keys(body: &Bytes) -> Result<serde_json::Value, Dupli
     }
 }
 
+/// Whether `body` starts as a JSON object or array and holds the quoted name
+/// `jsonrpc` or `method`, in any case.
+///
+/// For a body [`parse_unique_keys`] cannot read, which an upstream still may:
+/// one nested too deeply, encoded as UTF-16 or UTF-32, holding bytes that are
+/// not UTF-8, or followed by a second value.
+pub(super) fn may_name_json_rpc_call(body: &[u8]) -> bool {
+    // Without its NUL bytes, ASCII in UTF-16 or UTF-32 reads as UTF-8.
+    let text: Vec<u8> = body.iter().copied().filter(|byte| *byte != 0).collect();
+    let text = [&b"\xef\xbb\xbf"[..], b"\xff\xfe", b"\xfe\xff"]
+        .iter()
+        .find_map(|mark| text.strip_prefix(*mark))
+        .unwrap_or(&text)
+        .trim_ascii_start();
+    if !matches!(text.first(), Some(b'{' | b'[')) {
+        return false;
+    }
+    let text = unescape_ascii_letters(text);
+    [&b"\"jsonrpc\""[..], b"\"method\""]
+        .iter()
+        .any(|name| text.windows(name.len()).any(|window| window.eq_ignore_ascii_case(name)))
+}
+
+/// Replace each `\u00XX` escape of an ASCII letter with the letter.
+fn unescape_ascii_letters(text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((first, after)) = rest.split_first() {
+        let letter = rest
+            .strip_prefix(b"\\u00")
+            .and_then(<[u8]>::split_first_chunk::<2>)
+            .and_then(|(digits, after)| {
+                let code = std::str::from_utf8(digits).ok()?;
+                let letter = u8::from_str_radix(code, 16).ok()?;
+                letter.is_ascii_alphabetic().then_some((letter, after))
+            });
+        let (byte, next) = letter.unwrap_or((*first, after));
+        out.push(byte);
+        rest = next;
+    }
+    out
+}
+
+/// Whether `message` is one JSON-RPC response and nothing else, as
+/// [`ParsedLlmRequest::is_json_rpc_response`] describes.
+fn is_json_rpc_response(message: &serde_json::Value) -> bool {
+    message.as_object().is_some_and(|message| {
+        message.len() == 3
+            && message.get("jsonrpc").and_then(serde_json::Value::as_str) == Some("2.0")
+            && message.get("id").is_some_and(|id| id.is_string() || id.is_number())
+            && (message.contains_key("result") || message.contains_key("error"))
+    })
+}
+
 impl ParsedLlmRequest {
     /// Parse `body` with [`parse_unique_keys`].
     pub(super) fn parse(body: &Bytes) -> Result<Self, DuplicateKey> {
@@ -177,11 +231,28 @@ impl ParsedLlmRequest {
             .filter(|model| !model.is_empty() && model.len() <= MAX_MODEL_BYTES && !model.chars().any(char::is_control))
     }
 
-    /// Whether the body carries a JSON-RPC `jsonrpc` or `method` marker.
+    /// Whether the body was empty, not valid JSON or JSON `null`.
+    pub(super) fn is_null(&self) -> bool {
+        self.0.is_null()
+    }
+
+    /// Whether the body carries a JSON-RPC `jsonrpc` or `method` marker, itself
+    /// or in any item of a batch. Keys match in any case, as they do for a Go
+    /// upstream. A response in a batch carries no call, so it does not count.
     pub(super) fn carries_json_rpc_envelope(&self) -> bool {
-        ["jsonrpc", "method"]
-            .iter()
-            .any(|key| self.0.get(key).is_some_and(serde_json::Value::is_string))
+        let names_call = |message: &serde_json::Value| {
+            message.as_object().is_some_and(|fields| {
+                fields.iter().any(|(key, value)| {
+                    value.is_string() && (key.eq_ignore_ascii_case("jsonrpc") || key.eq_ignore_ascii_case("method"))
+                })
+            })
+        };
+        match self.0.as_array() {
+            Some(batch) => batch
+                .iter()
+                .any(|message| names_call(message) && !is_json_rpc_response(message)),
+            None => names_call(&self.0),
+        }
     }
 
     /// Whether the body is one JSON-RPC response and nothing else: exactly the
@@ -191,13 +262,7 @@ impl ParsedLlmRequest {
     /// Such a message answers a server's request. With no other key it can
     /// neither call a tool nor ask a model for anything.
     pub(super) fn is_json_rpc_response(&self) -> bool {
-        let Some(message) = self.0.as_object() else {
-            return false;
-        };
-        message.len() == 3
-            && message.get("jsonrpc").and_then(serde_json::Value::as_str) == Some("2.0")
-            && message.get("id").is_some_and(|id| id.is_string() || id.is_number())
-            && (message.contains_key("result") || message.contains_key("error"))
+        is_json_rpc_response(&self.0)
     }
 
     /// Whether the body requests a streamed response.
@@ -2053,6 +2118,16 @@ mod tests {
         ] {
             assert!(request(body).parts().is_none(), "body {body} must leave parts absent");
         }
+    }
+
+    #[test]
+    fn a_marked_utf_16_body_still_names_its_call() {
+        let units = || "\u{feff}[{\"method\":\"tools/call\"}]".encode_utf16();
+        let little: Vec<u8> = units().flat_map(u16::to_le_bytes).collect();
+        let big: Vec<u8> = units().flat_map(u16::to_be_bytes).collect();
+
+        assert!(may_name_json_rpc_call(&little));
+        assert!(may_name_json_rpc_call(&big));
     }
 
     // -----------------------------------------------------------------------------

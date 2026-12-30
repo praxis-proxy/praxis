@@ -6398,6 +6398,88 @@ global:
     (dir, cfg_path.to_str().expect("utf8 path").to_owned())
 }
 
+/// Answer `subject` with `header`, then return the header the client receives.
+async fn governed_header_after(
+    subject: &str,
+    header: &'static str,
+    upstream: &[u8],
+) -> Result<Option<HeaderValue>, crate::FilterError> {
+    let (_dir, path) = write_response_assertions_config();
+    let filter = build_filter(path);
+    let token = mint_jwt(&standard_claims(subject));
+    let mut req = make_request(Method::GET, "/");
+    req.headers
+        .insert("Authorization", HeaderValue::from_str(&format!("Bearer {token}"))?);
+    let mut ctx = make_filter_context(&req);
+    let admitted = filter.on_request(&mut ctx).await?;
+    assert!(matches!(admitted, FilterAction::Continue), "{admitted:?}");
+    let mut response = crate::test_utils::make_response();
+    response.headers.append(header, HeaderValue::from_bytes(upstream)?);
+    ctx.response_header = Some(&mut response);
+    let answered = filter.on_response(&mut ctx).await?;
+    assert!(matches!(answered, FilterAction::Continue), "{answered:?}");
+    let modified = ctx.response_headers_modified;
+    ctx.response_header = None;
+    assert!(modified, "an edited response must be marked as modified");
+    Ok(response.headers.remove(header))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stripped_response_header_goes_whatever_its_value() -> Result<(), crate::FilterError> {
+    for value in [&b"gunicorn"[..], b"Jos\xc3\xa9", b"\xff"] {
+        let left = governed_header_after("alice", "server", value).await?;
+
+        assert_eq!(left, None, "`strip: server` must remove {value:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_header_another_route_strips_keeps_its_bytes() -> Result<(), crate::FilterError> {
+    let (_dir, path, _calls) = super::rate_limit_tests::recorded_policy(
+        "test/strip-on-one-route",
+        "global:
+  authorization: { pre_invocation: [allow] }
+routes:
+  - http: { path_prefix: /private }
+    assertions: { response: { strip: [content-disposition] } }
+  - http: { path_prefix: /open }
+",
+    );
+    let filter = build_filter(path);
+    for value in [&b"a.pdf"[..], b"Jos\xc3\xa9.pdf", b"\xff.pdf"] {
+        for (target, kept) in [("/private", false), ("/open", true)] {
+            let req = make_request(Method::GET, target);
+            let mut ctx = make_filter_context(&req);
+            let admitted = filter.on_request(&mut ctx).await?;
+            assert!(matches!(admitted, FilterAction::Continue), "{admitted:?}");
+            let mut response = crate::test_utils::make_response();
+            response
+                .headers
+                .insert("content-disposition", HeaderValue::from_bytes(value)?);
+            ctx.response_header = Some(&mut response);
+
+            let _answered = filter.on_response(&mut ctx).await?;
+
+            ctx.response_header = None;
+            let left = response.headers.get("content-disposition").map(HeaderValue::as_bytes);
+            assert_eq!(left, kept.then_some(value), "{target}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_asserted_value_that_cannot_be_sent_leaves_no_upstream_value() -> Result<(), crate::FilterError> {
+    let left = governed_header_after("ali\u{1}ce", "x-decided-for", b"root").await?;
+
+    assert_eq!(
+        left, None,
+        "the upstream must not choose who the answer was decided for"
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_response_that_echoes_the_callers_token_loses_it() {
     let (_dir, path) = write_single_plugin_config();
@@ -7904,6 +7986,20 @@ routes:
     (dir, cfg_path.to_str().expect("utf8 path").to_owned())
 }
 
+/// Write a policy that taints the session on a response and denies a tainted request.
+fn write_llm_response_taint_config(session_store: &str) -> Result<(TempDir, String), std::io::Error> {
+    let (dir, path) = write_llm_response_context_config(false);
+    let yaml = std::fs::read_to_string(&path)?
+        .replace("require(completion.tokens.total > 100)", "taint(answered, session)")
+        .replace(
+            "        - \"require(authenticated)\"\n",
+            "        - \"require(authenticated)\"\n        - \"security.labels contains 'answered': deny('answered')\"\n",
+        )
+        .replace("global:\n", &format!("global:\n{session_store}"));
+    std::fs::write(&path, yaml)?;
+    Ok((dir, path))
+}
+
 /// Write a policy that observes trusted metadata without also checking content.
 fn write_llm_metadata_only_config(deny: bool) -> (TempDir, String) {
     let (dir, path) = write_llm_response_context_config(deny);
@@ -8239,6 +8335,126 @@ async fn require_model_false_admits_a_request_with_no_model() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_json_rpc_batch_is_refused_like_the_calls_in_it() -> Result<(), crate::FilterError> {
+    let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}}"#;
+    let (_dir, path) = write_llm_and_tool_config();
+    let filter = build_filter_with_llm(
+        path,
+        super::config::LlmOptions {
+            require_model: false,
+            ..Default::default()
+        },
+    );
+    for body in [
+        call.to_owned(),
+        format!("[{call}]"),
+        format!(" [{call},{call}]"),
+        format!(r#"[{{}},"text",{call}]"#),
+        call.replace("jsonrpc", "JSONRPC").replace("method", "Method"),
+    ] {
+        let action = dispatch_inference_as(&filter, "alice", &body).await;
+
+        assert!(
+            matches!(&action, FilterAction::Reject(rejection) if rejection.status == 500),
+            "no classifier read {body}, so no tool rule ran; got {action:?}",
+        );
+    }
+    let action = dispatch_inference_as(&filter, "alice", r#"[{"text":"not JSON-RPC"}]"#).await;
+    assert!(
+        matches!(action, FilterAction::BodyDone),
+        "`require_model: false` admits other bodies; got {action:?}",
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[expect(clippy::too_many_lines, reason = "each body is one way to be unreadable")]
+async fn a_call_policy_cannot_parse_is_not_admitted_as_a_plain_body() -> Result<(), crate::FilterError> {
+    let call = |arguments: &str| {
+        format!(r#"{{"jsonrpc":"2.0","method":"tools/call","params":{{"name":"echo","arguments":{arguments}}}}}"#)
+    };
+    let deep = call(&format!("{}{}", "[".repeat(200), "]".repeat(200)));
+    let plain = call("{}");
+    let escaped = deep
+        .replace("jsonrpc", r"\u006asonrpc")
+        .replace("method", r"\u006dethod");
+    let (_dir, path) = write_llm_and_tool_config();
+    let filter = build_filter_with_llm(
+        path,
+        super::config::LlmOptions {
+            require_model: false,
+            ..Default::default()
+        },
+    );
+    for body in [
+        deep.clone(),
+        format!("[1,{deep}]"),
+        escaped,
+        format!("\u{feff}[{plain}]"),
+        format!("{plain}\n{plain}"),
+        deep.replace("jsonrpc", "JSONRPC").replace("method", "Method"),
+        plain.chars().flat_map(|letter| [letter, '\0']).collect(),
+        plain.chars().flat_map(|letter| ['\0', letter]).collect(),
+    ] {
+        let action = dispatch_inference_as(&filter, "alice", &body).await;
+
+        assert!(
+            matches!(&action, FilterAction::Reject(rejection) if rejection.status == 500),
+            "an upstream may still read the call in {body:?}; got {action:?}",
+        );
+    }
+    for body in [
+        "{\"text\":\"payment method failed\"}\n{\"text\":\"\\u0040\"}",
+        r"{\rtf1 The method}",
+        r#"[{"jsonrpc":"2.0","id":1,"result":{}},{"jsonrpc":"2.0","id":2,"error":{}}]"#,
+        "method=post&jsonrpc=no",
+        "\0\0\0\u{18}ftypmp42 method",
+        "{\"text\":\"cut off",
+        "{\"a\":1}\n{\"b\":2}",
+    ] {
+        let action = dispatch_inference_as(&filter, "alice", body).await;
+
+        assert!(
+            matches!(action, FilterAction::BodyDone),
+            "{body} is no call; got {action:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_classified_as_one_call_is_refused() -> Result<(), crate::FilterError> {
+    let allowed = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}}"#;
+    let hidden = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"delete","arguments":{}}}"#;
+    let (_dir, path) = write_llm_and_tool_config();
+    let filter = build_filter(path);
+    let deep = hidden.replace("{}", &format!("{}{}", "[".repeat(200), "]".repeat(200)));
+    for (body, refused) in [
+        (allowed.to_owned(), false),
+        (format!("[{allowed},{hidden}]"), true),
+        (format!("[{allowed},{deep}]"), true),
+        (format!("\u{feff}[{allowed},{hidden}]"), true),
+        (format!("{allowed}\n{hidden}"), true),
+    ] {
+        let req = request_for_alice();
+        let mut ctx = make_filter_context(&req);
+        ctx.filter_metadata.insert("mcp.method", "tools/call")?;
+        ctx.filter_metadata.insert("mcp.name", "echo")?;
+
+        let action = filter
+            .on_request_body(&mut ctx, &mut Some(bytes::Bytes::from(body.clone())), true)
+            .await?;
+
+        assert_eq!(
+            matches!(&action, FilterAction::Reject(rejection) if rejection.status == 400),
+            refused,
+            "policy judged only the call the classifier named in {body}; got {action:?}",
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[expect(
     clippy::too_many_lines,
     reason = "linear scenario; seeded metadata writes span several lines"
@@ -8567,6 +8783,28 @@ async fn admit_inference(filter: &PolicyFilter, ctx: &mut crate::HttpFilterConte
             .await
             .expect("request phase ran"),
     );
+}
+
+/// Run both response phases; `None` is a response that ends at its headers.
+async fn finish_inference_response<'a>(
+    filter: &PolicyFilter,
+    ctx: &mut crate::HttpFilterContext<'a>,
+    response: &'a mut crate::Response,
+    body: Option<&'static str>,
+) -> Result<(), crate::FilterError> {
+    if body.is_none() {
+        response.status = http::StatusCode::NO_CONTENT;
+    }
+    ctx.response_header = Some(response);
+    let head = filter.on_response(ctx).await?;
+    assert!(matches!(head, FilterAction::Continue), "{head:?}");
+    ctx.response_header = None;
+    if let Some(body) = body {
+        let mut body = Some(bytes::Bytes::from_static(body.as_bytes()));
+        let action = filter.on_response_body(ctx, &mut body, true).await?;
+        assert!(matches!(action, FilterAction::Continue), "{action:?}");
+    }
+    Ok(())
 }
 
 /// Return a chat request containing redactable text.
@@ -9874,6 +10112,37 @@ async fn accept_encoding_survives_a_request_only_inference_policy() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_label_saved_on_a_response_reaches_the_next_request() -> Result<(), crate::FilterError> {
+    for session_store in ["", "  session_store: { kind: memory }\n"] {
+        for body in [Some(WITHIN_BUDGET_RESPONSE), Some("[1]"), Some(NON_JSON_RESPONSE), None] {
+            let (_dir, path) = write_llm_response_taint_config(session_store)?;
+            let filter = build_read_write_filter(path);
+            let req = request_for_alice();
+            let mut response = crate::test_utils::make_response();
+            let mut ctx = make_filter_context(&req);
+            let mut request = Some(bytes::Bytes::from_static(INFERENCE_REQUEST));
+            let action = filter.on_request_body(&mut ctx, &mut request, true).await?;
+            assert!(
+                matches!(action, FilterAction::BodyDone),
+                "store {session_store:?}: {action:?}"
+            );
+            ctx.extensions.insert(PolicyResponseContext::new(HashMap::new()));
+            finish_inference_response(&filter, &mut ctx, &mut response, body).await?;
+
+            let next = request_for_alice();
+            let mut ctx = make_filter_context(&next);
+            let mut request = Some(bytes::Bytes::from_static(INFERENCE_REQUEST));
+            let action = filter.on_request_body(&mut ctx, &mut request, true).await?;
+            assert!(
+                matches!(action, FilterAction::Reject(_)),
+                "store {session_store:?}, response {body:?}: {action:?}",
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[expect(
     clippy::too_many_lines,
     reason = "the regression covers both SSE delivery phases and the published PPE output"
@@ -10875,6 +11144,106 @@ async fn a_compressed_inference_body_is_refused() {
             "an identity coding is read as is; got {action:?}",
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[expect(clippy::too_many_lines, reason = "each header is one way to name a charset")]
+async fn a_body_in_another_charset_is_refused() -> Result<(), crate::FilterError> {
+    let (_dir, models) = write_llm_route_config();
+    let (_tools_dir, tools) = write_tool_route_config();
+    let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}}"#;
+    let inference = r#"{"model":"allowed-model","messages":[]}"#;
+    for (content_type, refused) in [
+        ("application/json", false),
+        ("application/json; charset=utf-8", false),
+        ("application/json; Charset = \"UTF-8\"", false),
+        ("application/json;charset=utf8; v=1", false),
+        ("application/json; charset=utf-7", true),
+        ("application/json; charset=\"utf-16\"", true),
+        ("application/json; CHARSET=iso-8859-1", true),
+        ("application/json; charset=utf-8; charset=utf-7", true),
+        ("application/json; v=\"a;\"; charset=utf-7", true),
+        ("application/json; charset*=utf-7''x", true),
+        ("application/json; charset=utf-80", true),
+        ("application/json; charset=utf-8''utf-7", true),
+        ("application/json; charset=utf-8 ''utf-7", true),
+        ("application/json; charset=\"utf-8;\"''utf-7", true),
+        ("application/json; charset(x)=utf-7", true),
+        ("application/json; charset (;) =utf-7", true),
+        ("application/json; charset(charset=utf-8 )=utf-7", true),
+        ("application/json; charset\u{a0}=utf-7", true),
+        ("application/json; charset", false),
+        ("multipart/form-data; boundary=charset-1", false),
+    ] {
+        let header: Vec<u8> = content_type.chars().map(u8::try_from).collect::<Result<_, _>>()?;
+        for (path, body, method) in [(&tools, call, Some("tools/call")), (&models, inference, None)] {
+            let filter = build_filter(path.clone());
+            let mut req = request_for_alice();
+            req.headers.insert("content-type", HeaderValue::from_bytes(&header)?);
+            let mut ctx = make_filter_context(&req);
+            if let Some(method) = method {
+                ctx.filter_metadata.insert("mcp.method", method)?;
+                ctx.filter_metadata.insert("mcp.name", "echo")?;
+            }
+
+            let action = filter
+                .on_request_body(&mut ctx, &mut Some(bytes::Bytes::from(body)), true)
+                .await?;
+
+            let charset = matches!(
+                &action,
+                FilterAction::Reject(rejection)
+                    if rejection.status == 415
+                        && has_header(rejection, "x-policy-violation", "policy.unsupported_charset")
+            );
+            assert_eq!(charset, refused, "{content_type}: {body}: {action:?}");
+            assert_eq!(
+                matches!(action, FilterAction::BodyDone),
+                !refused,
+                "{content_type}: {body}: {action:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_content_type_line_cannot_hide_a_charset() -> Result<(), crate::FilterError> {
+    let (_dir, path) = write_llm_route_config();
+    let filter = build_filter(path);
+    let mut req = request_for_alice();
+    for content_type in ["application/json", "application/json; charset=utf-7"] {
+        req.headers
+            .append("content-type", HeaderValue::from_static(content_type));
+    }
+    let mut ctx = make_filter_context(&req);
+    let mut body = Some(bytes::Bytes::from_static(br#"{"model":"allowed-model","messages":[]}"#));
+
+    let action = filter.on_request_body(&mut ctx, &mut body, true).await?;
+
+    assert!(
+        matches!(&action, FilterAction::Reject(rejection) if rejection.status == 415),
+        "{action:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bodyless_request_may_name_any_charset() -> Result<(), crate::FilterError> {
+    let (_dir, path) = write_llm_route_config();
+    let filter = build_filter(path);
+    let mut req = request_for_alice();
+    req.method = Method::GET;
+    req.headers.insert(
+        "content-type",
+        HeaderValue::from_static("text/plain; charset=iso-8859-1"),
+    );
+    let mut ctx = make_filter_context(&req);
+
+    let action = filter.on_request_body(&mut ctx, &mut None, true).await?;
+
+    assert!(matches!(action, FilterAction::BodyDone), "{action:?}");
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]

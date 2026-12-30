@@ -23,6 +23,7 @@ use ppe::{
             HOOK_RATELIMIT_LLM_INPUT, HOOK_RATELIMIT_LLM_OUTPUT, HOOK_RATELIMIT_POST_IDENTITY,
             HOOK_RATELIMIT_PRE_IDENTITY,
         },
+        revocation::{HOOK_REVOCATION_CHECK, REVOKED_CODE, REVOKED_REASON, RevocationCheck, RevocationHook},
     },
     prelude::{
         AnyHookHandler, Extensions, HookHandler, Plugin, PluginConfig, PluginContext, PluginError, PluginFactory,
@@ -831,6 +832,32 @@ impl HookHandler<CmfHook> for Recorder {
     }
 }
 
+impl HookHandler<RevocationHook> for Recorder {
+    async fn handle(
+        &self,
+        payload: &RevocationCheck,
+        extensions: &Extensions,
+        _ctx: &mut PluginContext,
+    ) -> PluginResult<RevocationCheck> {
+        let check_point = format!("{:?}", payload.check_point());
+        let entity = extensions.meta.as_ref().and_then(|meta| meta.entity_type.as_deref());
+        let at = format!("{} {check_point}", entity.unwrap_or_default());
+        self.record(extensions, Some(check_point));
+        let config = self.cfg.config.as_ref();
+        let revoked_at = config
+            .and_then(|config| config.get("revoked_at"))
+            .and_then(serde_json::Value::as_str);
+        if revoked_at == Some(at.as_str()) {
+            return PluginResult::deny(PluginViolation::new(REVOKED_CODE, REVOKED_REASON));
+        }
+        let vouched = payload
+            .slots()
+            .iter()
+            .fold(payload.clone(), |answer, slot| answer.vouch(*slot));
+        PluginResult::modify_payload(vouched)
+    }
+}
+
 /// The report half of a token limiter. It records each report as `<name>.report`
 /// with what it carried (`tokens=<total|none> status=<code|none>`), and denies
 /// the report when its config sets `deny_report`. A `hold_ms` in its config makes
@@ -931,6 +958,8 @@ impl PluginFactory for RecorderFactory {
         let identity: Arc<dyn AnyHookHandler> =
             Arc::new(TypedHandlerAdapter::<IdentityHook, _>::new(Arc::clone(&plugin)));
         let http: Arc<dyn AnyHookHandler> = Arc::new(TypedHandlerAdapter::<HttpHook, _>::new(Arc::clone(&plugin)));
+        let revocation: Arc<dyn AnyHookHandler> =
+            Arc::new(TypedHandlerAdapter::<RevocationHook, _>::new(Arc::clone(&plugin)));
         let cmf: Arc<dyn AnyHookHandler> = Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(Arc::clone(&plugin)));
         let report: Arc<dyn AnyHookHandler> = Arc::new(TypedHandlerAdapter::<CmfHook, _>::new(Arc::new(
             ReportRecorder(Arc::clone(&plugin)),
@@ -943,6 +972,7 @@ impl PluginFactory for RecorderFactory {
             (HOOK_RATELIMIT_LLM_INPUT, Arc::clone(&cmf)),
             (HOOK_CMF_LLM_OUTPUT, cmf),
             (HOOK_RATELIMIT_LLM_OUTPUT, report),
+            (HOOK_REVOCATION_CHECK, revocation),
         ]
         .into_iter()
         .filter(|(hook, _)| config.hooks.iter().any(|declared| declared == hook))

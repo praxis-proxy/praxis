@@ -49,7 +49,7 @@ use praxis_core::{connectivity::CidrRange, subrequest::SubRequestConnector};
 use super::{
     assertions::{
         GovernedNames, apply_request_assertions, apply_response_assertions, remove_governed_request_headers,
-        snapshot_response_headers, unreachable_response_levels,
+        unreachable_response_levels,
     },
     common_message_format::{entity_for_protocol_method, entity_for_protocol_method_post, mcp_entity_extension},
     config::{BodyAccessMode, PolicyFilterConfig},
@@ -69,14 +69,15 @@ use super::{
         ParsedEnvelope, build_content_for_method, build_response_content_for_method, reserialize_json_rpc_body,
         reserialize_json_rpc_response_body, uninspectable_reason,
     },
-    llm::{ParsedLlmRequest, ParsedLlmResponse, request_message, response_message},
-    request_facts::{RequestFacts, RequestView},
+    llm::{ParsedLlmRequest, ParsedLlmResponse, may_name_json_rpc_call, request_message, response_message},
+    request_facts::{RequestFacts, RequestView, snapshot_headers},
     request_headers,
     request_state::{InferenceResponseKind, MetadataResponseDispatch, RequestState, state, state_mut},
     response_rules::{StreamResponsePolicy, metadata_only_policy, stream_response_policy},
     routed_credential::{self, CredentialContract, Refusal, ReplyFormat},
     secret_providers::secret_provider_registry,
     secret_refresh::SecretRefresher,
+    session_store::SessionStores,
     transport::PolicyHttpTransport,
 };
 #[cfg(feature = "candidate-constraints")]
@@ -380,7 +381,9 @@ pub(super) enum ResponseCustomState {
 /// `revocation:` lists `revocation.check` plugins, such as
 /// `oauth/introspection`, that confirm each resolved identity's token is
 /// still active. The engine runs them while evaluating the route, and a
-/// checker that cannot answer denies the request.
+/// checker that cannot answer denies the request. A policy that also has a
+/// `cmf.llm_output` rule that needs no response body builds each checker twice,
+/// since such rules run in an engine of their own.
 /// `engine_settings.require_revocation: true` fails the load when a route
 /// that authenticates callers has no checker.
 ///
@@ -800,7 +803,9 @@ pub(super) enum ResponseCustomState {
 /// This covers bodies with no `model` and unclaimed JSON-RPC envelopes too.
 /// The response names neither the key nor any value. A body that is not
 /// valid JSON is not refused for being malformed: it carries no usable
-/// `model`, so it is handled like any other body without one.
+/// `model`, so it is handled like any other body without one. Beside entity
+/// routes, one that starts as a JSON object or array and holds the quoted name
+/// `jsonrpc` or `method` is handled as an unclassified JSON-RPC call.
 ///
 /// On a policy with entity routes, a request whose classifier set
 /// `mcp.method` metadata gets the same check before the body phase resolves
@@ -814,6 +819,15 @@ pub(super) enum ResponseCustomState {
 /// case-folding or first-wins upstream could otherwise read a method, tool
 /// name or argument that policy never judged. A policy without entity routes
 /// does not read MCP bodies and does not run this check.
+///
+/// Policy judges one JSON-RPC call per request, so a batch (a JSON array) never
+/// runs a tool, prompt or resource rule. On a policy with entity routes, a
+/// batch whose classifier set `mcp.method` receives HTTP 400 with violation
+/// code `mcp.batch_unsupported`. An unclassified one is refused for missing
+/// classification, as a single call is, unless `require_protocol_metadata` is
+/// `false`. A nonempty classified body that policy cannot parse, such as one
+/// nested more than 127 levels deep, receives HTTP 400 with violation code
+/// `mcp.unreadable_body`.
 ///
 /// A lone differently cased field such as `Tools` is not a duplicate.
 /// `llm.request` keeps the wire spelling, so a rule checking only `tools`
@@ -831,7 +845,9 @@ pub(super) enum ResponseCustomState {
 /// receives HTTP 415 with violation code `policy.unsupported_content_encoding`
 /// and `Accept-Encoding: identity`, even with `llm.require_model: false` or
 /// `require_protocol_metadata: false`. Clients on these routes send
-/// uncompressed bodies.
+/// uncompressed bodies. A nonempty body whose `Content-Type` names a `charset`
+/// other than UTF-8 receives HTTP 415 with violation code
+/// `policy.unsupported_charset` in the same cases.
 ///
 /// Rules see every request header line the upstream receives. A value is
 /// read as UTF-8, and bytes that are not UTF-8 (`obs-text`) are replaced by
@@ -870,7 +886,8 @@ pub(super) enum ResponseCustomState {
 /// applies under `read_only` and when the request omits `stream`.
 /// Responses that end at the headers are exempt. For APL policies, the
 /// restriction covers the entire matched model route, even when a
-/// request condition would skip the completion check.
+/// request condition would skip the completion check. A model no route names
+/// is held to `global` and `global.defaults.llm` in the same way.
 ///
 /// Under `read_write`, a model with such a check also withholds any other
 /// nonempty successful body that is not a JSON object, such as multi-line
@@ -1247,9 +1264,9 @@ impl PolicyFilter {
         })?;
 
         let replay = DpopReplay::from_config(cfg.dpop_replay_store, &yaml)?;
-        let session_store: Arc<dyn ppe::SessionStore> = Arc::new(ppe::MemorySessionStore::new());
+        let session_stores = SessionStores::new();
         let mgr = Arc::new(PolicyEngine::default());
-        Self::install_plugins(&mgr, Arc::clone(&session_store));
+        Self::install_plugins(&mgr, &session_stores);
         replay.install(&mgr);
 
         // The lazy connection pool must not bind to the temporary init runtime.
@@ -1379,7 +1396,7 @@ impl PolicyFilter {
 
         let dispatch_timeout = response_dispatch_timeout(policy_config.engine_settings.plugin_timeout);
         let stream_response_policy = if llm_post {
-            stream_response_policy(&yaml, &policy_config, &mgr)?
+            stream_response_policy(&policy_config, &mgr)
         } else {
             StreamResponsePolicy::default()
         };
@@ -1392,7 +1409,7 @@ impl PolicyFilter {
                         Arc::clone(&transport),
                         (!validation_only)
                             .then(|| (init_key(&cfg.config_path, &yaml, "response"), cfg.init_timeout_secs)),
-                        Arc::clone(&session_store),
+                        &session_stores,
                         &host,
                         &replay,
                     )
@@ -1552,12 +1569,12 @@ impl PolicyFilter {
         source: &str,
         transport: Arc<PolicyHttpTransport>,
         init: Option<(u64, u64)>,
-        session_store: Arc<dyn ppe::SessionStore>,
+        session_stores: &SessionStores,
         host: &super::HostRegistrations,
         replay: &DpopReplay,
     ) -> Result<Arc<PolicyEngine>, FilterError> {
         let manager = Arc::new(PolicyEngine::default());
-        Self::install_plugins(&manager, session_store);
+        Self::install_plugins(&manager, session_stores);
         replay.install(&manager);
         if !manager.set_secret_providers(secret_provider_registry(&transport, &host.secret_providers)?) {
             tracing::warn!(
@@ -1952,7 +1969,7 @@ impl PolicyFilter {
     ///
     /// [`RequestFacts`]: RequestFacts
     pub(super) fn snapshot_headers(ctx: &HttpFilterContext<'_>) -> std::collections::HashMap<String, String> {
-        super::request_facts::snapshot_headers(&ctx.request.headers)
+        snapshot_headers(&ctx.request.headers)
     }
 
     /// Capture this pipeline instance's [`RequestFacts`] at its first callback.
@@ -2430,7 +2447,7 @@ impl PolicyFilter {
         clippy::too_many_lines,
         reason = "the feature-gated factory list mirrors Cargo's independently selectable Policy builtins"
     )]
-    fn install_plugins(mgr: &Arc<PolicyEngine>, session_store: Arc<dyn ppe::SessionStore>) {
+    fn install_plugins(mgr: &Arc<PolicyEngine>, session_stores: &SessionStores) {
         #[cfg(any(
             feature = "policy-builtins",
             feature = "policy-api-key",
@@ -2448,17 +2465,11 @@ impl PolicyFilter {
         ))]
         {
             ppe::register_builtin_plugins(mgr);
-            ppe::register_apl(
-                mgr,
-                ppe::AplOptions {
-                    dispatch_cache: Arc::new(ppe::DispatchCache::new()),
-                    session_store,
-                    pdps: Vec::new(),
-                    pdp_factories: ppe::builtin_pdp_factories(),
-                    session_store_factories: ppe::builtin_session_store_factories(),
-                    base_capabilities: None,
-                },
-            );
+            let mut options = ppe::AplOptions::in_process();
+            options.pdp_factories = ppe::builtin_pdp_factories();
+            options.session_store_factories = ppe::builtin_session_store_factories();
+            session_stores.install(&mut options);
+            let _visitor = ppe::register_apl(mgr, options);
         }
         #[cfg(not(any(
             feature = "policy-builtins",
@@ -2477,7 +2488,7 @@ impl PolicyFilter {
         )))]
         {
             let mut options = ppe::AplOptions::in_process();
-            options.session_store = session_store;
+            session_stores.install(&mut options);
             let _visitor = ppe::register_apl(mgr, options);
         }
     }
@@ -3856,7 +3867,7 @@ impl PolicyFilter {
         let Some(response) = ctx.response_header.as_ref() else {
             return;
         };
-        let headers = snapshot_response_headers(&response.headers);
+        let headers = snapshot_headers(&response.headers);
         let status = response.status.as_u16();
         let state = state_mut(ctx);
         state.response_headers = headers;
@@ -3876,7 +3887,7 @@ impl PolicyFilter {
         };
         let extensions = Self::response_extensions(
             ctx,
-            snapshot_response_headers(&response.headers),
+            snapshot_headers(&response.headers),
             response.status.as_u16(),
             &self.cfg,
             &self.trusted_proxies,
@@ -4216,6 +4227,40 @@ fn encoded_body_rejection() -> Rejection {
         ))
 }
 
+/// Whether every `charset` that the Content-Type fields of `headers` declare is
+/// UTF-8. No charset at all counts as UTF-8.
+///
+/// Finds the word anywhere in the value, since upstreams differ in how they
+/// split parameters. Some also skip a comment or an odd space before the `=`,
+/// so a `charset` with any `=` after it must have the plain form, and nothing
+/// may follow its value but the next parameter.
+fn charsets_are_utf8(headers: &http::HeaderMap) -> bool {
+    headers.get_all(http::header::CONTENT_TYPE).iter().all(|value| {
+        let value = String::from_utf8_lossy(value.as_bytes()).to_ascii_lowercase();
+        value.match_indices("charset").all(|(at, word)| {
+            let after = value.split_at(at + word.len()).1.trim_start();
+            let Some(named) = after.strip_prefix('=') else {
+                return !after.contains('=');
+            };
+            let named = named.trim_start();
+            ["\"utf-8\"", "\"utf8\"", "utf-8", "utf8"]
+                .iter()
+                .find_map(|utf8| named.strip_prefix(utf8))
+                .map(str::trim_start)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with([';', ',']))
+        })
+    })
+}
+
+/// HTTP 415 rejection for an entity request body in a charset policy does not
+/// decode.
+fn charset_rejection() -> Rejection {
+    Rejection::status(415)
+        .with_header("Content-Type", "text/plain")
+        .with_header(VIOLATION_HEADER, "policy.unsupported_charset")
+        .with_body(Bytes::from_static(b"policy: the request body must be UTF-8"))
+}
+
 /// Build a missing inference model violation.
 fn missing_model_violation() -> PluginViolation {
     PluginViolation::new("llm.model_missing", "request body carries no usable top-level `model`")
@@ -4247,8 +4292,33 @@ fn duplicate_key_rejection() -> Rejection {
 /// body that repeats a JSON object key. The `id` is `null`, since the body's
 /// own `id` may be the repeated key; nothing names the key or any value.
 fn json_rpc_duplicate_key_rejection() -> Rejection {
-    let violation = PluginViolation::new("mcp.duplicate_key", "request body repeats a JSON object key")
-        .with_proto_error_code(JSON_RPC_INVALID_REQUEST);
+    json_rpc_invalid_request(PluginViolation::new(
+        "mcp.duplicate_key",
+        "request body repeats a JSON object key",
+    ))
+}
+
+/// Build an HTTP 400 JSON-RPC Invalid Request rejection for a classified MCP
+/// body that holds a batch, which policy cannot judge as one call.
+fn json_rpc_batch_rejection() -> Rejection {
+    json_rpc_invalid_request(PluginViolation::new(
+        "mcp.batch_unsupported",
+        "policy does not accept a JSON-RPC batch",
+    ))
+}
+
+/// Build an HTTP 400 JSON-RPC Invalid Request rejection for a classified MCP
+/// body that policy cannot parse.
+fn json_rpc_unreadable_rejection() -> Rejection {
+    json_rpc_invalid_request(PluginViolation::new(
+        "mcp.unreadable_body",
+        "request body is not JSON that policy can read",
+    ))
+}
+
+/// Render `violation` as an HTTP 400 JSON-RPC Invalid Request with a `null` id.
+fn json_rpc_invalid_request(violation: PluginViolation) -> Rejection {
+    let violation = violation.with_proto_error_code(JSON_RPC_INVALID_REQUEST);
     Rejection::status(400)
         .with_header(VIOLATION_HEADER, violation.code.clone())
         .with_header("Content-Type", "application/json")
@@ -4471,6 +4541,15 @@ impl HttpFilter for PolicyFilter {
 
         // A streamed body arrives in chunks, so remember whether any carried bytes.
         if body.as_ref().is_some_and(|chunk| !chunk.is_empty()) {
+            // Policy reads the body as UTF-8, so an upstream that honors another
+            // charset would act on other text than policy judged.
+            if !charsets_are_utf8(&ctx.request.headers) {
+                tracing::debug!(
+                    target: "policy.filter",
+                    "entity request body declares a charset other than UTF-8; refusing (fail-closed)",
+                );
+                return Ok(FilterAction::Reject(charset_rejection()));
+            }
             state_mut(ctx).request_body_seen = true;
         }
 
@@ -4526,7 +4605,10 @@ impl HttpFilter for PolicyFilter {
             };
 
             // A JSON-RPC envelope belongs to the classifier, not inference.
-            let carries_envelope = parsed.as_ref().is_some_and(ParsedLlmRequest::carries_json_rpc_envelope);
+            let carries_envelope = parsed.as_ref().is_some_and(|parsed| {
+                parsed.carries_json_rpc_envelope()
+                    || parsed.is_null() && body.as_deref().is_some_and(may_name_json_rpc_call)
+            });
 
             if let Some(parsed) = parsed {
                 match (carries_envelope, parsed.model().map(str::to_owned)) {
@@ -4593,6 +4675,26 @@ impl HttpFilter for PolicyFilter {
             );
             return Ok(FilterAction::Reject(json_rpc_duplicate_key_rejection()));
         };
+
+        // The upstream may read what policy cannot, such as a second call.
+        if envelope.is_null() && body.as_ref().is_some_and(|sent| !sent.is_empty()) {
+            tracing::debug!(
+                target: "policy.filter",
+                protocol_method = %method,
+                "JSON-RPC body is not JSON that policy can read; denying (fail-closed)",
+            );
+            return Ok(FilterAction::Reject(json_rpc_unreadable_rejection()));
+        }
+
+        // The metadata names one call, so policy would never judge the others.
+        if envelope.is_batch() {
+            tracing::debug!(
+                target: "policy.filter",
+                protocol_method = %method,
+                "JSON-RPC body is a batch; denying (fail-closed)",
+            );
+            return Ok(FilterAction::Reject(json_rpc_batch_rejection()));
+        }
 
         if self.credential.is_some() {
             Self::expect_reply(ctx, ReplyFormat::JsonRpc(envelope.id_value()));

@@ -306,6 +306,46 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- The `policy` filter refuses a JSON-RPC batch on a policy with `tool:`,
+  `prompt:` or `resource:` routes. Beside `llm:` routes with
+  `llm.require_model: false`, an unclassified batch was sent on without running
+  those rules. A batch classified as one call now gets HTTP 400 with
+  `mcp.batch_unsupported`, since policy judged only that call, and a classified
+  body that policy cannot parse gets HTTP 400 with `mcp.unreadable_body`.
+  Without a classifier, three more kinds of body are now handled as JSON-RPC,
+  as one object with a string `method` already was: an array with such an
+  object, one whose `jsonrpc` or `method` is in another case, and one that
+  policy cannot parse but that starts as JSON and holds either name in quotes,
+  such as request logs sent as NDJSON.
+
+- The `policy` filter refuses an event stream for a model no route names when
+  `global` or `global.defaults.llm` has an output rule that needs the complete
+  response. Only models with a route were held to it, and one with both a
+  scoped and an unscoped route could be checked against the wrong one. Under
+  `read_write` the other responses the filter cannot inspect, such as encoded
+  ones, are now withheld for these models too.
+
+- A policy with `rate_limits:` loads when it also has a `cmf.llm_output` rule
+  that needs no response body. It failed with "references unknown plugin".
+
+- A nonempty request body that declares a `charset` other than UTF-8 is refused
+  with HTTP 415 and `policy.unsupported_charset` on a policy with entity or
+  `llm:` routes, since policy reads bodies as UTF-8. A client that declares
+  another one, such as `iso-8859-1` or `us-ascii`, must send and declare UTF-8.
+
+- A policy with `revocation:` loads when it also has a `cmf.llm_output` rule
+  that needs no response body, and its checkers run before that rule's output
+  reaches the host. It failed with "references unknown plugin".
+
+- `assertions.response` in the `policy` filter now removes a governed response
+  header whose value is not ASCII, and one whose asserted value cannot be
+  sent. The upstream's own value reached the client in both cases. Response
+  rules now see a header whose value is not ASCII, as request rules do.
+
+- Session labels that `cmf.llm_output` rules save through a host's
+  `PolicyResponseContext` now go to the policy's `global.session_store`. They
+  went to a separate in-memory store, so later requests missed them.
+
 - `trace_context` reuses an inbound `x-request-id` only when the `request_id`
   filter would accept it (at most 128 bytes of ASCII alphanumerics, `-`, `_`,
   `.` and `:`), and generates a fresh one otherwise. Without a trace context,

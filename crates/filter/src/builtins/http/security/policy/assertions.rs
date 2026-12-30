@@ -16,6 +16,7 @@ use ppe::praxis_policy_core::{
 
 use super::{
     filter::{AssertedSecretHeaders, PolicyFilter},
+    request_facts::snapshot_headers,
     request_headers,
     routed_credential::{self, CredentialContract},
 };
@@ -272,25 +273,6 @@ fn diff_request(
 // Response-side: write the downstream headers
 // -----------------------------------------------------------------------------
 
-/// Snapshot response headers into the engine's case-normalized map.
-///
-/// Duplicate field-lines of the same header are comma-joined (RFC 7230 §3.2.2)
-/// instead of collapsed to the last value, so a policy assertion sees the full
-/// header value a spec-compliant recipient would.
-pub(super) fn snapshot_response_headers(headers: &http::HeaderMap) -> HashMap<String, String> {
-    let mut map: HashMap<String, String> = HashMap::new();
-    for (name, value) in headers {
-        let Ok(text) = value.to_str() else { continue };
-        map.entry(name.as_str().to_ascii_lowercase())
-            .and_modify(|acc| {
-                acc.push_str(", ");
-                acc.push_str(text);
-            })
-            .or_insert_with(|| text.to_owned());
-    }
-    map
-}
-
 /// Apply rendered response assertions and return the numbers set and removed.
 ///
 /// Response headers are edited directly, so no pending mutation queues need to
@@ -303,7 +285,7 @@ pub(super) fn apply_response_assertions(
     let Some(asserted) = extensions.and_then(|ext| ext.http.as_ref()) else {
         return (0, 0);
     };
-    let upstream = snapshot_response_headers(headers);
+    let upstream = snapshot_headers(headers);
     let rendered: HashMap<String, String> = asserted
         .response_headers
         .iter()
@@ -344,6 +326,11 @@ fn remove_response_header(headers: &mut http::HeaderMap, lowercase: &str) -> boo
 }
 
 /// Apply assertions to governed response header names.
+///
+/// The names cover every route, so a value the matched route left alone comes
+/// back as it was snapshotted, and the header keeps its own bytes. A value that
+/// cannot be sent is treated as not rendered, so the upstream's header never
+/// takes its place.
 fn govern_response(
     headers: &mut http::HeaderMap,
     governed: &GovernedNames,
@@ -353,14 +340,16 @@ fn govern_response(
     if governed.is_empty() {
         return (0, 0);
     }
-    let in_play: Vec<String> = upstream.keys().cloned().chain(rendered.keys().cloned()).collect();
+    let in_play = upstream.keys().chain(rendered.keys());
     let mut set = 0;
     let mut removed = 0;
-    for lowercase in governed.candidates(in_play.iter().map(String::as_str)) {
-        if let Some(value) = rendered.get(&lowercase) {
-            if set_response_header(headers, &lowercase, value) {
-                set += 1;
-            }
+    for lowercase in governed.candidates(in_play.map(String::as_str)) {
+        let value = rendered.get(&lowercase);
+        if value.is_some() && value == upstream.get(&lowercase) {
+            continue;
+        }
+        if value.is_some_and(|value| set_response_header(headers, &lowercase, value)) {
+            set += 1;
         } else if upstream.contains_key(&lowercase) && remove_response_header(headers, &lowercase) {
             removed += 1;
         }
@@ -453,29 +442,4 @@ fn route_selector_label(route: &ppe::praxis_policy_core::config::RouteEntry) -> 
         }
     }
     "no selector".to_owned()
-}
-
-// -----------------------------------------------------------------------------
-// Tests
-// -----------------------------------------------------------------------------
-
-#[cfg(test)]
-#[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
-#[allow(clippy::unwrap_used, reason = "tests")]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn snapshot_response_headers_comma_joins_duplicate_field_lines() {
-        let mut headers = http::HeaderMap::new();
-        headers.append(http::header::HeaderName::from_static("x-flag"), "a".parse().unwrap());
-        headers.append(http::header::HeaderName::from_static("x-flag"), "b".parse().unwrap());
-
-        let snapshot = snapshot_response_headers(&headers);
-        assert_eq!(
-            snapshot.get("x-flag").map(String::as_str),
-            Some("a, b"),
-            "duplicate response field-lines must be comma-joined, not collapsed to the last value"
-        );
-    }
 }

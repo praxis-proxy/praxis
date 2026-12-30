@@ -8,8 +8,11 @@ use http::{HeaderValue, Method};
 
 use super::{
     config::{BodyAccessMode, LlmOptions, PolicyFilterConfig},
+    context::{PolicyResponseContext, PolicyResponseOutput},
     filter::PolicyFilter,
-    rate_limit_tests::{context, filter_config, recorded_policy, rejection, request},
+    rate_limit_tests::{
+        context, filter_config, plugins as plugins_that_ran, recorded_policy, rejection, report_filter, request,
+    },
     tests::{
         OVER_BUDGET_RESPONSE, ROOMY_MCP_RESPONSE, build_read_write_filter, json_response, mint_jwt, post_only_exchange,
         standard_claims, write_entity_config_with_global_authz, write_entity_config_with_routes,
@@ -337,6 +340,126 @@ async fn an_unrouted_model_response_runs_the_llm_default() {
     );
 }
 
+/// The action at the head of an event stream answering `model`.
+async fn stream_head_for(filter: &PolicyFilter, model: &str) -> Result<FilterAction, crate::FilterError> {
+    let req = request(Some("alice"));
+    let mut ctx = context(&req, 1);
+    let mut inference = Some(bytes::Bytes::from(format!(r#"{{"model":"{model}","messages":[]}}"#)));
+    let admitted = filter.on_request_body(&mut ctx, &mut inference, true).await?;
+    assert!(matches!(admitted, FilterAction::BodyDone), "{model}: {admitted:?}");
+    let mut response = crate::test_utils::make_response();
+    response
+        .headers
+        .insert("content-type", HeaderValue::from_static("text/event-stream"));
+    ctx.response_header = Some(&mut response);
+    filter.on_response(&mut ctx).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unrouted_model_stream_is_held_to_the_llm_default() -> Result<(), crate::FilterError> {
+    let listed = "routes:\n  - llm: listed\n    authorization: { pre_invocation: [allow] }\n";
+    for routes in ["", listed] {
+        let policy = format!("{LLM_DEFAULT_POST_WITHOUT_ROUTES}{routes}");
+        let (_dir, path, _calls) = recorded_policy("test/unrouted-stream-recorder", &policy);
+        for body_access in [BodyAccessMode::ReadWrite, BodyAccessMode::ReadOnly] {
+            let filter = PolicyFilter::new(
+                PolicyFilterConfig {
+                    body_access,
+                    llm: LlmOptions {
+                        require_route: false,
+                        ..LlmOptions::default()
+                    },
+                    ..filter_config(path.clone())
+                },
+                None,
+            )?;
+
+            let head = stream_head_for(&filter, "gpt-4o").await?;
+
+            assert!(
+                matches!(&head, FilterAction::Reject(rejection) if rejection.status == 403),
+                "a stream cannot be checked, so it must be refused ({body_access:?}, routes: {routes:?}); got {head:?}",
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unrouted_model_streams_when_no_rule_reads_its_answer() -> Result<(), crate::FilterError> {
+    let policy = LLM_DEFAULT_BESIDE_TOOL
+        .replace(
+            "pre_invocation:\n          - \"deny",
+            "post_invocation:\n          - \"deny",
+        )
+        .replace(
+            "deny('models are closed', 'models_closed')",
+            "require(http.status == 200)",
+        );
+    let (_dir, path, _calls) = recorded_policy("test/unrouted-open-stream-recorder", &policy);
+
+    let head = stream_head_for(&unlisted_model_filter(path), "gpt-4o").await?;
+
+    assert!(matches!(head, FilterAction::Continue), "{head:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[expect(clippy::too_many_lines, reason = "one policy per level a limit can sit at")]
+async fn a_rate_limit_at_any_level_loads_beside_a_rule_without_a_body() -> Result<(), crate::FilterError> {
+    let limits = "rate_limits: [llm-limit]";
+    let rule = "authorization: { post_invocation: [\"require(http.status == 200)\"] }";
+    let levels = [
+        ("global", format!("  {limits}\n  defaults: {{ llm: {{ {rule} }} }}\n")),
+        ("default", format!("  defaults: {{ llm: {{ {limits}, {rule} }} }}\n")),
+        (
+            "group",
+            format!("groups:\n  g: {{ {limits}, {rule} }}\nroutes:\n  - {{ llm: gpt-4o, groups: g }}\n"),
+        ),
+        ("route", format!("routes:\n  - {{ llm: gpt-4o, {limits}, {rule} }}\n")),
+    ];
+    let (plugins, _) = LLM_DEFAULT_POST_WITHOUT_ROUTES
+        .split_once("  rate_limits:")
+        .ok_or("the fixture declares a limit")?;
+    // This limiter could also run without a body, but no step runs it there.
+    let capable = plugins
+        .replace("[ratelimit.llm_input]", "[ratelimit.llm_input, cmf.llm_output]")
+        .replace("[read_subject]", "[read_subject, metadata_only_response]");
+    let policies = levels
+        .iter()
+        .flat_map(|(level, policy)| [plugins, capable.as_str()].map(|plugins| (level, format!("{plugins}{policy}"))));
+    for (level, policy) in policies {
+        let (_dir, path, calls) = recorded_policy("test/limit-without-body-recorder", &policy);
+
+        let filter = PolicyFilter::new(
+            PolicyFilterConfig {
+                body_access: BodyAccessMode::ReadWrite,
+                llm: LlmOptions {
+                    require_route: false,
+                    ..LlmOptions::default()
+                },
+                ..filter_config(path)
+            },
+            None,
+        )
+        .map_err(|error| format!("{level}: {error}"))?;
+
+        assert!(
+            filter.response_context_engine().is_some(),
+            "{level}: the rule runs without a body"
+        );
+        let head = stream_head_for(&filter, "gpt-4o").await?;
+        assert!(matches!(head, FilterAction::Continue), "{level}: {head:?}");
+        let ran = plugins_that_ran(&calls);
+        assert_eq!(
+            ran.iter().filter(|plugin| *plugin == "llm-limit").count(),
+            1,
+            "{level}: the limiter runs once"
+        );
+    }
+    Ok(())
+}
+
 /// A rule that closes every model, beside a single `tool:` route.
 const LLM_DEFAULT_BESIDE_TOOL: &str = "plugins:
   - name: who
@@ -376,4 +499,124 @@ async fn an_llm_default_governs_models_beside_only_mcp_routes() {
         body.windows(13).any(|part| part == b"models_closed"),
         "the default's own denial; got {body:?}",
     );
+}
+
+/// A policy with the caller resolver, a checker with `hooks` and `extra` keys
+/// that finds the caller revoked before a model's output is released, and `layers`.
+fn revocation_policy(hooks: &str, extra: &str, layers: &str) -> String {
+    format!(
+        "plugins:
+  - name: who
+    kind: {{kind}}
+    hooks: [identity.resolve]
+    capabilities: [read_headers]
+  - name: checker
+    kind: {{kind}}
+    hooks: [{hooks}]
+    on_error: fail
+    config: {{ revoked_at: llm BeforeRelease }}
+{extra}global:
+  authentication: [who]
+{layers}"
+    )
+}
+
+/// The output the host receives for a bodyless response to `gpt-4o`.
+async fn bodyless_output(filter: &PolicyFilter) -> Result<PolicyResponseOutput, crate::FilterError> {
+    let req = request(Some("alice"));
+    let mut ctx = context(&req, 1);
+    let mut inference = Some(bytes::Bytes::from_static(br#"{"model":"gpt-4o","messages":[]}"#));
+    let admitted = filter.on_request_body(&mut ctx, &mut inference, true).await?;
+    assert!(matches!(admitted, FilterAction::BodyDone), "{admitted:?}");
+    ctx.extensions.insert(PolicyResponseContext::default());
+    let mut response = crate::test_utils::make_response();
+    response.status = http::StatusCode::NO_CONTENT;
+    ctx.response_header = Some(&mut response);
+    let released = filter.on_response(&mut ctx).await?;
+    assert!(matches!(released, FilterAction::Continue), "{released:?}");
+    let output = ctx.extensions.get::<PolicyResponseOutput>().cloned();
+    Ok(output.ok_or("the host receives no output")?)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[expect(clippy::too_many_lines, reason = "one policy per level a check can sit at")]
+async fn a_revocation_check_at_any_level_runs_beside_a_rule_without_a_body() -> Result<(), crate::FilterError> {
+    let rule = "authorization: { post_invocation: [\"require(http.status == 204)\"] }";
+    let capable = "    capabilities: [metadata_only_response]\n";
+    let plugins = [
+        ("identity.resolve, revocation.check", ""),
+        ("revocation.check, cmf.llm_output", ""),
+        ("revocation.check, cmf.llm_output", capable),
+    ];
+    for check in [
+        "revocation: [checker]",
+        "revocation: { steps: [{ name: checker }], replace_inherited: true }",
+    ] {
+        let levels = [
+            format!("  {check}\n  defaults: {{ llm: {{ {rule} }} }}\n"),
+            format!("  defaults: {{ llm: {{ {check}, {rule} }} }}\n"),
+            format!("groups:\n  g: {{ {check}, {rule} }}\nroutes:\n  - {{ llm: gpt-4o, groups: g }}\n"),
+            format!("routes:\n  - {{ llm: gpt-4o, {check}, {rule} }}\n"),
+        ];
+        for (layers, (hooks, extra)) in levels.iter().flat_map(|level| plugins.map(|plugin| (level, plugin))) {
+            let policy = revocation_policy(hooks, extra, layers);
+            let (_dir, path, calls) = recorded_policy("test/check-without-body-recorder", &policy);
+            let config = PolicyFilterConfig {
+                body_access: BodyAccessMode::ReadWrite,
+                llm: LlmOptions {
+                    require_route: false,
+                    ..LlmOptions::default()
+                },
+                ..filter_config(path)
+            };
+            let filter = PolicyFilter::new(config, None).map_err(|error| format!("{policy}{error}"))?;
+
+            let output = bodyless_output(&filter)
+                .await
+                .map_err(|error| format!("{policy}{error}"))?;
+
+            assert_eq!(
+                output.violation().map(|violation| violation.code.as_str()),
+                Some("auth.revoked"),
+                "{policy}"
+            );
+            let released = calls
+                .lock()
+                .map_err(|error| error.to_string())?
+                .iter()
+                .filter(|(_, entity, check_point)| entity == "llm" && check_point == "BeforeRelease")
+                .count();
+            assert_eq!(released, 1, "{policy}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checker_that_reads_output_does_not_run_on_a_missing_body() -> Result<(), crate::FilterError> {
+    let layers = "routes:
+  - llm: gpt-4o
+    revocation: [checker]
+    authorization: { post_invocation: [\"require(http.status == 204)\", \"run(checker)\"] }
+";
+    let policy = revocation_policy("revocation.check, cmf.llm_output", "", layers)
+        .replace("revoked_at: llm BeforeRelease", "deny: read_output");
+    let (_dir, path, _calls) = recorded_policy("test/output-checker-recorder", &policy);
+    let filter = report_filter(path);
+
+    let output = bodyless_output(&filter)
+        .await
+        .map_err(|error| format!("{policy}{error}"))?;
+
+    assert!(output.violation().is_none(), "{:?}", output.violation());
+    Ok(())
+}
+
+#[test]
+fn a_revocation_check_alone_needs_no_second_engine() {
+    let layers = "  revocation: [checker]\nroutes:\n  - { llm: gpt-4o }\n";
+    let policy = revocation_policy("revocation.check", "", layers);
+    let (_dir, path, _calls) = recorded_policy("test/check-alone-recorder", &policy);
+
+    assert!(report_filter(path).response_context_engine().is_none());
 }
