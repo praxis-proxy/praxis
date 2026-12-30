@@ -9,6 +9,7 @@
 
 use http::HeaderMap;
 
+mod request_head;
 mod runtime_buffer;
 
 /// Counts request-mode evaluation while remaining a non-buffering body reader.

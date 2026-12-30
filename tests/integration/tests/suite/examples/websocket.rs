@@ -240,7 +240,20 @@ mod managed {
                 };
                 let deadline = Instant::now() + Duration::from_secs(30);
                 let operation = async {
+                    let mut unclassified = request.clone();
+                    unclassified.uri = "/other".parse().unwrap();
+                    let miss = context.send_http(&unclassified, 5, 1024, deadline).await?;
+                    assert_eq!(miss.dial_attempts, 0, "the route requires the head classifier's value");
+                    assert!(
+                        matches!(
+                            miss.outcome,
+                            CalloutOutcome::Response(CalloutResponse::Buffered(response)) if response.status == 404
+                        ),
+                        "the router rejects an unclassified callout with 404"
+                    );
+
                     let result = context.send_http(&request, 5, 1024, deadline).await?;
+                    assert_eq!(result.dial_attempts, 1, "the classified request matches the only route");
                     let CalloutOutcome::Response(CalloutResponse::Streaming { mut body, .. }) = result.outcome else {
                         return Err("expected streaming response".into());
                     };
@@ -287,6 +300,10 @@ mod managed {
                         }
                     };
                     assert!(headers.starts_with("POST /inference HTTP/"), "unexpected request: {headers:?}");
+                    assert!(
+                        !headers.to_ascii_lowercase().contains("x-praxis-head-class:"),
+                        "the internal routing header must stay inside the proxy"
+                    );
                     let mut request_body = [0; 5];
                     stream.read_exact(&mut request_body).await.unwrap();
                     assert_eq!(&request_body, b"hello");

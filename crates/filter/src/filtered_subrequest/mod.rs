@@ -5,7 +5,8 @@
 //!
 //! [`FilteredSubrequestExecutor`] runs a single named filter pipeline against a
 //! sub-request and returns owned continuation state: it reconstructs a nested
-//! [`HttpFilterContext`](crate::HttpFilterContext), runs the request, request-body,
+//! [`HttpFilterContext`](crate::HttpFilterContext), runs the request-head phase
+//! (callouts only, not iterative steps), then the request, request-body,
 //! response, and (for buffered responses) response-body phases, applies the same
 //! forwarding boundary as the normal upstream path, dispatches the transport in
 //! either buffered or streaming mode, and captures a
@@ -116,7 +117,7 @@ use self::{
     attempt::AttemptResult,
     context::{ScopedSubrequestContext, SubrequestRuntimeResources, build_sub_filter_context},
     sanitize::{
-        apply_request_header_mutations, body_exceeds_limit, ensure_destination_host, fold_pending_into,
+        apply_request_header_mutations, body_exceeds_limit, ensure_destination_host, fold_head_into, fold_pending_into,
         response_body_overflow_limit, sanitize_subrequest_headers, sanitize_subresponse_headers, set_authority_host,
         streaming_transport_limit, strip_reserved_headers, subrequest_uri, subresponse_from_rejection,
     },
@@ -647,12 +648,13 @@ impl FilteredSubrequestExecutor {
     ///
     /// This is the deliberately small entry point for application callout
     /// filters that bound an outbound chain via
-    /// [`ChainBindingContext::bind_chain`]. It runs the request, request-body,
-    /// response, and (for buffered responses) response-body phases; enforces the
-    /// resolved destination authority, DNS/SSRF, TLS/SNI, Host, deadline, and
-    /// transport limits; and materializes any staged [`PendingCredentials`] only
-    /// after the destination is resolved. `extensions` is the caller-staged
-    /// projection moved into the isolated child context.
+    /// [`ChainBindingContext::bind_chain`]. It runs the request-head, request,
+    /// request-body, response, and (for buffered responses) response-body
+    /// phases; enforces the resolved destination authority, DNS/SSRF, TLS/SNI,
+    /// Host, deadline, and transport limits; and materializes any staged
+    /// [`PendingCredentials`] only after the destination is resolved.
+    /// `extensions` is the caller-staged projection moved into the isolated
+    /// child context.
     ///
     /// The outbound chain decides the response shape: a filter that selects a
     /// streaming sub-request response yields [`CalloutResponse::Streaming`] with
@@ -987,6 +989,22 @@ impl FilteredSubrequestExecutor {
         }
     }
 
+    /// Run the chain's request-head hooks, returning the rejection that ends
+    /// the callout, if any.
+    async fn run_request_head(
+        &self,
+        pipeline: &FilterPipeline,
+        ctx: &mut crate::HttpFilterContext<'_>,
+    ) -> Result<Option<Rejection>, FilterError> {
+        if let FilterAction::Reject(rejection) = pipeline.execute_http_request_head(ctx).await? {
+            return Ok(Some(rejection));
+        }
+        Ok(self
+            .accounting
+            .exceeds_limit(&ctx.extensions)
+            .then(|| Rejection::status(413)))
+    }
+
     /// Execute one sub-request under the remaining overall deadline.
     #[expect(
         clippy::too_many_lines,
@@ -1050,6 +1068,8 @@ impl FilteredSubrequestExecutor {
             headers: sub_headers.clone(),
         };
         let mut routed_req = sub_req.clone();
+        // The request with the head phase's header changes, once that phase ran.
+        let mut head_req = None;
         let mut response_header = crate::Response {
             headers: HeaderMap::new(),
             status: http::StatusCode::OK,
@@ -1190,6 +1210,19 @@ impl FilteredSubrequestExecutor {
 
         let timed: Result<Result<RawResponse, FilterError>, tokio::time::error::Elapsed> =
             tokio::time::timeout_at(step_deadline.into(), async {
+            // A callout is a separate request, so its head phase runs here, before
+            // its body is judged, as on a listener. An iterative step continues
+            // a request whose head phase already ran at ingress.
+            let ran_head = !inherits_binding && pipeline.has_request_head_phase();
+            if ran_head {
+                let rejection = self.run_request_head(pipeline, &mut filter_ctx).await?;
+                if let Some(rejection) = rejection {
+                    return Ok(RawResponse::Rejected(rejection));
+                }
+                fold_head_into(&mut routed_req.headers, &mut filter_ctx);
+                filter_ctx.request = head_req.insert(routed_req.clone());
+            }
+
             let mut request_body = Some(current_request.body.clone());
             if body_exceeds_limit(
                 filter_ctx.request_body_mode,
@@ -1217,13 +1250,13 @@ impl FilteredSubrequestExecutor {
                 filter_ctx.buffered_request_body.clone_from(&request_body);
             }
 
-            // Re-point after pre-read: the pre-read phase baked its promoted
+            // Re-point after the head phase and pre-read: both baked their
             // headers into `routed_req` and cleared the pending channels.
             // Storing `&routed_req` freezes it for the context's lifetime, so it
             // must happen after every mutable access above; the request phase
-            // then routes on those headers. When pre-read did not run,
+            // then routes on those headers. When neither ran,
             // `routed_req` still equals `sub_req` and the re-point is a no-op.
-            if pre_read_body {
+            if ran_head || pre_read_body {
                 sub_headers.clone_from(&routed_req.headers);
                 filter_ctx.request = &routed_req;
             }
@@ -1676,7 +1709,13 @@ impl FilteredSubrequestExecutor {
                             credentials,
                             body_bound,
                         };
-                        if let Some((next, reservation)) = attempt::next_endpoint(&mut filter_ctx, pinned, &target) {
+                        // The cluster was staged against the original request. Reuse
+                        // that immutable snapshot for its hash key, then restore
+                        // the filtered request for all later hooks.
+                        let filtered = std::mem::replace(&mut filter_ctx.request, &sub_req);
+                        let retry = attempt::next_endpoint(&mut filter_ctx, pinned, &target);
+                        filter_ctx.request = filtered;
+                        if let Some((next, reservation)) = retry {
                             // The retried attempt's response arrived, so settle its
                             // deferred observation now; it must never follow the
                             // next attempt's stream.

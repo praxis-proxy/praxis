@@ -163,6 +163,14 @@ pub(super) fn apply_pre_read_header_mutations(headers: &mut HeaderMap, ctx: &Htt
     }
 }
 
+/// Replay head changes with the listener's precedence. An ordered log
+/// supersedes the grouped queues. Otherwise each queued add appends a value.
+pub(super) fn fold_head_into(headers: &mut HeaderMap, ctx: &mut HttpFilterContext<'_>) {
+    let mutations = ctx.take_pass_header_mutations();
+    apply_ordered_request_header_mutations(headers, &mutations);
+    clear_pending_headers(ctx);
+}
+
 /// Fold the pre-read phase's promoted headers into `headers`, then clear every
 /// pending channel so a later phase starts from an empty mutation set.
 ///
@@ -171,6 +179,11 @@ pub(super) fn apply_pre_read_header_mutations(headers: &mut HeaderMap, ctx: &Htt
 /// nothing a pre-read filter wrote is left behind to leak into a later phase.
 pub(super) fn fold_pending_into(headers: &mut HeaderMap, ctx: &mut HttpFilterContext<'_>) {
     apply_pre_read_header_mutations(headers, ctx);
+    clear_pending_headers(ctx);
+}
+
+/// Start the next phase with no previously applied header changes.
+fn clear_pending_headers(ctx: &mut HttpFilterContext<'_>) {
     ctx.extra_request_headers.clear();
     ctx.request_headers_to_remove.clear();
     ctx.request_headers_to_set.clear();
