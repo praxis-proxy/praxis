@@ -92,6 +92,9 @@ jobs:
       - name: Lint extra (typos, taplo, shellcheck, actionlint)
         run: make lint-extra
 
+      - name: Check issue triage decisions
+        run: python3 -B -m unittest discover -s tests -p test_issue_triage.py
+
       - name: Lint the FIPS build
         run: make lint-fips
 
