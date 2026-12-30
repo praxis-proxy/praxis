@@ -119,11 +119,6 @@ jobs:
           # Keep builds under target/fips from claiming the shared target/debug cache.
           cache-suffix: ${{ matrix.target == 'test-fips' && 'unit-fips-v1' || 'cargo' }}
 
-      # The test profile inherits dev. Keep file and line numbers in backtraces.
-      - name: Limit debug info to line tables
-        if: matrix.target == 'test'
-        run: echo "CARGO_PROFILE_DEV_DEBUG=line-tables-only" >> "$GITHUB_ENV"
-
       - name: Run unit tests
         env:
           TARGET: ${{ matrix.target }}
