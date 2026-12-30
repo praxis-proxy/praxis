@@ -151,10 +151,11 @@ requests drain on the old one.
 
 A file watcher (`notify` crate, 500ms debounce) monitors the config file. On
 change it validates the new config, rebuilds all pipelines, and swaps them.
-If validation fails, nothing changes. Each successful reload cancels the
-health check tasks and respawns them with a fresh registry. Pipelines are
-swapped one listener at a time, so two listeners may briefly run different
-generations.
+If validation fails, nothing changes. Each successful reload starts probes
+with a fresh health registry. Only the current registry publishes health
+metrics. Pipelines swap one listener at a time. A bound HTTP listener
+omitted from the new config keeps its pipeline and probes until it rejoins
+the config or the server stops.
 
 Changes that cannot apply live (listener topology, compression module, TLS
 toggle) are found by diffing the old and new configs and logged as

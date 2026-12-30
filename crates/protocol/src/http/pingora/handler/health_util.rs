@@ -156,7 +156,7 @@ fn apply_passive_threshold(
                 threshold,
                 "passive health: endpoint marked unhealthy"
             );
-            emit_passive_health_transition(health, cluster_name, metrics::HEALTH_RESULT_UNHEALTHY);
+            metrics::publish_upstream_health(cluster_name, health, Some(metrics::HEALTH_RESULT_UNHEALTHY));
         },
         Some(PassiveTransition::Recovered { threshold }) => {
             tracing::info!(
@@ -165,25 +165,10 @@ fn apply_passive_threshold(
                 threshold,
                 "passive health: endpoint recovered"
             );
-            emit_passive_health_transition(health, cluster_name, metrics::HEALTH_RESULT_HEALTHY);
+            metrics::publish_upstream_health(cluster_name, health, Some(metrics::HEALTH_RESULT_HEALTHY));
         },
         None => {},
     }
-}
-
-/// Refresh health gauges and increment the transition counter after a passive flip.
-fn emit_passive_health_transition(
-    health: &praxis_core::health::ClusterHealthEntry,
-    cluster_name: &Arc<str>,
-    result: &'static str,
-) {
-    let (healthy, total) = metrics::count_healthy_endpoints(health);
-    metrics::record_health_transition(
-        ::metrics::SharedString::from(Arc::clone(cluster_name)),
-        result,
-        healthy,
-        total,
-    );
 }
 
 // -----------------------------------------------------------------------------

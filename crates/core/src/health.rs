@@ -269,6 +269,15 @@ struct HealthInner {
 // ClusterHealthEntry
 // -----------------------------------------------------------------------------
 
+/// A retained registry still checks endpoints after it stops publishing metrics.
+#[derive(Debug, Eq, PartialEq)]
+enum MetricPublication {
+    /// This registry owns the cluster's metrics.
+    Current,
+    /// The next generation owns the cluster's metrics.
+    Retired,
+}
+
 /// Health state and address index for a single cluster.
 ///
 /// Wraps the per-endpoint health states with a reverse
@@ -295,6 +304,9 @@ pub struct ClusterHealthEntry {
 
     /// Address string to endpoint index.
     index: HashMap<Arc<str>, usize>,
+
+    /// Serializes metric updates with retirement during a reload.
+    publication: Mutex<MetricPublication>,
 
     /// Passive healthy threshold (None = disabled).
     passive_healthy_threshold: Option<u32>,
@@ -328,6 +340,7 @@ impl ClusterHealthEntry {
         Self {
             endpoints,
             index,
+            publication: Mutex::new(MetricPublication::Current),
             passive_healthy_threshold,
             passive_unhealthy_threshold,
         }
@@ -414,6 +427,42 @@ impl ClusterHealthEntry {
             .collect();
         rows.sort_by(|left, right| left.0.cmp(&right.0));
         rows
+    }
+
+    /// Publish endpoint counts only while this entry belongs to the current
+    /// configuration. The callback must finish promptly and must not reenter
+    /// this entry's metric methods.
+    ///
+    /// ```
+    /// use praxis_core::health::ClusterHealthEntry;
+    ///
+    /// let entry = ClusterHealthEntry::new(vec![], vec![], None, None);
+    /// let mut observed = None;
+    /// entry.publish_metrics(|healthy, total| observed = Some((healthy, total)));
+    /// assert_eq!(observed, Some((0, 0)));
+    /// entry.retire_metrics();
+    /// entry.publish_metrics(|_, _| observed = None);
+    /// assert_eq!(observed, Some((0, 0)));
+    /// ```
+    pub fn publish_metrics<Publish: FnOnce(usize, usize)>(&self, publish: Publish) {
+        let publication = self
+            .publication
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *publication == MetricPublication::Current {
+            let (healthy, total) = self.endpoint_counts();
+            publish(healthy, total);
+        }
+        drop(publication);
+    }
+
+    /// Stop publishing metrics and wait for any pending update to finish.
+    /// Health checks continue updating this entry for retained listeners.
+    pub fn retire_metrics(&self) {
+        *self
+            .publication
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = MetricPublication::Retired;
     }
 
     /// Passive healthy threshold, if configured.
@@ -741,6 +790,28 @@ mod tests {
             (2, 3),
             "should count two healthy out of three endpoints"
         );
+    }
+
+    #[test]
+    fn retiring_metrics_does_not_freeze_endpoint_health() {
+        let entry = passive_entry(Some(1), Some(1));
+        let mut counts = None;
+        entry.publish_metrics(|healthy, total| counts = Some((healthy, total)));
+        assert_eq!(counts, Some((2, 2)), "both endpoints initially healthy");
+
+        entry.retire_metrics();
+        assert_eq!(
+            entry.observe_passive(0, true),
+            Some(PassiveTransition::Unhealthy { threshold: 1 }),
+            "one failure ejects the endpoint"
+        );
+        assert_eq!(
+            entry.endpoint_counts(),
+            (1, 2),
+            "retained pipelines still observe failures"
+        );
+        entry.publish_metrics(|healthy, total| counts = Some((healthy, total)));
+        assert_eq!(counts, Some((2, 2)), "retired metrics must stay unchanged");
     }
 
     #[test]
