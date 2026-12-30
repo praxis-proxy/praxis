@@ -152,21 +152,20 @@ pub(crate) fn spawn_config_watcher(params: WatcherParams) -> std::thread::JoinHa
 /// Core watch loop: set up the notify watcher, debounce events,
 /// and trigger reloads.
 async fn watch_loop(params: WatcherParams) {
+    let (tx, mut rx) = mpsc::channel::<()>(16);
+
     // One spelling per directory: notify merges `/etc/praxis` and `.` into one watch
-    // and reports events under whichever it saw last.
-    let mut params = params;
-    params.config_path = absolute_or_same(&params.config_path);
-    params.referenced_files = params
+    // and reports events under whichever it saw last. Only the watch uses these;
+    // hashing keeps the given spelling, which the startup baseline was computed with.
+    let config_path = absolute_or_same(&params.config_path);
+    let referenced: Vec<PathBuf> = params
         .referenced_files
         .iter()
         .map(|path| absolute_or_same(path))
         .collect();
+    let watch_dirs = watch_dirs_for(&config_path, &referenced);
 
-    let (tx, mut rx) = mpsc::channel::<()>(16);
-
-    let watch_dirs = watch_dirs_for(&params.config_path, &params.referenced_files);
-
-    let _watcher = match setup_watcher(tx, &watch_dirs, &params.config_path, &params.referenced_files) {
+    let _watcher = match setup_watcher(tx, &watch_dirs, &config_path, &referenced) {
         Ok(w) => w,
         Err(err) => {
             error!(error = %err, "failed to start config file watcher");
@@ -1506,7 +1505,6 @@ mod tests {
             )
             .unwrap(),
         );
-        let old_ptr = Arc::as_ptr(&pipelines.get("web").unwrap().load());
         let health_shutdown = Arc::new(Mutex::new(CancellationToken::new()));
         let shutdown = CancellationToken::new();
 
@@ -1536,6 +1534,8 @@ mod tests {
         });
 
         std::thread::sleep(Duration::from_millis(WATCHER_STARTUP_MS));
+        // Baseline after startup, so only the edit below can swap the pipeline.
+        let old_ptr = Arc::as_ptr(&pipelines.get("web").unwrap().load());
         std::fs::write(&config_path, VALID_YAML_CHANGED).unwrap();
         poll_until(Duration::from_secs(5), || {
             Arc::as_ptr(&pipelines.get("web").unwrap().load()) != old_ptr
