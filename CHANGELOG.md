@@ -192,8 +192,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   option turns head admission off, as `context_headers` does. A value that is
   not a valid header name, or that names a credential header such as
   `authorization` or `cookie`, fails the load.
-- Praxis warns at startup when its config file is writable by group or
-  others, since hot reload applies any edit to that file.
+- Praxis warns at startup and on reload when its config file, or a document
+  it references such as a policy file, is writable by group or others.
 
 ### Changed
 

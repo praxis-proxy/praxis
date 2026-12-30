@@ -331,9 +331,6 @@ fn try_run_server_with_composition_and_shutdown(
     shutdown: Option<ShutdownFuture>,
 ) -> Result<(), StartupError> {
     run_startup_checks(&config)?;
-    if let Some(file) = &config_file {
-        warn_writable_config_file(&file.path);
-    }
 
     #[cfg(feature = "admin-api")]
     let stats_started_at = Instant::now();
@@ -356,6 +353,13 @@ fn try_run_server_with_composition_and_shutdown(
         (composition, runtime_services)
     };
     let (mut state, registry) = build_server_state(&config, composition, log_level)?;
+    if let Some(file) = &config_file {
+        warn_writable_config_file(&file.path);
+        for doc in state.pipelines.referenced_files() {
+            warn_writable_config_file(&doc);
+        }
+    }
+
     let tasks = state
         .tasks
         .take()

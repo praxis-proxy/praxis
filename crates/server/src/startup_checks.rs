@@ -327,7 +327,7 @@ pub(crate) fn warn_insecure_key_permissions(_config: &Config) {}
 /// Warn when the config file is group- or world-writable.
 ///
 /// Hot reload applies edits to the file, so anyone who can write it can change
-/// the running configuration. Advisory only, like the key and log checks.
+/// the configuration. Advisory only, like the key and log checks.
 #[cfg(unix)]
 pub(crate) fn warn_writable_config_file(path: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt as _;
@@ -338,7 +338,7 @@ pub(crate) fn warn_writable_config_file(path: &std::path::Path) {
             tracing::warn!(
                 path = %path.display(),
                 mode = format!("{:04o}", mode & 0o7777),
-                "config file is writable by group or others, who can change the running configuration; \
+                "config file is writable by group or others, who can change the configuration; \
                  recommend chmod go-w"
             );
         }
