@@ -41,22 +41,19 @@ AI features live in a separate repository: [praxis-proxy/ai].
 
 ## Contributing
 
-[Issues] and [pull requests] are welcome. Read these first:
+Start with the [contributor guide] to find an issue, propose a feature or
+link a draft pull request.
 
 - [Architecture](docs/architecture/overview.md)
 - [Conventions](docs/developing/conventions.md)
 - [Development](docs/developing/getting-started.md)
 - [Benchmarks](docs/benchmarks.md)
 
-For large and complex changes, follow the [proposal process].
-
 Everyone is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
-[Issues]:https://github.com/praxis-proxy/praxis/issues/new
-[pull requests]:https://github.com/praxis-proxy/praxis/compare
+[contributor guide]: CONTRIBUTING.md
 [CNCF Slack]:https://slack.cncf.io
 [#praxis]:https://cloud-native.slack.com/archives/C0BK0RSP5RC
-[proposal process]:https://github.com/praxis-proxy/enhancements
 
 ## Community
 

@@ -1,31 +1,33 @@
 # Project Management
 
-Every repository in the `praxis-proxy` organization plans, prioritizes, and
-tracks work the same way.
-
 ## Triage
 
-Every issue goes through triage before it becomes accepted work. New issues
-are automatically labeled `triage/needs-triage` when opened, unless they
-already have a milestone. Reviewers go through incoming issues regularly
-(typically daily) to assess scope, validity, and priority.
+Wait for maintainers to accept the issue before starting implementation.
+Follow any pending request for discussion or a proposal even if the issue
+also has `triage/accepted`. If the labels conflict or a maintainer withdrew
+acceptance, ask on the issue before starting.
 
-An issue is **triaged** once it has a milestone and is on a project board.
-It takes both: a milestone or a board on its own doesn't count. Together
-they signal that the issue is understood, scoped, and planned for work.
-When an issue is given a milestone, the label is swapped for
-`triage/accepted`, which then stays even if the milestone is later removed.
-
-Issues can only be assigned once they're triaged. If someone is assigned to
-an issue that hasn't been triaged yet, the issue triage workflow
-(`.github/workflows/issue-triage.yaml`, shared from
-`praxis-proxy/conventions`) unassigns everyone on it and leaves a comment
-pointing here. Ask a reviewer or maintainer to triage the issue first.
-
-| Label | Meaning |
+| Label | Next step |
 | --- | --- |
-| `triage/needs-triage` | Awaiting reviewer review |
-| `triage/accepted` | Given a milestone; accepted for work |
+| `triage/needs-triage` | Wait for a maintainer to assess the issue. |
+| `triage/needs-discussion` | Resolve the open questions on the issue. |
+| `triage/needs-proposal` | Get the [proposal] approved first. |
+| `triage/declined` | The change is not going ahead. |
+| `triage/accepted` | Check the schedule and [who is working on it]. |
+
+The [issue triage workflow] can add `triage/accepted` when a milestone is set.
+Removing the milestone can leave that label in place.
+
+Assignment has a separate check. When someone is assigned, the workflow
+checks that the issue **has a milestone and is on a project board**.
+If either is still missing after a few minutes, the bot removes all assignees
+and comments on the issue. Ask a maintainer to add the missing milestone or
+project before trying again.
+
+[proposal]:
+https://github.com/praxis-proxy/enhancements/blob/main/docs/process.md
+[who is working on it]: ../../CONTRIBUTING.md#picking-up-an-issue
+[issue triage workflow]: ../../.github/workflows/issue-triage.yaml
 
 ## Milestones
 
@@ -70,29 +72,11 @@ still add or remove assignees by hand.
 
 ## Pull Request Metadata
 
-When a pull request resolves an issue, through a closing keyword like
-`Closes #123` in its description or a link made from the Development sidebar
-of the PR or the issue, the pull request linked issues workflow
-(`.github/workflows/pull-request-linked-issues.yaml`) copies the issue's
-metadata to the PR. It runs when a PR into `main` is opened, edited,
-reopened, or marked ready for review, skips drafts, and only looks at issues
-in this repository. It copies:
+Include the issue number in the [PR description] when you open a draft.
+Use `Closes #123` if merging the PR into `main` should close the issue.
+Use `Refs #123` for partial work or a related issue that should stay open.
 
-- The issue's labels, except `triage/*` (meaningful only on issues) and
-  `skip/*` (maintainers add these to switch PR checks and automation off).
-- The issue's milestone, if the PR has none and the milestone is still open.
-- Board membership: the PR is added to every open praxis-proxy project board
-  the issue is on, with its Status set to `Review`.
-- Priority: pull requests can't hold the [Priority](#priority) issue field,
-  so the issue's priority goes into the board's Priority field where the
-  board has one. The Core Proxy board has no Priority field yet, so nothing
-  is recorded there until one is added.
+Linking an issue does not copy its labels, milestone, project membership or
+priority to the PR. Ask a maintainer to add missing labels or a milestone.
 
-When a PR resolves several issues, the milestone due soonest and the most
-urgent priority win.
-
-The workflow only fills in what's missing and never removes anything. A
-Status someone already set on a board stays, and a label, milestone, or
-board someone took off the PR isn't added back. A link made from a sidebar
-doesn't trigger the workflow on its own; the next edit, reopen, or
-ready-for-review picks it up.
+[PR description]: ../../.github/PULL_REQUEST_TEMPLATE.md

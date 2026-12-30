@@ -30,7 +30,11 @@ response timeline.
 
 ## Feature Requests
 
-Feature ideas start as an
-[Enhancement](https://github.com/praxis-proxy/praxis/issues/new?template=enhancement.yml)
-issue. Larger proposals that span multiple PRs go through the
-[proposal process](https://github.com/praxis-proxy/enhancements).
+Search [existing issues] first. If the idea is new, open an [Enhancement]
+issue describing what you need and why. For [larger changes], maintainers
+may ask for a written proposal.
+
+[existing issues]: https://github.com/praxis-proxy/praxis/issues
+[Enhancement]:
+https://github.com/praxis-proxy/praxis/issues/new?template=enhancement.yml
+[larger changes]: CONTRIBUTING.md#larger-changes
