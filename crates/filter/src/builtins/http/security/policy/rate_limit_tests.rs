@@ -505,19 +505,11 @@ async fn limit_stages_includes_llm_output() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_token_limiter_is_refused_under_read_only() {
+async fn a_token_limiter_loads_under_read_only() {
     let (_dir, path, _calls) = recorded_policy("test/rl-llm-read-only", &LLM_TOKEN_LIMITER.replace("{deny}", "{}"));
-    let error = PolicyFilter::new(filter_config(path), None)
-        .err()
-        .expect("a report that cannot read the body must not load");
-    let message = error.to_string();
     assert!(
-        message.contains("body_access: read_write"),
-        "the refusal must name `body_access: read_write` as the setting to change"
-    );
-    assert!(
-        message.contains("body_access: read_only"),
-        "the refusal must name `body_access: read_only` as the mode that cannot buffer"
+        PolicyFilter::new(filter_config(path), None).is_ok(),
+        "read_only scans the response for `usage` incrementally, so the report never needs the body buffered"
     );
 }
 
