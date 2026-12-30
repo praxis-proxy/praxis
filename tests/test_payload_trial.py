@@ -4,14 +4,55 @@
 
 import contextlib
 import io
+import os
+from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest import mock
 
 import payload_trial as trial
 
 
+CARGO_STUB = """#!/bin/sh
+set -eu
+case "$*" in
+    --version) exit 0 ;;
+    run*artifact-path) jq -er '.executable' ;;
+    run*" features "*) echo pingora ;;
+    build*--message-format=json*)
+        jq -cn --arg path "$PROXY" '{reason:"compiler-artifact",target:{name:"praxis"},executable:$path}' ;;
+    build*) exit 0 ;;
+    test*--no-run*) echo '{"reason":"compiler-artifact","target":{"name":"suite"},"executable":"suite"}' ;;
+    test*) printf '%s' "$PRAXIS_BIN" > selected ;;
+    *) exit 1 ;;
+esac
+"""
+
+
 class PayloadTrialTests(unittest.TestCase):
+    def test_resilience_and_trial_use_cargo_proxy_artifact(self):
+        makefile = Path(trial.__file__).resolve().parents[1] / "Makefile"
+        for triple in ("", "x86_64-unknown-linux-gnu"):
+            with self.subTest(triple=triple), tempfile.TemporaryDirectory(prefix="cargo cache ") as directory:
+                root = Path(directory)
+                default = root / "target/debug/praxis"
+                default.parent.mkdir(parents=True)
+                default.write_text("stale")
+                proxy = root / "target" / triple / "debug/praxis"
+                proxy.parent.mkdir(parents=True, exist_ok=True)
+                proxy.write_text("current")
+                cargo = root / "cargo"
+                cargo.write_text(CARGO_STUB)
+                cargo.chmod(0o755)
+                (root / "suite").touch()
+                env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", CARGO_TARGET_DIR="target",
+                           CARGO_BUILD_TARGET=triple, PROXY=str(proxy))
+                subprocess.run(["make", "-s", "-f", makefile, "VERSION=0.0.0", "BACKEND=pingora",
+                                "test-resilience", "build-payload-trial"], cwd=root, env=env, check=True)
+                self.assertEqual((root / "selected").read_text(), str(proxy))
+                self.assertEqual((root / "target/payload-trial/praxis").read_text(), "current")
+
     def test_partition_covers_only_active_payload_tests(self):
         nested = "payload_fanout::iterative::nested"
         ignored = "payload_lifecycle::child: test\n"

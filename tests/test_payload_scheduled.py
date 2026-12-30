@@ -18,6 +18,12 @@ DRIVER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(DRIVER)
 
 
+def artifact(name, kind, executable):
+    """Model the Cargo fields used to select a runnable artifact."""
+    return json.dumps({"reason": "compiler-artifact", "target": {"name": name, "kind": [kind]},
+                       "executable": executable})
+
+
 class ScheduledDriverTests(unittest.TestCase):
     def test_bad_selection_is_an_error(self):
         case = {"package": "praxis-tests-integration", "test": "a::scheduled_case", "adapters": ["pingora"]}
@@ -60,16 +66,18 @@ class ScheduledDriverTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             DRIVER.selected_cases([valid], "pingorra", [])
 
-    def test_artifact_must_be_the_unique_test_suite(self):
-        def artifact(name, executable):
-            return json.dumps({"reason": "compiler-artifact", "target": {"name": name}, "executable": executable})
-
-        selected = artifact("suite", "/exact/suite-hash")
-        output = "Compiling a dependency\n" + artifact("praxis", "/different/praxis") + "\n" + selected
-        self.assertEqual(DRIVER.executable_from_build(output), "/exact/suite-hash")
-        for bad in ["", artifact("praxis", "/wrong"), selected + "\n" + artifact("suite", "/second")]:
-            with self.subTest(output=bad), self.assertRaises(RuntimeError):
-                DRIVER.executable_from_build(bad)
+    def test_build_requires_one_executable_of_the_requested_name_and_kind(self):
+        for name, kind in (("suite", "test"), ("praxis", "bin")):
+            selected = artifact(name, kind, "/target triple/exact")
+            wrong_name = artifact("other", kind, "/other")
+            wrong_kind = artifact(name, "lib", "/wrong")
+            output = "\n".join(("Compiling a dependency", wrong_name, wrong_kind, selected))
+            with self.subTest(target=name):
+                self.assertEqual(DRIVER.executable_from_build(output, name, kind), "/target triple/exact")
+            for bad in ("", wrong_name, wrong_kind, artifact(name, kind, None),
+                        selected + "\n" + artifact(name, kind, "/second")):
+                with self.subTest(target=name, output=bad), self.assertRaises(RuntimeError):
+                    DRIVER.executable_from_build(bad, name, kind)
 
     def test_invalid_selector_replaces_previous_success_report(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -89,6 +97,7 @@ class ScheduledDriverTests(unittest.TestCase):
     def test_build_list_and_runtime_outcomes_are_recorded(self):
         manifest = json.loads((DRIVER.ROOT / "tests/payload-scheduled.json").read_text())
         selector = next(case["test"] for case in manifest if "pingora" in case["adapters"])
+        proxy = "/build dir/x86_64-unknown-linux-gnu/profiling/praxis"
         for failure_call in (None, 1, 2, 3, 4):
             for error_type in ((None,) if failure_call is None else (RuntimeError, KeyboardInterrupt)):
                 with self.subTest(failure_call=failure_call, error_type=error_type):
@@ -99,9 +108,13 @@ class ScheduledDriverTests(unittest.TestCase):
                             calls.append((command, contained))
                             if len(calls) == failure_call:
                                 raise error_type("injected failure")
+                            if len(calls) == 1:
+                                self.assertIn("--message-format=json", command)
+                                return artifact("praxis", "bin", proxy)
+                            self.assertEqual(env["PRAXIS_BIN"], proxy)
                             if len(calls) == 2:
-                                return json.dumps({"reason": "compiler-artifact", "target": {"name": "suite"},
-                                                   "executable": "/exact/suite"})
+                                self.assertIn("--message-format=json", command)
+                                return artifact("suite", "test", "/exact/suite")
                             if len(calls) == 3:
                                 return f"{selector}: test\n"
                             if len(calls) == 4:
@@ -129,6 +142,8 @@ class ScheduledDriverTests(unittest.TestCase):
                             self.assertEqual(recorded["cases"], [])
                         if failure_call is None:
                             self.assertEqual(recorded["expected_cases"], 1)
+                            self.assertEqual(recorded["praxis_bin"], proxy)
+                            self.assertEqual(calls[2][0][0], "/exact/suite")
                             self.assertEqual(calls[2][0][-1], "--list")
                             self.assertIn("--exact", calls[2][0])
                             self.assertTrue(calls[3][1], "actual test must be contained")

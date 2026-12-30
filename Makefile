@@ -1036,7 +1036,6 @@ test-schema: ## config parsing + example validation suite
 
 # Pin subprocess tests to a freshly built binary with the suite's optional
 # capabilities; an older default binary may not register a requested filter.
-TEST_PROXY_BIN = $(abspath $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),target))/debug/praxis
 .PHONY: build-test-proxy
 build-test-proxy:
 	$(call require-features,$(call package-features,praxis-proxy))
@@ -1067,18 +1066,22 @@ test-security-suite: ## security suite
 	$(call require-features,$(call package-features,praxis-tests-security))
 	cargo test --features $(call package-features,praxis-tests-security) -p praxis-tests-security $(_NOCAPTURE)
 
-test-resilience: build-test-proxy ## resilience suite
+test-resilience: ## resilience suite
 	$(call require-features,$(call package-features,praxis-tests-resilience))
-	PRAXIS_BIN="$(TEST_PROXY_BIN)" cargo test --features $(call package-features,praxis-tests-resilience) -p praxis-tests-resilience $(_NOCAPTURE)
+	$(call require-features,$(call package-features,praxis-proxy))
+	$(call build-test-binary,-p praxis-proxy --features $(call package-features,praxis-proxy)) \
+	cargo test --features $(call package-features,praxis-tests-resilience) -p praxis-tests-resilience $(_NOCAPTURE)
 
 # Package the same Pingora binaries as test-resilience for the manual timing trial.
 .PHONY: build-payload-trial
-build-payload-trial: build-test-proxy
+build-payload-trial:
 	$(call require-features,$(call package-features,praxis-tests-resilience))
+	$(call require-features,$(call package-features,praxis-proxy))
 	mkdir -p target/payload-trial
+	$(call build-test-binary,-p praxis-proxy --features $(call package-features,praxis-proxy)) \
 	cargo test --features $(call package-features,praxis-tests-resilience) -p praxis-tests-resilience \
-		--test suite --no-run --message-format=json-render-diagnostics > target/payload-suite.jsonl
-	cp "$(TEST_PROXY_BIN)" target/payload-trial/praxis
+		--test suite --no-run --message-format=json-render-diagnostics > target/payload-suite.jsonl; \
+	cp "$$PRAXIS_BIN" target/payload-trial/praxis
 	cp "$$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "suite") | .executable // empty' \
 		target/payload-suite.jsonl)" target/payload-trial/suite
 endif
