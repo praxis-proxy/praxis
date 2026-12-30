@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-#![forbid(unsafe_code)]
-
 //! Build-level guarantees about the policy engine.
 //!
 //! Per-crate tests rather than cases in the shared `tests/integration` suite:
