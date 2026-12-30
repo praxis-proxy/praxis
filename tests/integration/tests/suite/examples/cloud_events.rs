@@ -674,7 +674,7 @@ fn cloud_events_aborted_stream_preserves_access_log_and_scope() {
 }
 
 /// Accept events under a strict body bound, and acknowledge each one.
-fn bounded_event_receiver() -> (u16, mpsc::Receiver<String>) {
+pub(super) fn bounded_event_receiver() -> (u16, mpsc::Receiver<String>) {
     let (listener, port) = praxis_test_utils::bind_unique_port();
     listener.set_nonblocking(true).unwrap();
     let (sender, events) = mpsc::channel();

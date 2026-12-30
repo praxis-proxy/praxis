@@ -62,6 +62,45 @@ fn a_binary_grpc_web_call_gets_its_status_in_the_body() {
     );
 }
 
+#[cfg(feature = "cloud-events-filter")]
+#[test]
+fn request_complete_event_keeps_the_routed_cluster_after_grpc_web_trailers() {
+    let reply = grpc_frame(2);
+    let backend = recording_grpc_backend(reply.clone());
+    let (event_port, events) = super::cloud_events::bounded_event_receiver();
+    let mut config = example(free_port(), backend.port);
+    let publisher = serde_yaml::from_str(&format!(
+        r#"
+filter: cloud_events
+on: request_complete
+destination: http://127.0.0.1:{event_port}/events
+source: urn:praxis:gateway
+type: gateway.request.completed
+context_fields: [cluster]
+data:
+  status: {{ value: response.status, type: integer, required: true }}
+  cluster: {{ value: context.cluster, type: string }}
+"#
+    ))
+    .unwrap();
+    config.filter_chains[0].filters.insert(0, publisher);
+    let proxy = start_full_proxy(&config);
+    wait_for_tcp(proxy.addr());
+
+    let request = grpc_frame(0);
+    let (status, body) = send_binary_request(proxy.addr(), "application/grpc-web+proto", &request);
+    assert_eq!(status, 200);
+    assert_receipt(&backend, &request);
+    assert_grpc_web_response(&body, false, &reply);
+
+    let event = events
+        .recv_timeout(Duration::from_secs(5))
+        .expect("request completion event");
+    let event: serde_json::Value = serde_json::from_str(&event).unwrap();
+    assert_eq!(event["data"]["status"], 200);
+    assert_eq!(event["data"]["cluster"], "grpc-backend", "event: {event}");
+}
+
 #[test]
 fn a_successful_call_carries_status_zero() {
     let backend = start_grpc_backend(GrpcBackend::ok().body(b"\x00\x00\x00\x00\x02hi".as_slice()));
