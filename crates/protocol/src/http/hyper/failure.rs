@@ -23,9 +23,12 @@ use praxis_core::{
     egress::{EgressError, UpstreamPeerError},
 };
 
-use crate::http::pingora::{
-    handler::{fail_to_proxy::ProxyError as ClassifiedError, health_util::ErrorOrigin, retry::RetryOutcome},
-    metrics,
+use crate::http::{
+    pingora::{
+        handler::{health_util::ErrorOrigin, retry::RetryOutcome},
+        metrics,
+    },
+    proxy_error::{ProxyError as ClassifiedError, status_title},
 };
 
 // -----------------------------------------------------------------------------
@@ -344,11 +347,7 @@ impl FailureKind {
             Self::Http2 => (502, "upstream_h2_error", "Upstream HTTP/2 error"),
             Self::Internal => (500, "internal_proxy_error", "Internal proxy error"),
             Self::InvalidResponse => (502, "upstream_error", "Upstream error"),
-            Self::Status(status) => (
-                status,
-                "proxy_status_error",
-                crate::http::pingora::handler::fail_to_proxy::status_title(status),
-            ),
+            Self::Status(status) => (status, "proxy_status_error", status_title(status)),
             Self::BadRequest | Self::DownstreamClosed | Self::DownstreamTimeout => {
                 (400, "downstream_request_error", "Request error")
             },

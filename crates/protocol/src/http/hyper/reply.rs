@@ -22,14 +22,16 @@ use praxis_filter::{
 use tracing::{debug, error, warn};
 
 use super::{body::ProxyBody, failure::Failure, service::Flight};
-use crate::http::pingora::{
-    context::PingoraRequestCtx,
-    convert::grpc_error_message,
-    handler::{
-        fail_to_proxy::{ProxyError as ClassifiedError, format_error_response, rejection_message},
-        hop_by_hop::{RESPONSE_HOP_BY_HOP, strip_hop_by_hop_header_map, strip_reserved_internal_header_map},
-        request_filter::terminal_responses::{prepare_terminal_response, run_parent_terminal_body_filters},
+use crate::http::{
+    pingora::{
+        context::PingoraRequestCtx,
+        convert::grpc_error_message,
+        handler::{
+            hop_by_hop::{RESPONSE_HOP_BY_HOP, strip_hop_by_hop_header_map, strip_reserved_internal_header_map},
+            request_filter::terminal_responses::{prepare_terminal_response, run_parent_terminal_body_filters},
+        },
     },
+    proxy_error::{ProxyError as ClassifiedError, format_error_response},
 };
 
 // -----------------------------------------------------------------------------
@@ -128,9 +130,23 @@ pub(super) fn pending_rejection(rejection: Rejection, ctx: &PingoraRequestCtx, v
         .get::<GrpcErrorMapping>()
         .filter(|_mapping| rejection.status >= 400)
     {
-        return trailers_only(mapping, rejection.status, rejection_message(&rejection), version);
+        return trailers_only(mapping, rejection.status, pending_grpc_message(&rejection), version);
     }
     plain_rejection(rejection)
+}
+
+/// Use a reason phrase for finalized envelopes and preserve the response
+/// phase's generic fallback when a filter supplies no diagnostic.
+fn pending_grpc_message(rejection: &Rejection) -> &str {
+    if rejection.finalized_error_envelope {
+        return grpc_error_message(rejection);
+    }
+    rejection
+        .body
+        .as_deref()
+        .and_then(|body| str::from_utf8(body).ok())
+        .filter(|text| !text.is_empty())
+        .unwrap_or("proxy error")
 }
 
 /// Whether `rejection` drops the connection instead of being written.
@@ -662,6 +678,44 @@ mod tests {
             StatusCode::NO_CONTENT,
             "a success short-circuit stays HTTP"
         );
+    }
+
+    #[test]
+    fn pending_grpc_rejection_keeps_finalized_envelopes_out_of_the_message() {
+        let mut ctx = PingoraRequestCtx::default();
+        ctx.extensions.insert(GrpcErrorMapping::new(GrpcKind::Grpc, true));
+        let refusal = Rejection::status(403)
+            .with_body(r#"{"error":"denied"}"#)
+            .with_finalized_envelope();
+
+        let reply = pending_rejection(refusal, &ctx, Version::HTTP_2);
+
+        assert_eq!(reply.status, StatusCode::OK, "gRPC failures travel as HTTP 200");
+        assert_eq!(
+            reply.headers.get("grpc-message").unwrap(),
+            "Forbidden",
+            "only the reason phrase is exposed"
+        );
+        assert!(reply.body.is_none(), "the gRPC rejection is trailers-only");
+    }
+
+    #[test]
+    fn pending_grpc_rejection_preserves_the_generic_fallback() {
+        let mut ctx = PingoraRequestCtx::default();
+        ctx.extensions.insert(GrpcErrorMapping::new(GrpcKind::Grpc, true));
+
+        for refusal in [
+            Rejection::status(403),
+            Rejection::status(403).with_body(""),
+            Rejection::status(403).with_body(vec![0xFF]),
+        ] {
+            let reply = pending_rejection(refusal, &ctx, Version::HTTP_2);
+            assert_eq!(
+                reply.headers.get("grpc-message").unwrap(),
+                "proxy error",
+                "a pending rejection without usable text keeps its fallback"
+            );
+        }
     }
 
     #[test]

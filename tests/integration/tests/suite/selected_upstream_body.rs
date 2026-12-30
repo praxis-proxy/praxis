@@ -113,7 +113,10 @@ impl HttpFilter for ExpandSelectedUpstreamFilter {
         "selected_upstream_expand"
     }
 
-    async fn on_request(&self, _ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+    async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        ctx.extensions.insert(praxis_filter::ErrorResponseFormatterHandle::new(
+            super::error_response::TestErrorFormatter,
+        ));
         Ok(FilterAction::Continue)
     }
 
@@ -510,12 +513,12 @@ fn oversized_adapted_output_is_rejected_with_413() {
     });
     let proxy = start_proxy_with_registry(&config, &registry);
 
-    let (status, _body) = http_post(proxy.addr(), "/echo", "tiny");
-
-    assert_eq!(
-        status, 413,
-        "adapted output over the effective limit is rejected with 413"
+    let raw = http_send(
+        proxy.addr(),
+        "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntiny",
     );
+
+    super::error_response::assert_custom_body_limit_response(&raw);
 }
 
 #[test]

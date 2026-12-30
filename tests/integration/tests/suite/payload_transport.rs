@@ -1553,7 +1553,7 @@ insecure_options:
             assert_eq!(observed.completion, Some(H1Completion::ContentLength), "{observed:?}");
             assert_eq!(
                 body.as_slice(),
-                br#"{"error":"request body too large"}"#,
+                br#"{"type":"about:blank","title":"Payload Too Large","status":413,"detail":"Request body too large"}"#,
                 "413 body must be complete"
             );
             assert!(

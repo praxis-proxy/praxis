@@ -571,11 +571,20 @@ memory across concurrent requests.
 ### Rejections and Unread Uploads
 
 A request-body limit failure logs a warning with the limit,
-bytes seen, and rejection phase. Body-phase failures return a JSON 413, or a
-gRPC Trailers-Only response when the `grpc_status` filter has armed the
-request. A declared `Content-Length` above the effective input limit,
-including matching comma-separated lengths the HTTP parser accepts, is
-rejected with JSON 413 before the body is read or 100 Continue is sent.
+bytes seen, and rejection phase. Body-phase failures return a 413 whose body is
+RFC 9457 `application/problem+json` by default, or the installed error
+formatter's output. They return a gRPC Trailers-Only response instead when the
+`grpc_status` filter has armed the request. A declared `Content-Length` above
+the effective input limit, including matching comma-separated lengths the HTTP
+parser accepts, is rejected with the same 413 before the body is read or 100
+Continue is sent.
+
+Install the error formatter in `on_request_head` to cover declared-length
+rejections and `StreamBuffer` overflow before the first body hook runs.
+If the choice depends on body data, `on_request_body` can install a
+formatter while pre-reading an accepted chunk. A later overflow then uses
+that formatter. On Pingora, these plain HTTP body-limit responses skip
+response compression and carry `Cache-Control: no-transform`.
 
 When a local HTTP/1 response closes the connection with an
 unread upload (this includes early responses such as 401, 403, and 429), the

@@ -786,7 +786,7 @@ fn oversized_request(addr: &str, request_id: &str) {
     assert_eq!(response.status, Some(413), "sent={sent}: {response:?}");
     assert_eq!(
         received.as_slice(),
-        br#"{"error":"request body too large"}"#,
+        br#"{"type":"about:blank","title":"Payload Too Large","status":413,"detail":"Request body too large"}"#,
         "oversized input must return the exact bounded error body"
     );
     assert!(
