@@ -42,7 +42,7 @@
 //! category.
 //! - [`service`]: registry-managed service instances — capability-isolated [`ServiceHandle`]s and late-bound
 //!   [`ServiceRef`]s with health snapshots, lease-based retirement, and a stop executor bounded by one shared cleanup
-//!   budget.
+//!   budget; typed [`ServiceFactory`]s validate configs side-effect-free into a checked [`ValidatedServices`] DAG.
 
 mod actions;
 mod any_filter;
@@ -233,8 +233,10 @@ pub use route_decision::{
     RouteDecisionError, RouteDecisionPublisher,
 };
 pub use service::{
-    BoxFuture, HealthFreshness, HealthSnapshot, RuntimeMode, Service, ServiceCtx, ServiceHandle, ServiceHealth,
-    ServiceLease, ServiceNotActive, ServiceReason, ServiceRef, ServiceRuntime, StopContext, StopError, StopOutcome,
+    BoxFuture, ConfigChange, HealthFreshness, HealthSnapshot, MAX_SERVICE_DEPTH, NamespaceKey, RuntimeMode, Service,
+    ServiceCtx, ServiceDeps, ServiceError, ServiceFactory, ServiceFactoryRegistry, ServiceHandle, ServiceHealth,
+    ServiceLease, ServiceNotActive, ServiceReason, ServiceRef, ServiceRuntime, StartupMigration, StopContext,
+    StopError, StopOutcome, ValidatedServices,
 };
 #[cfg(feature = "bandwidth")]
 pub use tcp_filter::TcpConnectState;
