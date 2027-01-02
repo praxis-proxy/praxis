@@ -15,11 +15,13 @@
 //! drains within one stop budget ([`stop`]), on the runtime the host or the
 //! registry owns ([`runtime`]).
 
-// The service registry (S2-1/S2-2) is the production caller of this
-// crate-private activation and lease seam. Until it lands, the unit tests are
-// the only callers, so dead-code analysis would flag the seam in the non-test
-// build; the expectation is confined to that build so test builds do not see
-// an unfulfilled expectation.
+// The registry (`registry`, S2) and the pipeline binding (S3) are the
+// production callers of this crate-private activation and lease seam. Seams
+// those later tasks own — drain-gated retirement, `ServiceRef` binding —
+// still have unit tests as their only non-test callers, so dead-code
+// analysis would flag them in the non-test build; the expectation is
+// confined to that build so test builds do not see an unfulfilled
+// expectation.
 #![cfg_attr(
     not(test),
     expect(dead_code, reason = "registry is the production caller from S1-4 on")
@@ -30,6 +32,7 @@ pub mod factory;
 pub mod handle;
 pub mod health;
 pub mod lease;
+pub mod registry;
 pub mod registry_validate;
 pub mod runtime;
 pub mod stop;
@@ -42,6 +45,7 @@ pub use factory::{
 pub use handle::{BoxFuture, Service, ServiceHandle, ServiceNotActive, ServiceRef};
 pub use health::{HealthFreshness, HealthSnapshot, ServiceHealth, ServiceReason};
 pub use lease::ServiceLease;
+pub use registry::{PreparedServiceGeneration, ServiceEntry, ServiceGeneration, ServiceRegistry};
 pub use registry_validate::ValidatedServices;
 pub use runtime::{RuntimeMode, ServiceRuntime};
 pub use stop::{StopContext, StopError, StopOutcome};
