@@ -73,7 +73,7 @@ pub(super) fn record_attempt_failure(error: &pingora_core::Error, ctx: &mut Ping
         return;
     }
 
-    if *error.esource() != pingora_core::ErrorSource::Downstream
+    if super::health_util::error_origin(error) == super::health_util::ErrorOrigin::Other
         && ctx.upgrade_failure != Some(crate::http::pingora::context::UpgradeFailure::Local)
     {
         let error_type = bounded_upstream_error_type(error.etype());

@@ -74,6 +74,13 @@ pub(super) async fn execute(
     }
 
     let source = e.esource();
+    if etype == crate::http::body_limit::PINGORA_RESPONSE_SIZE_LIMIT {
+        if let Some(head) = session.response_written().filter(|head| is_final_response(head)) {
+            return done(head.status.as_u16());
+        }
+        let err = classify_error(&etype, source);
+        return write_error_response(session, err, formatter, grpc).await;
+    }
     if matches!(source, pingora_core::ErrorSource::Downstream) {
         return handle_downstream(session, &etype, formatter, grpc).await;
     }
@@ -433,6 +440,7 @@ fn classify_error(etype: &ErrorType, source: &pingora_core::ErrorSource) -> Prox
 fn classify_error_tuple(etype: &ErrorType, source: &pingora_core::ErrorSource) -> (u16, &'static str, &'static str) {
     use pingora_core::ErrorSource::{Internal, Unset, Upstream};
     match (etype, source) {
+        (&crate::http::body_limit::PINGORA_RESPONSE_SIZE_LIMIT, _) => crate::http::body_limit::RESPONSE_SIZE_LIMIT,
         (ErrorType::ConnectRefused, _) => (502, "upstream_connect_refused", "Upstream connection refused"),
         (ErrorType::ConnectTimedout, _) => (504, "upstream_connect_timeout", "Upstream connection timed out"),
         (ErrorType::ConnectNoRoute, _) => (502, "upstream_connect_no_route", "No route to upstream"),
@@ -835,6 +843,18 @@ mod tests {
             502,
             "upstream_connect_error",
         );
+    }
+
+    #[test]
+    fn response_size_limit_is_distinct_from_a_filter_error_with_the_same_message() {
+        use crate::http::body_limit::ResponseBodyError;
+
+        let limit = ResponseBodyError::SizeLimit;
+        let other = ResponseBodyError::Filter(limit.to_string()).into_pingora();
+        let overflow = limit.into_pingora();
+
+        check(overflow.etype(), overflow.esource(), 502, "response_size_limit");
+        check(other.etype(), other.esource(), 500, "internal_proxy_error");
     }
 
     #[test]

@@ -68,7 +68,7 @@ where
 
 /// Verify rejection of a buffered upstream 200 response without releasing its body.
 ///
-/// Before headers are committed, Praxis sends its default internal-error response.
+/// Before headers are committed, Praxis sends its default 502 for a response limit.
 /// After commitment, it must abort without delivering any buffered content.
 ///
 /// # Panics
@@ -77,8 +77,8 @@ where
 /// including a read deadline expiring instead of a peer abort.
 pub fn assert_buffered_response_rejected(response: &H1Response, body: &[u8]) {
     assert_eq!(response.body_bytes, body.len() as u64, "{response:?}");
-    if response.status == Some(500) {
-        assert_internal_error_response(response, body);
+    if response.status == Some(502) {
+        assert_response_limit_error(response, body);
         return;
     }
     assert_eq!(response.status, Some(200), "{response:?}");
@@ -94,7 +94,7 @@ pub fn assert_buffered_response_rejected(response: &H1Response, body: &[u8]) {
 }
 
 /// Require the complete default error envelope, with no upstream bytes mixed in.
-fn assert_internal_error_response(response: &H1Response, body: &[u8]) {
+fn assert_response_limit_error(response: &H1Response, body: &[u8]) {
     assert_eq!(response.completion, Some(H1Completion::ContentLength), "{response:?}");
     assert_eq!(response.abort, None, "{response:?}");
     assert!(
@@ -105,7 +105,7 @@ fn assert_internal_error_response(response: &H1Response, body: &[u8]) {
         "{response:?}"
     );
     assert_eq!(
-        body, br#"{"type":"about:blank","title":"Internal Server Error","status":500,"detail":"Internal proxy error"}"#,
+        body, br#"{"type":"about:blank","title":"Bad Gateway","status":502,"detail":"Response body exceeds the configured size limit"}"#,
         "only the sanitized proxy error may be delivered: {response:?}"
     );
 }
@@ -423,9 +423,9 @@ mod tests {
     #[test]
     fn buffered_rejection_accepts_errors_before_and_after_headers() {
         let problem =
-            br#"{"type":"about:blank","title":"Internal Server Error","status":500,"detail":"Internal proxy error"}"#;
+            br#"{"type":"about:blank","title":"Bad Gateway","status":502,"detail":"Response body exceeds the configured size limit"}"#;
         let error = format!(
-            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/problem+json\r\nContent-Length: {}\r\n\r\n{}",
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/problem+json\r\nContent-Length: {}\r\n\r\n{}",
             problem.len(),
             str::from_utf8(problem).unwrap()
         );
@@ -449,9 +449,15 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nContent-Length: 65538\r\n\r\nleaked".as_slice(),
             b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
-            b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/problem+json\r\nContent-Length: 99\r\n\r\n{",
-            b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/problem+json\r\nContent-Length: 6\r\n\r\nleaked",
+            b"HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/problem+json\r\nContent-Length: 99\r\n\r\n{",
+            b"HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/problem+json\r\nContent-Length: 6\r\n\r\nleaked",
             b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n",
+            concat!(
+                "HTTP/1.1 500 Internal Server Error\r\n",
+                "Content-Type: application/problem+json\r\nContent-Length: 99\r\n\r\n",
+                r#"{"type":"about:blank","title":"Internal Server Error","status":500,"detail":"Internal proxy error"}"#
+            )
+            .as_bytes(),
         ] {
             let mut body = Vec::new();
             let result = read_h1_response(&mut Cursor::new(wire), false, 1024, |part| {

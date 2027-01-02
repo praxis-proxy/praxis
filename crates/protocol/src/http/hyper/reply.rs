@@ -268,6 +268,9 @@ pub(super) fn failure(failure: &Failure, ctx: &PingoraRequestCtx, version: Versi
         return Some(grpc_rejection(&deadline, version));
     }
     let classified = failure.classified();
+    if failure.kind == super::failure::FailureKind::ResponseSizeLimit {
+        return Some(classified_error(&classified, ctx, version));
+    }
     let upstream_address = ctx
         .upstream_for_retry
         .as_ref()

@@ -23,8 +23,7 @@ use super::{
     service::Flight,
 };
 use crate::http::pingora::handler::request_filter::terminal_responses::{
-    prepare_streaming_headers, prepare_terminal_response, run_parent_terminal_body_filters,
-    streaming_size_limit_exceeded,
+    check_streaming_size, prepare_streaming_headers, prepare_terminal_response, run_parent_terminal_body_filters,
 };
 
 /// Mark an HTTP/1 connection for close when the process is draining.
@@ -269,7 +268,7 @@ async fn send_chunk(
 ) -> Step {
     let mut body = Some(chunk);
     if !filter_unless_gone(flight, relay, head, &mut body, false).await
-        || streaming_size_limit_exceeded(&flight.ctx, &flight.pipeline)
+        || check_streaming_size(&mut flight.ctx, &flight.pipeline).is_err()
     {
         return Step::Cancel;
     }

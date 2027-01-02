@@ -24,6 +24,9 @@ pub(in crate::http) enum ErrorOrigin {
     /// The downstream client; says nothing about the endpoint.
     Downstream,
 
+    /// A local policy decision with no bearing on the upstream's health.
+    Local,
+
     /// The upstream, the proxy itself, or an unknown source.
     Other,
 }
@@ -42,7 +45,7 @@ pub(super) fn record_passive_health(
     error: Option<&pingora_core::Error>,
     ctx: &PingoraRequestCtx,
 ) {
-    record_passive_health_outcome(pipeline, error_origin(error), ctx);
+    record_passive_health_outcome(pipeline, error.map(error_origin), ctx);
 }
 
 /// Record a passive health observation from the origin of the error that
@@ -79,24 +82,17 @@ pub(in crate::http) fn record_passive_health_outcome(
         return;
     }
     let upstream_failed = ctx.upstream_response_status.is_some_and(|status| status >= 500);
-    if ctx.upgrade_failure == Some(crate::http::pingora::context::UpgradeFailure::Local) && !upstream_failed {
-        return;
-    }
+    let local = error == Some(ErrorOrigin::Local)
+        || ctx.upgrade_failure == Some(crate::http::pingora::context::UpgradeFailure::Local);
 
-    // Classify the observation by the error's origin. A client-sourced
-    // (Downstream) error carries no signal about the endpoint, so when it
-    // arrives without an upstream response we skip the observation
-    // entirely: recording a failure would eject a healthy upstream, and
-    // recording a success would clear a real failure streak and mask a
-    // failing one. Upstream/Internal/Unset errors and 5xx responses count
-    // as failures (Internal/Unset are kept because a real endpoint failure
-    // is not always tagged Upstream, and missing one is worse here than an
-    // occasional false positive).
-    let is_downstream_error = error == Some(ErrorOrigin::Downstream);
-    if ended_by_client_origin(error, ctx.upstream_response_status) {
+    // A local limit and a client disconnect before the upstream answered
+    // must neither eject a healthy endpoint nor clear a real failure streak.
+    // Keep upstream 5xx responses and errors of unknown origin as failures
+    // because Pingora does not always mark endpoint failures as Upstream.
+    if (local && !upstream_failed) || ended_by_client_origin(error, ctx.upstream_response_status) {
         return;
     }
-    let is_failure = upstream_failed || (error.is_some() && !is_downstream_error);
+    let is_failure = upstream_failed || error == Some(ErrorOrigin::Other);
     apply_passive_threshold(health, idx, cluster_name, is_failure);
 }
 
@@ -119,7 +115,7 @@ pub(super) fn record_hedge_attempt(
 /// circuit breaker may count it.
 #[cfg(feature = "pingora")]
 pub(super) fn ended_by_client(error: Option<&pingora_core::Error>, upstream_status: Option<u16>) -> bool {
-    ended_by_client_origin(error_origin(error), upstream_status)
+    ended_by_client_origin(error.map(error_origin), upstream_status)
 }
 
 /// Whether the request ended on the client side before the upstream
@@ -131,14 +127,14 @@ pub(in crate::http) fn ended_by_client_origin(error: Option<ErrorOrigin>, upstre
 
 /// The origin of a Pingora error, as passive health classifies it.
 #[cfg(feature = "pingora")]
-fn error_origin(error: Option<&pingora_core::Error>) -> Option<ErrorOrigin> {
-    error.map(|e| {
-        if matches!(e.esource(), pingora_core::ErrorSource::Downstream) {
-            ErrorOrigin::Downstream
-        } else {
-            ErrorOrigin::Other
-        }
-    })
+pub(super) fn error_origin(error: &pingora_core::Error) -> ErrorOrigin {
+    if *error.etype() == crate::http::body_limit::PINGORA_RESPONSE_SIZE_LIMIT {
+        ErrorOrigin::Local
+    } else if matches!(error.esource(), pingora_core::ErrorSource::Downstream) {
+        ErrorOrigin::Downstream
+    } else {
+        ErrorOrigin::Other
+    }
 }
 
 /// Apply passive health threshold for a single endpoint observation.

@@ -32,15 +32,18 @@ use super::{
     upload::{Flush, Upload, UploadEnd},
     upstream::record_attempt_failure,
 };
-use crate::http::pingora::{
-    handler::{
-        bandwidth::{cancel_upload_hold, release_upload, upload_release_at},
-        health_util::ErrorOrigin,
-        hop_by_hop::strip_reserved_internal_header_map,
-        response_body_filter::run_response_body,
-        response_trailer_filter, response_trailers,
+use crate::http::{
+    body_limit::ResponseBodyError,
+    pingora::{
+        handler::{
+            bandwidth::{cancel_upload_hold, release_upload, upload_release_at},
+            health_util::ErrorOrigin,
+            hop_by_hop::strip_reserved_internal_header_map,
+            response_body_filter::run_response_body,
+            response_trailer_filter, response_trailers,
+        },
+        metrics,
     },
-    metrics,
 };
 
 // -----------------------------------------------------------------------------
@@ -397,7 +400,10 @@ impl Relaying {
 /// # Errors
 ///
 /// Returns why a filter aborted the response.
-pub(super) async fn final_frames(flight: &mut Flight, session: &mut HyperSession) -> Result<FinalFrames, String> {
+pub(super) async fn final_frames(
+    flight: &mut Flight,
+    session: &mut HyperSession,
+) -> Result<FinalFrames, ResponseBodyError> {
     let mut frames = Box::pin(take_trailers(flight, session)).await?;
     if !flight.ctx.response_delivery_complete {
         Box::pin(run_response_body(
@@ -413,7 +419,7 @@ pub(super) async fn final_frames(flight: &mut Flight, session: &mut HyperSession
 
 /// Retain final body bytes alongside forwarded trailers, or replace the
 /// trailers when a filter deliberately converts them into body bytes.
-async fn take_trailers(flight: &mut Flight, session: &mut HyperSession) -> Result<FinalFrames, String> {
+async fn take_trailers(flight: &mut Flight, session: &mut HyperSession) -> Result<FinalFrames, ResponseBodyError> {
     let Some(mut trailers) = session.take_trailers() else {
         return Ok(FinalFrames::default());
     };
@@ -477,7 +483,7 @@ enum Ended {
     Downstream(Failure),
 
     /// A response body filter aborted the response.
-    Filter(String),
+    Filter(ResponseBodyError),
 
     /// The body ended and the client has all of it.
     Finished,
@@ -628,9 +634,14 @@ fn settle(flight: &mut Flight, session: &mut HyperSession, ended: &Ended) -> boo
             false
         },
         Ended::Filter(reason) => {
-            error!(reason = reason.as_str(), "response body filter aborted the response");
-            flight.ctx.stamp_error_type(metrics::ERROR_TYPE_INTERNAL);
-            flight.error = Some(ErrorOrigin::Other);
+            flight.ctx.stamp_error_type(reason.error_type());
+            flight.error = Some(match reason {
+                ResponseBodyError::SizeLimit => ErrorOrigin::Local,
+                ResponseBodyError::Filter(detail) => {
+                    error!(reason = detail.as_str(), "response body filter aborted the response");
+                    ErrorOrigin::Other
+                },
+            });
             false
         },
         Ended::Upstream(failure) | Ended::Downstream(failure) => {
@@ -768,11 +779,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn response_size_limit_after_commit_records_a_local_error_without_reusing_the_connection() {
+        let (_upstream, _connector, mut session) = answered(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok").await;
+        let mut flight = Flight::for_tests(empty_pipeline());
+        flight.written_status = 201;
+
+        let reusable = settle(&mut flight, &mut session, &Ended::Filter(ResponseBodyError::SizeLimit));
+
+        assert!(!reusable, "an interrupted response cannot return to the pool");
+        assert_eq!(flight.written_status, 201);
+        assert_eq!(flight.ctx.error_type, Some("response_size_limit"));
+        assert_eq!(flight.error, Some(ErrorOrigin::Local));
+    }
+
+    #[tokio::test]
     async fn failing_body_filter_is_recorded_as_internal() {
         let (_upstream, _connector, mut session) = answered(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok").await;
         let mut flight = Flight::for_tests(empty_pipeline());
 
-        let reusable = settle(&mut flight, &mut session, &Ended::Filter("broke".to_owned()));
+        let error = Ended::Filter(ResponseBodyError::Filter("broke".to_owned()));
+        let reusable = settle(&mut flight, &mut session, &error);
 
         assert!(!reusable, "an aborted body leaves the connection unusable");
         assert_eq!(flight.error, Some(ErrorOrigin::Other), "the proxy ended the request");

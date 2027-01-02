@@ -83,17 +83,20 @@ fn response_release_prefix_and_tail_progress_before_ceiling_aborts() {
     let (backend_port, backend_thread) = spawn_raw_http_backend(move |mut stream| {
         read_http_request(&mut stream);
         stream
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 49152\r\nConnection: close\r\n\r\n")
+            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
             .unwrap();
-        stream.write_all(&vec![b'a'; CHUNK]).unwrap();
-        stream.flush().unwrap();
+        let mut send_chunk = |byte| -> std::io::Result<()> {
+            write!(stream, "{CHUNK:x}\r\n")?;
+            stream.write_all(&vec![byte; CHUNK])?;
+            stream.write_all(b"\r\n")?;
+            stream.flush()
+        };
+        send_chunk(b'a').unwrap();
         wait_for_prefix(&backend_observations);
         continue_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        stream.write_all(&vec![b'b'; CHUNK]).unwrap();
-        stream.flush().unwrap();
+        send_chunk(b'b').unwrap();
         continue_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        // The crossing chunk must be withheld after Release.
-        let _result = stream.write_all(&vec![b'c'; CHUNK]);
+        let _result = send_chunk(b'c').and_then(|()| stream.write_all(b"0\r\n\r\n"));
     });
     let config = release_config(backend_port, 32_768);
     let registry = release_registry(Direction::Response, &observations);
@@ -130,10 +133,7 @@ fn response_release_prefix_and_tail_progress_before_ceiling_aborts() {
         body, expected,
         "overflow must not duplicate or forward the crossing chunk"
     );
-    assert_eq!(
-        result.completion, None,
-        "declared Content-Length cannot complete: {result:?}"
-    );
+    assert_eq!(result.completion, None, "chunked delivery cannot complete: {result:?}");
     assert!(
         result.abort.is_some(),
         "the truncated response must be observable: {result:?}"

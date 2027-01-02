@@ -472,6 +472,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn response_size_limit_overrides_explicit_and_reused_connection_retries() {
+        use pingora_proxy::ProxyHttp as _;
+
+        let handler = handler_for_retry_tests();
+        let (_client, stream) = tokio::io::duplex(1024);
+        let mut session = pingora_proxy::Session::new_h1(Box::new(stream));
+        let peer = pingora_core::upstreams::peer::HttpPeer::new("127.0.0.1:80", false, String::new());
+        let mut ctx = PingoraRequestCtx::default();
+        ctx.request_is_idempotent = true;
+        for retry in [
+            pingora_core::RetryType::Decided(true),
+            pingora_core::RetryType::ReusedOnly,
+        ] {
+            let mut error = crate::http::body_limit::ResponseBodyError::SizeLimit.into_pingora();
+            error.retry = retry;
+            let error = handler.error_while_proxy(&peer, &mut session, error, &mut ctx, true);
+            assert!(!error.retry(), "a local cap never triggers replay");
+            assert_eq!(ctx.retries, 0, "the retry budget stays intact");
+            assert!(
+                handler.suppress_error_log(&session, &ctx, &error),
+                "completion reports the limit once"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn stale_connection_replays_stop_at_the_attempt_cap() {
         use pingora_proxy::ProxyHttp as _;
 
@@ -860,6 +886,33 @@ mod tests {
             !entry.endpoints()[0].is_healthy(),
             "a downstream error with an upstream 503 must still mark the endpoint unhealthy"
         );
+    }
+
+    #[test]
+    fn response_size_limit_preserves_failure_streaks_and_counts_real_upstream_errors() {
+        let (pipeline, mut ctx) = make_passive_scenario(Some(2), Some(1));
+        let registry = pipeline.health_registry().unwrap();
+        let endpoint = &registry.get("test-cluster").unwrap().endpoints()[0];
+        let overflow = crate::http::body_limit::ResponseBodyError::SizeLimit.into_pingora();
+
+        ctx.upstream_response_status = Some(500);
+        health_util::record_passive_health(&pipeline, None, &ctx);
+        ctx.upstream_response_status = Some(200);
+        health_util::record_passive_health(&pipeline, Some(&overflow), &ctx);
+        assert!(endpoint.is_healthy(), "a local limit cannot eject the endpoint");
+
+        ctx.upstream_response_status = Some(503);
+        health_util::record_passive_health(&pipeline, Some(&overflow), &ctx);
+        assert!(
+            !endpoint.is_healthy(),
+            "both upstream failures count across the skipped observation"
+        );
+
+        ctx.upstream_response_status = Some(200);
+        health_util::record_passive_health(&pipeline, Some(&overflow), &ctx);
+        assert!(!endpoint.is_healthy(), "a local failure cannot heal the endpoint");
+        health_util::record_passive_health(&pipeline, None, &ctx);
+        assert!(endpoint.is_healthy(), "a normal success can heal the endpoint");
     }
 
     #[test]
@@ -1616,6 +1669,43 @@ mod tests {
         assert_eq!(get("otel.status_code"), "\"ERROR\"", "5xx must set otel error status");
         assert_eq!(get("upstream.address"), "\"10.0.0.1:80\"");
         assert_eq!(get("upstream.cluster"), "\"api-cluster\"");
+    }
+
+    #[test]
+    fn response_size_limit_marks_the_request_span_without_changing_the_status() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let capture = RecordCapture::default();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let mut ctx = PingoraRequestCtx::default();
+        ctx.stamp_error_type(metrics::ERROR_TYPE_RESPONSE_SIZE_LIMIT);
+        ctx.request_span = tracing::info_span!(
+            "test_span",
+            "http.response.status_code" = tracing::field::Empty,
+            "otel.status_code" = tracing::field::Empty,
+            "error.type" = tracing::field::Empty,
+        );
+
+        span_util::record_response_span_fields(Some(http::StatusCode::CREATED), "GET", None, &ctx);
+
+        let captured = capture.0.lock().expect("capture lock");
+        assert!(
+            captured
+                .iter()
+                .any(|(key, value)| key == "http.response.status_code" && value == "201")
+        );
+        assert!(
+            captured
+                .iter()
+                .any(|(key, value)| key == "otel.status_code" && value == r#""ERROR""#)
+        );
+        assert!(
+            captured
+                .iter()
+                .any(|(key, value)| key == "error.type" && value == r#""response_size_limit""#)
+        );
     }
 
     #[test]

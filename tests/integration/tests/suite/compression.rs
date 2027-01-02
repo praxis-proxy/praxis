@@ -383,7 +383,7 @@ fn gzip_response_ceiling_counts_upstream_content_before_encoding() {
 
     const LIMIT: usize = 262_144;
     for compressible in [true, false] {
-        for length in [LIMIT, LIMIT + 1] {
+        for (length, chunked) in [(LIMIT, false), (LIMIT + 1, false), (LIMIT + 1, true)] {
             let body: String = if compressible {
                 "a".repeat(length)
             } else {
@@ -393,9 +393,15 @@ fn gzip_response_ceiling_counts_upstream_content_before_encoding() {
                     .map(|byte| char::from(b'!' + byte % 90))
                     .collect()
             };
-            let backend = Backend::fixed(&body)
-                .header("Content-Type", "text/plain")
-                .start_with_shutdown();
+            let backend = if chunked {
+                Backend::chunked(vec![body.clone()])
+                    .header("Content-Type", "text/plain")
+                    .start_with_shutdown()
+            } else {
+                Backend::fixed(&body)
+                    .header("Content-Type", "text/plain")
+                    .start_with_shutdown()
+            };
             let yaml = format!(
                 "body_limits:\n  max_response_bytes: {LIMIT}\n{}",
                 regression_yaml(free_port(), backend.port(), "probe", "min_size_bytes: 1")
@@ -413,13 +419,15 @@ fn gzip_response_ceiling_counts_upstream_content_before_encoding() {
                 wire.extend_from_slice(chunk);
                 Ok(())
             });
-            assert_eq!(result.status, Some(200));
-            assert!(
-                result
-                    .headers
-                    .iter()
-                    .any(|(name, value)| name == "content-encoding" && value == "gzip")
-            );
+            if length == LIMIT || chunked {
+                assert_eq!(result.status, Some(200));
+                assert!(
+                    result
+                        .headers
+                        .iter()
+                        .any(|(name, value)| name == "content-encoding" && value == "gzip")
+                );
+            }
             if length == LIMIT {
                 assert_eq!(result.completion, Some(H1Completion::Chunked), "{result:?}");
                 let decoded = Algorithm::Gzip.decompressor(true).unwrap().encode(&wire, true).unwrap();
@@ -432,11 +440,14 @@ fn gzip_response_ceiling_counts_upstream_content_before_encoding() {
                         "the second fixture must remain relatively incompressible"
                     );
                 }
-            } else {
+            } else if chunked {
                 assert!(
                     result.completion.is_none(),
-                    "over-limit upstream content cannot complete: {result:?}"
+                    "an unknown-length overflow must abort: {result:?}"
                 );
+            } else {
+                assert_eq!(result.status, Some(502), "check the declared length before compression");
+                praxis_test_utils::assert_buffered_response_rejected(&result, &wire);
             }
             let (headers, clean) = send_and_read_body(proxy.addr(), "/static", None);
             assert_eq!(parse_status(&headers), 200);
