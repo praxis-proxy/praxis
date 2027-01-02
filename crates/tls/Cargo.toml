@@ -21,9 +21,14 @@ config-reload = ["dep:arc-swap", "dep:notify", "dep:openssl", "dep:tokio"]
 spiffe = ["dep:spiffe"]
 # Expose test utilities for benchmarks.
 bench-utils = ["dep:rcgen", "dep:tempfile"]
+# Certificate minting for TLS interception in forward-proxy tunnels: the
+# interception CA, the leaf minter and cache, and the tunnel's cert resolver.
+# Off by default; experimental.
+tunnel-intercept = ["dep:lru", "dep:openssl", "dep:tokio"]
 
 [dependencies]
 arc-swap = { workspace = true, optional = true }
+lru = { workspace = true, optional = true }
 notify = { workspace = true, optional = true }
 openssl = { workspace = true, optional = true }
 rcgen = { workspace = true, optional = true }
