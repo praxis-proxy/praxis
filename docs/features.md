@@ -145,11 +145,11 @@ Runtime filters:
 
 ## Operations
 
-- **Dynamic configuration reload**: when the config file changes, filter
-  pipelines, routes, endpoints, health checks, and rate limits swap
-  atomically. In-flight requests finish on the old pipeline; invalid configs
-  are rejected and logged. Changes that need a restart (listener topology, TLS
-  toggle, protocol type) are logged as warnings.
+- [Dynamic configuration reload][reload] updates routes, endpoints, health
+  checks and rate limits per listener. In-flight requests finish on the old
+  pipeline. Invalid configs leave the previous pipelines in place.
+- [High availability on Kubernetes](operating/high-availability.md) covers
+  readiness, rolling updates and per-replica state.
 - **Configuration validation**: `--validate` checks a config without
   starting; `--dump` prints the effective config with defaults applied
 - **Graceful shutdown**: configurable drain timeout
@@ -161,10 +161,12 @@ Runtime filters:
   image, checked with Red Hat's scanner on every pull request;
   `PRAXIS_REQUIRE_FIPS` refuses to start outside FIPS mode. See
   [FIPS 140-3](operating/fips.md).
-- **Runtime key-value stores**: in-memory caches that filters create at
-  runtime, with an admin API (GET/PUT/DELETE), exact/prefix/suffix/regex
-  matching, and a pluggable `KvBackend` trait. Meant for operational overrides
-  (routing tables, feature flags), not durable storage.
+- [Runtime key-value stores](operating/configuration.md#key-value-stores)
+  let embedders register caches for operational overrides. Filters can use
+  exact, prefix, suffix or regex matching. The admin API reads and updates
+  existing stores.
+
+[reload]: operating/configuration.md#dynamic-configuration-reload
 
 ## Protocols
 

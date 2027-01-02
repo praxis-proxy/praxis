@@ -200,6 +200,9 @@ plaintext, and is for development and testing only.
 
 ### Kubernetes
 
+See [High availability on Kubernetes](high-availability.md) for probe ports,
+draining, config distribution and routing to Services.
+
 - Set `runAsNonRoot: true` and `readOnlyRootFilesystem: true` in the pod
   security context.
 - Restrict traffic with `NetworkPolicy`.

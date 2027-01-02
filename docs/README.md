@@ -25,6 +25,8 @@ Sections follow the order of a first deployment.
 - [Production-Readiness Checklist](operating/production-readiness.md):
   pre-launch checklist across build, security, traffic, observability, and
   capacity
+- [High availability on Kubernetes](operating/high-availability.md) covers
+  pod shutdown, config changes and per-replica state
 - [Configuration](operating/configuration.md):
   YAML config, listeners, chains, runtime
 - [Rehearse a Reload](operating/reload.md):
