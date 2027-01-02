@@ -41,7 +41,8 @@
 //! Built-in filters live under [`builtins`], organized by protocol and
 //! category.
 //! - [`service`]: registry-managed service instances — capability-isolated [`ServiceHandle`]s and late-bound
-//!   [`ServiceRef`]s with health snapshots and lease-based retirement.
+//!   [`ServiceRef`]s with health snapshots, lease-based retirement, and a stop executor bounded by one shared cleanup
+//!   budget.
 
 mod actions;
 mod any_filter;
@@ -232,8 +233,8 @@ pub use route_decision::{
     RouteDecisionError, RouteDecisionPublisher,
 };
 pub use service::{
-    BoxFuture, HealthFreshness, HealthSnapshot, Service, ServiceHandle, ServiceHealth, ServiceLease, ServiceNotActive,
-    ServiceReason, ServiceRef, StopContext, StopError,
+    BoxFuture, HealthFreshness, HealthSnapshot, RuntimeMode, Service, ServiceCtx, ServiceHandle, ServiceHealth,
+    ServiceLease, ServiceNotActive, ServiceReason, ServiceRef, ServiceRuntime, StopContext, StopError, StopOutcome,
 };
 #[cfg(feature = "bandwidth")]
 pub use tcp_filter::TcpConnectState;

@@ -12,9 +12,9 @@
 //! declares at build time; it resolves to the handle only once the registry
 //! activates the service.
 //!
-//! `StopContext` and `StopError` are the shells that give [`Service::on_stop`]
-//! its exact final signature; the service runtime (S1-3) moves them into their
-//! own `stop` module and fills them in.
+//! The stop hook registered via [`Service::on_stop`] is driven by the service
+//! registry's stop executor (see [`super::stop`]), which hands the hook a
+//! [`StopContext`] bounded by the instance's stop budget.
 
 use std::{
     ops::Deref,
@@ -24,8 +24,9 @@ use std::{
 };
 
 use super::{
-    health::{HealthModel, HealthSnapshot, ServiceHealth, ServiceReason},
+    health::{HealthModel, HealthSnapshot, ServiceHealth},
     lease::{LeaseTracker, ServiceLease},
+    stop::{StopContext, StopError},
 };
 
 /// A boxed, `Send` future, as produced by service stop hooks.
@@ -34,42 +35,6 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Boxed stop hook registered via [`Service::on_stop`].
 pub(crate) type StopCallback<T> =
     Box<dyn FnOnce(Arc<T>, StopContext) -> BoxFuture<'static, Result<(), StopError>> + Send + Sync>;
-
-/// Context handed to a service's stop hook when it runs at retirement.
-///
-/// S1-2 ships this shell so [`Service::on_stop`] has its exact final
-/// signature; the service runtime (S1-3) replaces it with the real context
-/// carrying the stop deadline, progress sink, and cancellation token.
-#[derive(Clone)]
-pub struct StopContext {
-    /// Prevents external construction outside `service`.
-    _private: (),
-}
-
-/// Why a service stop hook failed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StopError {
-    /// Open, secret-free reason for the failure.
-    reason: ServiceReason,
-}
-
-impl StopError {
-    /// A stop failure with the given reason.
-    #[must_use]
-    pub fn new(reason: ServiceReason) -> Self {
-        Self { reason }
-    }
-
-    /// The open, secret-free reason the stop hook failed.
-    #[expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "`&self` accessor matches the frozen cross-task contract"
-    )]
-    #[must_use]
-    pub fn reason(&self) -> ServiceReason {
-        self.reason
-    }
-}
 
 /// The named service has not been activated yet.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -143,8 +108,9 @@ impl<T: Send + Sync + 'static> Service<T> {
     /// Register the stop hook to run at retirement.
     ///
     /// The hook receives the payload and a [`StopContext`], and reports
-    /// success or a secret-free [`StopError`] reason. The service runtime
-    /// (S1-3) drives it; in S1-2 it is carried through activation unchanged.
+    /// success or a secret-free [`StopError`] reason. The service registry's
+    /// stop executor drives it at retirement, bounded by the instance's stop
+    /// budget; until then it is carried through activation unchanged.
     #[must_use]
     pub fn on_stop<F>(self, stop: F) -> Self
     where
@@ -324,7 +290,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::service::health::HealthFreshness;
+    use crate::service::health::{HealthFreshness, ServiceReason};
 
     /// Minimal upstream-ish payload shared by the handle tests.
     struct Upstream {

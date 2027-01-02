@@ -9,8 +9,13 @@
 //! are capability-isolated: they expose the domain payload and health readers
 //! only, while the lease tracker keeps an instance from being retired until
 //! the last handle drops.
+//!
+//! Instance lifecycle runs through the other pieces here: [`ServiceCtx`]
+//! spawns an instance's background tasks into a cleanup scope that teardown
+//! drains within one stop budget ([`stop`]), on the runtime the host or the
+//! registry owns ([`runtime`]).
 
-// The service registry (S1-4/S2-1) is the production caller of this
+// The service registry (S2-1/S2-2) is the production caller of this
 // crate-private activation and lease seam. Until it lands, the unit tests are
 // the only callers, so dead-code analysis would flag the seam in the non-test
 // build; the expectation is confined to that build so test builds do not see
@@ -20,10 +25,16 @@
     expect(dead_code, reason = "registry is the production caller from S1-4 on")
 )]
 
+pub mod cleanup;
 pub mod handle;
 pub mod health;
 pub mod lease;
+pub mod runtime;
+pub mod stop;
 
-pub use handle::{BoxFuture, Service, ServiceHandle, ServiceNotActive, ServiceRef, StopContext, StopError};
+pub use cleanup::ServiceCtx;
+pub use handle::{BoxFuture, Service, ServiceHandle, ServiceNotActive, ServiceRef};
 pub use health::{HealthFreshness, HealthSnapshot, ServiceHealth, ServiceReason};
 pub use lease::ServiceLease;
+pub use runtime::{RuntimeMode, ServiceRuntime};
+pub use stop::{StopContext, StopError, StopOutcome};
