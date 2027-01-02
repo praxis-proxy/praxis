@@ -107,8 +107,14 @@ pub(crate) struct WatcherParams {
     /// re-applied on every reload so downstream extensions survive reloads.
     pub(crate) pipeline_composition: PipelineComposition,
 
-    /// Token for clean watcher shutdown.
+    /// Token for clean watcher shutdown; doubles as the cancellation the
+    /// service registry's `prepare` observes, so process exit interrupts an
+    /// in-flight reload immediately.
     pub(crate) shutdown: CancellationToken,
+
+    /// The server's lazily-constructed service registry, shared with startup
+    /// and shutdown.
+    pub(crate) service_registry: Arc<crate::reload::ServiceRegistrySlot>,
 
     /// Shared sub-request client for iterative sub-requests.
     pub(crate) subrequest_client: praxis_core::subrequest::SubRequestClient,
@@ -169,7 +175,7 @@ async fn watch_loop(params: WatcherParams) {
         watched_directories = watch_dirs.len(),
         "config file watcher started",
     );
-    run_event_loop(&mut rx, params).await;
+    Box::pin(run_event_loop(&mut rx, params)).await;
 }
 
 /// How long remains before another reload attempt is allowed.
@@ -237,7 +243,10 @@ async fn run_event_loop(rx: &mut mpsc::Receiver<()>, params: WatcherParams) {
         params.log_level.as_ref(),
         &params.pipeline_composition,
         params.job_handle.as_ref(),
-    );
+        &params.service_registry,
+        &params.shutdown,
+    )
+    .await;
     // A change seen while backing off is remembered rather than dropped,
     // and retried when the window expires. The filesystem will not
     // re-notify us about an edit we already consumed. A failed startup
@@ -289,7 +298,10 @@ async fn run_event_loop(rx: &mut mpsc::Receiver<()>, params: WatcherParams) {
             params.log_level.as_ref(),
             &params.pipeline_composition,
             params.job_handle.as_ref(),
-        );
+            &params.service_registry,
+            &params.shutdown,
+        )
+        .await;
         update_reload_backoff(ok, &mut consecutive_failures, &mut last_failure);
         // Cleared on success; a failed attempt stays pending so the timer
         // arm retries it once the (now longer) backoff window elapses.
@@ -323,18 +335,21 @@ fn update_reload_backoff(ok: bool, consecutive_failures: &mut u32, last_failure:
 ///
 /// Returns `true` when the reload succeeds or when content is unchanged
 /// (no-op). Returns `false` on any error (read, parse, pipeline build).
+/// `service_registry` provisions the next service generation;
+/// `watcher_shutdown` cancels an in-flight provisioning when the server
+/// exits.
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "orchestration function"
 )]
-fn handle_reload(
+async fn handle_reload(
     config_path: &std::path::Path,
     referenced_files: &[PathBuf],
     current_config: &mut Config,
     content_hash: &mut u64,
     registry: &FilterRegistry,
-    pipelines: &impl ReloadTarget,
+    pipelines: &(impl ReloadTarget + Sync),
     listener_meta: &praxis_protocol::http::health::ListenerMetaStore,
     cluster_meta: &praxis_protocol::http::health::ClusterMetaStore,
     health_shutdown: &Arc<Mutex<CancellationToken>>,
@@ -346,6 +361,8 @@ fn handle_reload(
     log_level: Option<&Arc<praxis_core::logging::LogLevelState>>,
     composition: &PipelineComposition,
     job_handle: Option<&praxis_filter::jobs::JobHandle>,
+    service_registry: &Arc<crate::reload::ServiceRegistrySlot>,
+    watcher_shutdown: &CancellationToken,
 ) -> bool {
     let content = match praxis_core::config::read_config_file(config_path) {
         Ok(contents) => contents,
@@ -388,7 +405,7 @@ fn handle_reload(
         },
     };
 
-    match reload_pipelines(
+    match Box::pin(reload_pipelines(
         &new_config,
         current_config,
         registry,
@@ -404,7 +421,11 @@ fn handle_reload(
         log_level,
         composition,
         job_handle,
-    ) {
+        service_registry,
+        watcher_shutdown,
+    ))
+    .await
+    {
         Ok(()) => {
             *current_config = new_config;
             *content_hash = new_hash;
@@ -665,6 +686,69 @@ pub(crate) fn composite_hash(main: &str, referenced: &[PathBuf]) -> u64 {
 )]
 mod tests {
     use super::*;
+
+    /// Drive the async [`super::handle_reload`] on a throwaway runtime, with
+    /// a fresh service-registry slot and shutdown token.
+    ///
+    /// Mirrors the pre-services synchronous signature so existing watcher
+    /// tests keep exercising the same seam.
+    #[expect(clippy::too_many_arguments, reason = "mirrors handle_reload")]
+    fn handle_reload(
+        config_path: &std::path::Path,
+        referenced_files: &[PathBuf],
+        current_config: &mut Config,
+        content_hash: &mut u64,
+        registry: &FilterRegistry,
+        pipelines: &(impl ReloadTarget + Sync),
+        listener_meta: &praxis_protocol::http::health::ListenerMetaStore,
+        cluster_meta: &praxis_protocol::http::health::ClusterMetaStore,
+        health_shutdown: &Arc<Mutex<CancellationToken>>,
+        health_lifecycle: Option<&HealthTaskLifecycle>,
+        kv_stores: &praxis_core::kv::KvStoreRegistry,
+        session_stores: &Arc<praxis_filter::SessionStoreRegistry>,
+        slow_start_registry: &Arc<praxis_filter::SlowStartRegistry>,
+        subrequest_client: &praxis_core::subrequest::SubRequestClient,
+        log_level: Option<&Arc<praxis_core::logging::LogLevelState>>,
+        composition: &PipelineComposition,
+        job_handle: Option<&praxis_filter::jobs::JobHandle>,
+    ) -> bool {
+        let slot = fresh_service_slot();
+        let token = CancellationToken::new();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(super::handle_reload(
+            config_path,
+            referenced_files,
+            current_config,
+            content_hash,
+            registry,
+            pipelines,
+            listener_meta,
+            cluster_meta,
+            health_shutdown,
+            health_lifecycle,
+            kv_stores,
+            session_stores,
+            slow_start_registry,
+            subrequest_client,
+            log_level,
+            composition,
+            job_handle,
+            &slot,
+            &token,
+        ))
+    }
+
+    /// A slot over an empty factory registry, for watcher tests without
+    /// services.
+    fn fresh_service_slot() -> Arc<crate::reload::ServiceRegistrySlot> {
+        Arc::new(crate::reload::ServiceRegistrySlot::new(
+            PipelineComposition::default().shared_service_factories(),
+            2,
+        ))
+    }
 
     #[test]
     fn rescan_event_triggers_without_paths() {
@@ -1211,6 +1295,7 @@ mod tests {
             ),
             registry,
             shutdown: shutdown.clone(),
+            service_registry: fresh_service_slot(),
             subrequest_client: praxis_core::subrequest::SubRequestClient::new(crate::test_support::connector(8)),
             log_level: None,
             pipeline_composition: PipelineComposition::default(),
@@ -1268,6 +1353,7 @@ mod tests {
             ),
             registry: Arc::clone(&registry),
             shutdown: shutdown.clone(),
+            service_registry: fresh_service_slot(),
             subrequest_client: praxis_core::subrequest::SubRequestClient::new(crate::test_support::connector(8)),
             log_level: None,
             pipeline_composition: PipelineComposition::default(),
@@ -1333,6 +1419,7 @@ mod tests {
             ),
             registry: Arc::clone(&registry),
             shutdown: shutdown.clone(),
+            service_registry: fresh_service_slot(),
             subrequest_client: praxis_core::subrequest::SubRequestClient::new(crate::test_support::connector(8)),
             log_level: None,
             pipeline_composition: PipelineComposition::default(),
@@ -1428,6 +1515,7 @@ mod tests {
             ),
             registry,
             shutdown: shutdown.clone(),
+            service_registry: fresh_service_slot(),
             subrequest_client: praxis_core::subrequest::SubRequestClient::new(crate::test_support::connector(8)),
             log_level: None,
             pipeline_composition: PipelineComposition::default(),
@@ -1505,6 +1593,7 @@ mod tests {
             ),
             registry: Arc::clone(&registry),
             shutdown: shutdown.clone(),
+            service_registry: fresh_service_slot(),
             subrequest_client: praxis_core::subrequest::SubRequestClient::new(crate::test_support::connector(8)),
             log_level: None,
             pipeline_composition: PipelineComposition::default(),
@@ -1584,6 +1673,7 @@ mod tests {
             ),
             registry: Arc::clone(&registry),
             shutdown: shutdown.clone(),
+            service_registry: fresh_service_slot(),
             subrequest_client: praxis_core::subrequest::SubRequestClient::new(crate::test_support::connector(8)),
             log_level: None,
             pipeline_composition: PipelineComposition::default(),
@@ -1662,6 +1752,7 @@ mod tests {
             ),
             registry: Arc::clone(&registry),
             shutdown: shutdown.clone(),
+            service_registry: fresh_service_slot(),
             subrequest_client: praxis_core::subrequest::SubRequestClient::new(crate::test_support::connector(8)),
             log_level: None,
             pipeline_composition: PipelineComposition::default(),
@@ -1833,6 +1924,7 @@ mod tests {
             ),
             registry: Arc::clone(&registry),
             shutdown: shutdown.clone(),
+            service_registry: fresh_service_slot(),
             subrequest_client: praxis_core::subrequest::SubRequestClient::new(crate::test_support::connector(8)),
             log_level: None,
             pipeline_composition: PipelineComposition::default(),

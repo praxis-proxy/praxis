@@ -31,7 +31,7 @@ use std::{
 
 use arc_swap::{ArcSwap, Guard};
 use praxis_core::config::ProtocolKind;
-use praxis_filter::{FilterPipeline, FilterRegistry};
+use praxis_filter::{FilterPipeline, FilterRegistry, ServiceGeneration};
 
 use crate::http::pingora::health::ListenerMeta;
 
@@ -55,6 +55,9 @@ use crate::http::pingora::health::ListenerMeta;
 pub struct ServingSnapshot {
     /// Monotonic generation counter, advanced by every publication.
     pub generation_id: u64,
+    /// The service generation this snapshot serves, so traffic, readiness,
+    /// and admin views observe one atomic generation.
+    pub services: Arc<ServiceGeneration>,
     /// Bound listener name -> serving pipeline, for admin introspection.
     pub pipelines: HashMap<String, Arc<FilterPipeline>>,
     /// Bound listener name -> transport and chain metadata, for `GET /api/pipelines`.
@@ -71,10 +74,14 @@ pub struct ServingSnapshot {
 
 impl ServingSnapshot {
     /// Empty snapshot stored at shutdown to release all pipeline leases.
+    ///
+    /// The service generation is empty too, so the snapshot holds no service
+    /// leases after the store.
     #[must_use]
     pub fn empty(generation_id: u64) -> Self {
         Self {
             generation_id,
+            services: Arc::new(ServiceGeneration::empty(generation_id)),
             pipelines: HashMap::new(),
             listener_meta: HashMap::new(),
             usage: BTreeMap::new(),
@@ -141,6 +148,7 @@ impl From<Arc<FilterPipeline>> for ListenerPipelineHandle {
     fn from(pipeline: Arc<FilterPipeline>) -> Self {
         let snapshot = ServingSnapshot {
             generation_id: 0,
+            services: Arc::new(ServiceGeneration::empty(0)),
             pipelines: HashMap::new(),
             listener_meta: HashMap::new(),
             usage: BTreeMap::new(),
@@ -276,6 +284,26 @@ impl ListenerPipelines {
         protocols: HashMap<String, (ProtocolKind, bool)>,
         listener_meta: HashMap<String, ListenerMeta>,
     ) -> Self {
+        Self::with_serving_generation(
+            pipelines,
+            protocols,
+            listener_meta,
+            BTreeMap::new(),
+            Arc::new(ServiceGeneration::empty(0)),
+        )
+    }
+
+    /// [`Self::with_serving_state`] carrying the startup generation's service
+    /// usage and the service generation its pipelines were activated against,
+    /// so generation one already reflects the provisioned services.
+    #[must_use]
+    pub fn with_serving_generation(
+        pipelines: HashMap<String, Arc<FilterPipeline>>,
+        protocols: HashMap<String, (ProtocolKind, bool)>,
+        listener_meta: HashMap<String, ListenerMeta>,
+        usage: BTreeMap<String, BTreeSet<String>>,
+        services: Arc<ServiceGeneration>,
+    ) -> Self {
         let fallback = empty_fallback();
         let serving = Arc::new(ArcSwap::from_pointee(ServingSnapshot::empty(0)));
         let handles: HashMap<_, _> = pipelines
@@ -296,7 +324,7 @@ impl ListenerPipelines {
             handles,
             protocols,
         };
-        let snapshot = this.build_snapshot(1, pipelines, listener_meta, BTreeMap::new());
+        let snapshot = this.build_snapshot(1, services, pipelines, listener_meta, usage);
         this.serving.store(Arc::new(snapshot));
         this
     }
@@ -344,12 +372,19 @@ impl ListenerPipelines {
     /// `pipelines` must carry an entry for every bound listener (reload
     /// fills retained ones from the current snapshot first); entries for
     /// names without a bound handler are ignored, and a missing entry falls
-    /// back to the handle's empty pipeline. The dense slot vector is rebuilt
-    /// so every handle's index stays valid.
+    /// back to the handle's empty pipeline. `services` is the service
+    /// generation the pipelines were activated against, carried so readers
+    /// see one coherent generation. The dense slot vector is rebuilt so
+    /// every handle's index stays valid.
     #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one snapshot carries the whole serving generation"
+    )]
     pub fn build_snapshot(
         &self,
         generation_id: u64,
+        services: Arc<ServiceGeneration>,
         mut pipelines: HashMap<String, Arc<FilterPipeline>>,
         listener_meta: HashMap<String, ListenerMeta>,
         usage: BTreeMap<String, BTreeSet<String>>,
@@ -365,6 +400,7 @@ impl ListenerPipelines {
         }
         ServingSnapshot {
             generation_id,
+            services,
             pipelines: bound,
             listener_meta,
             usage,

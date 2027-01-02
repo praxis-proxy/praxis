@@ -3,13 +3,18 @@
 
 //! Hot config reload: validate, build, and atomically swap filter pipelines.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::{Arc, Mutex},
+};
 
 use praxis_core::{
     config::{Config, ProtocolKind},
     health::HealthRegistry,
 };
-use praxis_filter::{FilterPipeline, FilterRegistry};
+use praxis_filter::{
+    FilterPipeline, FilterRegistry, PreparedServiceGeneration, ServiceGeneration, ServiceRegistry, ValidatedServices,
+};
 use praxis_protocol::{ListenerPipelines, ServingSnapshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
@@ -23,7 +28,7 @@ use crate::reload_diagnostics::{
 };
 use crate::{
     composition::PipelineComposition,
-    pipelines::{PipelineCandidate, resolve_pipeline_candidate},
+    pipelines::{PipelineCandidate, activate_prepared, resolve_pipeline_candidate},
     reload_diagnostics::{
         log_config_change_audit, log_restart_required_changes, warn_insecure_option_escalations,
         warn_stateful_filter_reset,
@@ -130,8 +135,55 @@ impl ReloadTarget for WatcherReloadTarget {
     }
 }
 
+// -----------------------------------------------------------------------------
+// Service registry slot
+// -----------------------------------------------------------------------------
+
+pub(crate) use crate::pipelines::ServiceRegistrySlot;
+
+/// Prepare the next service generation against `slot`, constructing the
+/// registry on first use (crate-internal).
+///
+/// Returns `None` on the empty-generation fast path: no registry exists and
+/// nothing references services, so a services-free server stays free of the
+/// dedicated runtime thread. A registry that already exists is reused even
+/// with an empty reference set, so a reload that drops every reference still
+/// retires the previous generation.
+///
+/// # Errors
+///
+/// Returns the registry's [`praxis_filter::ServiceError`] (including
+/// `RestartRequired` and `Cancelled`) or the io error of constructing the
+/// registry's runtime.
+pub(crate) async fn prepare_services(
+    slot: &Arc<ServiceRegistrySlot>,
+    validated: ValidatedServices,
+    topological_refs: &[String],
+    retained_closure: &BTreeSet<String>,
+    cancel: &CancellationToken,
+) -> Result<Option<(Arc<ServiceRegistry>, PreparedServiceGeneration)>, Box<dyn std::error::Error + Send + Sync>> {
+    if topological_refs.is_empty() && slot.get().is_none() {
+        return Ok(None);
+    }
+    let registry = slot.ensure()?;
+    let prepared = registry
+        .prepare(validated, topological_refs, retained_closure, cancel)
+        .await?;
+    Ok(Some((registry, prepared)))
+}
+
 /// Validate a new config, rebuild pipelines, and atomically swap them
 /// into the running server.
+///
+/// The 5-step sequence: (1) reject restart-only changes, resolve the
+/// candidate pipelines against the validated `services:` section, and carry
+/// retained listeners' service references forward; (2) `prepare` the next
+/// service generation outside any publication lock; (3) activate each
+/// candidate pipeline against the candidate generation; (4) publish one
+/// `ServingSnapshot` under the reload target's revocable lock; (5) commit
+/// the service generation and retire what it replaced. `watcher_shutdown`
+/// interrupts an in-flight `prepare` `create` when the process exits; an
+/// uncommitted prepared generation rolls back every instance it created.
 ///
 /// On success, cancels old health check tasks and spawns replacements.
 /// On failure, logs the error and returns `Err` without modifying any
@@ -143,19 +195,22 @@ impl ReloadTarget for WatcherReloadTarget {
 /// construction, if it changes the protocol of a listener whose handler
 /// is already bound (that change takes effect only on restart), if its
 /// grouped TCP listeners are inconsistent, if it changes or removes a
-/// bound TCP listener's startup-captured settings, or if it changes a
+/// bound TCP listener's startup-captured settings, if it changes a
 /// bound listener's `forward_proxy` block or removes a listener that has
-/// one. The running server is unaffected.
+/// one, or if the service registry refuses the transition (for example
+/// `RestartRequired` for a retained listener's service). The running
+/// server is unaffected.
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
+    clippy::large_stack_frames,
     reason = "orchestration function"
 )]
-pub(crate) fn reload_pipelines(
+pub(crate) async fn reload_pipelines(
     new_config: &Config,
     old_config: &Config,
     registry: &FilterRegistry,
-    live: &impl ReloadTarget,
+    live: &(impl ReloadTarget + Sync),
     listener_meta: &praxis_protocol::http::health::ListenerMetaStore,
     cluster_meta: &praxis_protocol::http::health::ClusterMetaStore,
     health_shutdown: &Arc<Mutex<CancellationToken>>,
@@ -167,18 +222,41 @@ pub(crate) fn reload_pipelines(
     log_level: Option<&Arc<praxis_core::logging::LogLevelState>>,
     composition: &PipelineComposition,
     job_handle: Option<&praxis_filter::jobs::JobHandle>,
+    service_registry: &Arc<ServiceRegistrySlot>,
+    watcher_shutdown: &CancellationToken,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     info!("building new pipelines from reloaded config");
 
-    live.with_live(|live| {
-        reject_protocol_changes(new_config, live)?;
-        reject_tcp_group_changes(new_config, old_config)?;
-        #[cfg(feature = "udp-proxy")]
-        reject_udp_changes(new_config, old_config, live)?;
-        reject_forward_proxy_changes(new_config, old_config, live)?;
-        Ok(())
-    })
-    .inspect_err(|error| error!(%error, "config reload rejected; live state unchanged"))?;
+    // Step 1: reject restart-only changes, then carry the service
+    // references of retained listeners (bound but absent from the new
+    // config) forward from the live serving snapshot, and note which
+    // configured listeners actually have a bound handler to serve them.
+    let (retained_refs, bound_listeners) = live
+        .with_live(|live| {
+            reject_protocol_changes(new_config, live)?;
+            reject_tcp_group_changes(new_config, old_config)?;
+            #[cfg(feature = "udp-proxy")]
+            reject_udp_changes(new_config, old_config, live)?;
+            reject_forward_proxy_changes(new_config, old_config, live)?;
+            let bound_listeners: std::collections::HashSet<String> = live.listener_names().map(str::to_owned).collect();
+            Ok((
+                retained_service_refs(new_config, &live.snapshot_full()),
+                bound_listeners,
+            ))
+        })
+        .inspect_err(|error| error!(%error, "config reload rejected; live state unchanged"))?;
+
+    // A retained listener keeps serving its old pipeline, so the services it
+    // references must stay declared: dropping one would retire an instance
+    // a live pipeline still leases.
+    if let Some(service) = retained_refs
+        .iter()
+        .find(|service| !new_config.services.instances.contains_key(*service))
+    {
+        return Err(Box::new(praxis_filter::ServiceError::RestartRequired {
+            reason: format!("service '{service}' is referenced by a retained listener; removing it requires a restart"),
+        }));
+    }
 
     let new_ceiling = new_config
         .body_limits
@@ -192,7 +270,9 @@ pub(crate) fn reload_pipelines(
     let slow_start_generation = slow_start_registry.enter_generation();
     let candidate_session_stores = Arc::new(session_stores.candidate());
     let PipelineCandidate {
-        pipelines: new_pipelines,
+        pipelines: prepared_pipelines,
+        validated,
+        usage: candidate_usage,
         health_registry,
     } = match resolve_pipeline_candidate(
         new_config,
@@ -204,12 +284,35 @@ pub(crate) fn reload_pipelines(
         composition,
         job_handle,
     ) {
-        Ok(pipelines) => pipelines,
+        Ok(candidate) => candidate,
         Err(err) => {
             error!(error = %err, "config reload failed: pipeline build error");
             return Err(err);
         },
     };
+
+    // An unbound listener (new in the YAML, no bound handler until restart)
+    // neither starts the services it references nor enters the usage ledger:
+    // its pipeline never serves, so its references are dropped here and its
+    // prepared pipeline is never activated.
+    let candidate_usage: BTreeMap<String, BTreeSet<String>> = candidate_usage
+        .into_iter()
+        .filter_map(|(service, listeners)| {
+            let bound: BTreeSet<String> = listeners
+                .into_iter()
+                .filter(|name| bound_listeners.contains(name))
+                .collect();
+            if bound.is_empty() { None } else { Some((service, bound)) }
+        })
+        .collect();
+
+    // Services held only by a retained listener stay in the candidate
+    // generation, and their closure (including dependencies) must not be
+    // restarted while the retained pipeline serves through them.
+    let mut direct_refs: BTreeSet<String> = candidate_usage.keys().cloned().collect();
+    direct_refs.extend(retained_refs.iter().cloned());
+    let topological_refs = validated.topological_closure(&direct_refs);
+    let retained_closure: BTreeSet<String> = validated.topological_closure(&retained_refs).into_iter().collect();
 
     // Filesystem metadata can block. Keep advisory permission checks outside
     // the publication lock and before a new logging baseline can hide warnings.
@@ -234,13 +337,36 @@ pub(crate) fn reload_pipelines(
         health_lifecycle,
         subrequest_client.upstream_ca(),
     )?;
+
+    // Step 2: prepare the next service generation outside any publication
+    // lock. `watcher_shutdown` cancels an in-flight `create` at process exit,
+    // and a failed or abandoned preparation rolls back on drop.
+    let prepared = prepare_services(
+        service_registry,
+        validated,
+        &topological_refs,
+        &retained_closure,
+        watcher_shutdown,
+    )
+    .await?;
+
+    // Step 3: bind every candidate pipeline against the candidate generation.
+    // The empty fast path serves configs (and servers) with no services.
+    let generation = prepared.as_ref().map_or_else(
+        || Arc::new(ServiceGeneration::empty(0)),
+        |(_, prepared)| Arc::clone(&prepared.candidate),
+    );
+    let activated = activate_prepared(prepared_pipelines, new_config, &generation, |name| {
+        !bound_listeners.contains(name)
+    })?;
+
     let publish = || {
         live.with_live(|live| {
             // Removed listeners keep serving through their old bound pipelines. Their
             // stores must remain discoverable for a later reintroduction, even though
             // the configured candidate has no filter for them in this generation.
             for name in live.listener_names() {
-                if new_pipelines.get(name).is_none()
+                if !activated.contains_key(name)
                     && let Some(old) = live.get(name)
                 {
                     let old_pipeline = old.load();
@@ -259,26 +385,33 @@ pub(crate) fn reload_pipelines(
 
             // One serving snapshot carries every bound listener's pipeline
             // (rebuilt from the candidate or retained from the current
-            // generation), the merged metadata, and the carried usage
-            // references, so the publication below is a single atomic store.
+            // generation), the merged metadata, the merged usage references,
+            // and the candidate service generation, so the publication below
+            // is a single atomic store.
             let current = live.snapshot_full();
-            let mut next_pipelines: std::collections::HashMap<String, Arc<FilterPipeline>> =
-                std::collections::HashMap::with_capacity(current.pipelines.len());
+            let mut next_pipelines: HashMap<String, Arc<FilterPipeline>> =
+                HashMap::with_capacity(current.pipelines.len());
             let mut swapped: Vec<&str> = Vec::new();
             let mut skipped: Vec<&str> = Vec::new();
 
-            for name in new_pipelines.listener_names() {
-                let Some(new_handle) = new_pipelines.get(name) else {
-                    continue;
-                };
-                if live.get(name).is_none() {
+            for listener in &new_config.listeners {
+                if live.get(&listener.name).is_none() {
                     // Newly configured listeners have no bound handler to
-                    // serve them until restart.
-                    skipped.push(name);
+                    // serve them until restart; their pipelines were never
+                    // activated and their service references were dropped in
+                    // Step 1.
+                    skipped.push(listener.name.as_str());
                     continue;
                 }
-                next_pipelines.insert(name.to_owned(), new_handle.load_full());
-                swapped.push(name);
+                let Some(pipeline) = activated.get(listener.name.as_str()) else {
+                    return Err(format!(
+                        "listener '{}': no activated pipeline for a bound listener",
+                        listener.name
+                    )
+                    .into());
+                };
+                next_pipelines.insert(listener.name.clone(), Arc::clone(pipeline));
+                swapped.push(listener.name.as_str());
             }
             // A listener bound at startup but removed from the config (by this
             // reload or any earlier one) keeps serving its current pipeline,
@@ -292,9 +425,10 @@ pub(crate) fn reload_pipelines(
             }
 
             let next_meta = merged_listener_meta(new_config, live, &current);
-            let next_usage = merged_usage(&current, &next_meta);
+            let next_usage = merged_usage(&candidate_usage, &current, &next_meta);
             let retired = live.store_snapshot(live.build_snapshot(
                 current.generation_id.saturating_add(1),
+                Arc::clone(&generation),
                 next_pipelines,
                 next_meta.clone(),
                 next_usage,
@@ -329,8 +463,37 @@ pub(crate) fn reload_pipelines(
             "carried unhealthy endpoint state across reload; probes must confirm recovery"
         );
     }
+    // Step 5: commit the prepared service generation and retire what it
+    // replaced — only after the snapshot swap above published it.
+    if let Some((services, prepared)) = prepared {
+        services.commit_and_retire(prepared);
+    }
     info!(swapped = ?swapped, skipped = ?skipped, "config reload complete");
     Ok(())
+}
+
+/// Services referenced by listeners this reload retains: bound at startup
+/// but absent from the new config.
+///
+/// Read from the live serving snapshot, never from `old_config`: a listener
+/// removed by one reload and still absent in the next keeps referencing its
+/// services through the snapshot's `usage` ledger.
+fn retained_service_refs(config: &Config, current: &ServingSnapshot) -> BTreeSet<String> {
+    let configured: std::collections::HashSet<&str> =
+        config.listeners.iter().map(|listener| listener.name.as_str()).collect();
+    let mut retained = BTreeSet::new();
+    for (service, listeners) in &current.usage {
+        // Retained means bound (a live slot exists) and absent from the new
+        // config; a usage entry naming anything else is not a listener this
+        // reload keeps serving through.
+        if listeners
+            .iter()
+            .any(|name| current.pipelines.contains_key(name) && !configured.contains(name.as_str()))
+        {
+            retained.insert(service.clone());
+        }
+    }
+    retained
 }
 
 /// Keep bound transport metadata for live slots across a filter-only reload.
@@ -346,7 +509,7 @@ fn merged_listener_meta(
     config: &Config,
     live: &ListenerPipelines,
     current: &ServingSnapshot,
-) -> std::collections::HashMap<String, praxis_protocol::http::health::ListenerMeta> {
+) -> HashMap<String, praxis_protocol::http::health::ListenerMeta> {
     let mut next = praxis_protocol::http::health::listener_meta_from_config(config);
     for name in live.listener_names() {
         let Some(bound) = current.listener_meta.get(name) else {
@@ -365,19 +528,21 @@ fn merged_listener_meta(
     next
 }
 
-/// Carry service usage references for listeners retained by this reload
-/// (bound but absent from the new config).
+/// Merge this reload's usage ledger with retained listeners' entries.
 ///
-/// Re-added and newly configured listeners contribute only the new
-/// generation's usage, which the service registry starts computing in
-/// S4-2; until then a new generation contributes none.
+/// The new generation contributes one entry per (service, listener) its
+/// candidate pipelines reference; a listener retained by this reload (bound
+/// but absent from the new config) keeps its existing entry so the services
+/// it holds stay visible in the usage ledger — and therefore in the serving
+/// generation — for as long as it serves.
 fn merged_usage(
+    candidate_usage: &BTreeMap<String, BTreeSet<String>>,
     current: &ServingSnapshot,
-    next_meta: &std::collections::HashMap<String, praxis_protocol::http::health::ListenerMeta>,
-) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
-    let mut next = std::collections::BTreeMap::new();
+    next_meta: &HashMap<String, praxis_protocol::http::health::ListenerMeta>,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut next = candidate_usage.clone();
     for (service, listeners) in &current.usage {
-        let retained: std::collections::BTreeSet<String> = listeners
+        let retained: BTreeSet<String> = listeners
             .iter()
             .filter(|name| {
                 next_meta
@@ -386,9 +551,10 @@ fn merged_usage(
             })
             .cloned()
             .collect();
-        if !retained.is_empty() {
-            next.insert(service.clone(), retained);
+        if retained.is_empty() {
+            continue;
         }
+        next.entry(service.clone()).or_default().extend(retained);
     }
     next
 }
@@ -617,7 +783,7 @@ fn carry_over_health_state(
         return 0;
     };
 
-    let old_by_name: std::collections::HashMap<&str, &praxis_core::config::Cluster> = old_config
+    let old_by_name: HashMap<&str, &praxis_core::config::Cluster> = old_config
         .clusters
         .iter()
         .map(|cluster| (cluster.name.as_ref(), cluster))
@@ -823,20 +989,71 @@ fn spawn_health_worker(
     reason = "tests"
 )]
 mod tests {
-    use std::{
-        collections::{BTreeMap, HashMap},
-        sync::atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use praxis_core::{
         config::{InsecureOptions, SkipPipelineChecks},
         health::build_health_registry,
     };
-    use praxis_filter::{CircuitBreakerFilter, FilterFactory, PipelineExtension, RequestExtensions};
+    use praxis_filter::{
+        CircuitBreakerFilter, FilterFactory, PipelineExtension, RequestExtensions, TestServiceControl,
+        TestServiceFactory,
+    };
     use tracing_subscriber::layer::SubscriberExt as _;
 
     use super::*;
     use crate::composition::ServerComposition;
+
+    /// Drive the async [`super::reload_pipelines`] on a throwaway runtime,
+    /// with a fresh service-registry slot and shutdown token.
+    ///
+    /// Mirrors the pre-services synchronous signature so existing reload
+    /// tests keep exercising the same seam; tests that need a persistent
+    /// registry across reloads await the async version directly.
+    #[expect(clippy::too_many_arguments, reason = "mirrors reload_pipelines")]
+    fn reload_pipelines(
+        new_config: &Config,
+        old_config: &Config,
+        registry: &FilterRegistry,
+        live: &(impl ReloadTarget + Sync),
+        listener_meta: &praxis_protocol::http::health::ListenerMetaStore,
+        cluster_meta: &praxis_protocol::http::health::ClusterMetaStore,
+        health_shutdown: &Arc<Mutex<CancellationToken>>,
+        health_lifecycle: Option<&HealthTaskLifecycle>,
+        kv_stores: &praxis_core::kv::KvStoreRegistry,
+        session_stores: &Arc<praxis_filter::SessionStoreRegistry>,
+        slow_start_registry: &Arc<praxis_filter::SlowStartRegistry>,
+        subrequest_client: &praxis_core::subrequest::SubRequestClient,
+        log_level: Option<&Arc<praxis_core::logging::LogLevelState>>,
+        composition: &PipelineComposition,
+        job_handle: Option<&praxis_filter::jobs::JobHandle>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let slot = Arc::new(ServiceRegistrySlot::new(composition.shared_service_factories(), 2));
+        let token = CancellationToken::new();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(super::reload_pipelines(
+            new_config,
+            old_config,
+            registry,
+            live,
+            listener_meta,
+            cluster_meta,
+            health_shutdown,
+            health_lifecycle,
+            kv_stores,
+            session_stores,
+            slow_start_registry,
+            subrequest_client,
+            log_level,
+            composition,
+            job_handle,
+            &slot,
+            &token,
+        ))
+    }
 
     /// A marker resource a composed extension injects into per-request state.
     #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2535,6 +2752,9 @@ insecure_options:
         let client = empty_subrequest_client();
         let kv = empty_kv_stores();
         let slow = empty_slow_start_registry();
+        let composition = PipelineComposition::default();
+        let slot = Arc::new(ServiceRegistrySlot::new(composition.shared_service_factories(), 2));
+        let watcher_shutdown = CancellationToken::new();
         let live = resolve_pipelines(&previous, &registry, &Arc::new(HashMap::new()), &kv, &stores, &client).unwrap();
         let shutdown = Arc::new(Mutex::new(CancellationToken::new()));
         let meta = praxis_protocol::http::health::new_listener_meta_store(
@@ -2564,7 +2784,7 @@ insecure_options:
         for ttl in 101..105 {
             let retiring = Arc::downgrade(live.get("changing").unwrap().load().session_stores().unwrap());
             let next = sticky_listener_config(false, ttl);
-            reload_pipelines(
+            super::reload_pipelines(
                 &next,
                 &previous,
                 &registry,
@@ -2578,9 +2798,12 @@ insecure_options:
                 &slow,
                 &client,
                 None,
-                &PipelineComposition::default(),
+                &composition,
                 None,
+                &slot,
+                &watcher_shutdown,
             )
+            .await
             .unwrap();
             assert_eq!(
                 stores.len(),
@@ -2606,7 +2829,7 @@ insecure_options:
             previous = next;
         }
         let restored = sticky_listener_config(true, 104);
-        reload_pipelines(
+        super::reload_pipelines(
             &restored,
             &previous,
             &registry,
@@ -2620,9 +2843,12 @@ insecure_options:
             &slow,
             &client,
             None,
-            &PipelineComposition::default(),
+            &composition,
             None,
+            &slot,
+            &watcher_shutdown,
         )
+        .await
         .unwrap();
         let current = live.get("retained").unwrap().load_full();
         assert!(
@@ -2920,26 +3146,31 @@ filter_chains:
 
     /// A listener removed in Reload 1 and still absent in Reload 2 keeps
     /// serving its last bound pipeline, stays visible in the snapshot's
-    /// metadata, and preserves its usage entries without consulting
-    /// `old_config`.
-    #[test]
-    fn retained_listener_survives_multiple_reloads_with_pipeline_meta_and_usage() {
+    /// metadata, and preserves its usage entries — and the service they name
+    /// — without consulting `old_config`.
+    #[tokio::test]
+    async fn retained_listener_survives_multiple_reloads_with_pipeline_meta_and_usage() {
+        let control = TestServiceControl::new();
+        let composition = service_composition(&control);
         let (live, old_config, registry, shutdown, meta, cluster_meta) =
-            setup_live_pipelines_from(two_http_listener_config());
+            setup_live_pipelines_with(two_http_listener_config(), &composition);
         let bound = live.get("web").unwrap().load_full();
         assert_eq!(bound.len(), 1, "the startup web pipeline runs one filter");
+        let slot = Arc::new(ServiceRegistrySlot::new(composition.shared_service_factories(), 2));
 
-        // Inject a usage reference so carry-forward is observable before the
-        // service registry (S4-2) starts computing it from the config.
+        // The startup path (`resolve_pipelines`) activates against an empty
+        // service generation, so `web` cannot hold a real reference yet;
+        // seeding the ledger stands in for a bound pipeline that referenced
+        // `svc`, while the declared instance keeps the ledger consistent.
         let mut injected = (*live.snapshot_full()).clone();
         injected
             .usage
-            .insert("svc".to_owned(), std::collections::BTreeSet::from(["web".to_owned()]));
+            .insert("svc".to_owned(), BTreeSet::from(["web".to_owned()]));
         let retired = live.store_snapshot(injected);
         drop(retired);
 
         let without_web = only_api_config();
-        reload_tcp(
+        reload_services(
             &without_web,
             &old_config,
             &registry,
@@ -2947,9 +3178,11 @@ filter_chains:
             &meta,
             &cluster_meta,
             &shutdown,
-            None,
+            &composition,
+            &slot,
         )
-        .expect("removing a listener from the config is accepted");
+        .await
+        .expect("removing a listener while keeping its service declared is accepted");
         let after_first = live.snapshot_full();
         assert!(
             Arc::ptr_eq(&live.get("web").unwrap().load_full(), &bound),
@@ -2971,12 +3204,16 @@ filter_chains:
                 .is_some_and(|listeners| listeners.contains("web")),
             "Reload 1 carries the usage reference"
         );
+        assert!(
+            after_first.services.get("svc").is_some(),
+            "the retained listener keeps its service in the serving generation"
+        );
         drop(after_first);
 
         // Reload 2: `old_config` no longer mentions `web`; only the serving
         // snapshot remembers it.
         let api_changed = api_changed_config();
-        reload_tcp(
+        reload_services(
             &api_changed,
             &without_web,
             &registry,
@@ -2984,8 +3221,10 @@ filter_chains:
             &meta,
             &cluster_meta,
             &shutdown,
-            None,
+            &composition,
+            &slot,
         )
+        .await
         .expect("a reload without the removed listener is accepted");
         let after_second = live.snapshot_full();
         assert!(
@@ -3011,19 +3250,33 @@ filter_chains:
                 .is_some_and(|listeners| listeners.contains("web")),
             "usage entries survive without relying on old_config"
         );
+        let _serving = after_second
+            .services
+            .get("svc")
+            .expect("the retained listener keeps its service live across Reload 2");
+        assert!(
+            slot.get()
+                .expect("the reload constructed the registry")
+                .overlap_counts("svc")
+                == (0, 0),
+            "a retained service is serving, not draining or abandoned"
+        );
     }
 
     /// Re-adding a previously removed listener flips its metadata back to
     /// configured, installs the rebuilt pipeline, and drops its retained
-    /// usage references.
-    #[test]
-    fn redeclared_listener_unretains_and_adopts_new_pipeline_and_usage() {
+    /// usage references, retiring the now-unreferenced service.
+    #[tokio::test]
+    async fn redeclared_listener_unretains_and_adopts_new_pipeline_and_usage() {
+        let control = TestServiceControl::new();
+        let composition = service_composition(&control);
         let (live, old_config, registry, shutdown, meta, cluster_meta) =
-            setup_live_pipelines_from(two_http_listener_config());
+            setup_live_pipelines_with(two_http_listener_config(), &composition);
         let bound = live.get("web").unwrap().load_full();
+        let slot = Arc::new(ServiceRegistrySlot::new(composition.shared_service_factories(), 2));
 
         let without_web = only_api_config();
-        reload_tcp(
+        reload_services(
             &without_web,
             &old_config,
             &registry,
@@ -3031,19 +3284,21 @@ filter_chains:
             &meta,
             &cluster_meta,
             &shutdown,
-            None,
+            &composition,
+            &slot,
         )
+        .await
         .expect("removing a listener from the config is accepted");
 
         let mut injected = (*live.snapshot_full()).clone();
         injected
             .usage
-            .insert("svc".to_owned(), std::collections::BTreeSet::from(["web".to_owned()]));
+            .insert("svc".to_owned(), BTreeSet::from(["web".to_owned()]));
         let retired = live.store_snapshot(injected);
         drop(retired);
 
         let restored = two_http_listener_config();
-        reload_tcp(
+        reload_services(
             &restored,
             &without_web,
             &registry,
@@ -3051,8 +3306,10 @@ filter_chains:
             &meta,
             &cluster_meta,
             &shutdown,
-            None,
+            &composition,
+            &slot,
         )
+        .await
         .expect("re-adding the listener is accepted");
 
         let snap = live.snapshot_full();
@@ -4194,7 +4451,8 @@ filter_chains:
         .unwrap()
     }
 
-    /// Two HTTP listeners, `web` and `api`, each with its own chain.
+    /// Two HTTP listeners, `web` and `api`, each with its own chain, plus a
+    /// declared `svc` instance the `web` pipeline's usage ledger references.
     fn two_http_listener_config() -> Config {
         Config::from_yaml(
             r#"
@@ -4205,6 +4463,11 @@ listeners:
   - name: api
     address: "127.0.0.1:9090"
     filter_chains: [api_chain]
+services:
+  instances:
+    svc:
+      type: test_service
+      label: main
 filter_chains:
   - name: web_chain
     filters:
@@ -4219,7 +4482,9 @@ filter_chains:
         .unwrap()
     }
 
-    /// [`two_http_listener_config`] without the `web` listener.
+    /// [`two_http_listener_config`] without the `web` listener; the `svc`
+    /// instance stays declared so the retained `web` pipeline may keep
+    /// referencing it.
     fn only_api_config() -> Config {
         Config::from_yaml(
             r#"
@@ -4227,6 +4492,11 @@ listeners:
   - name: api
     address: "127.0.0.1:9090"
     filter_chains: [api_chain]
+services:
+  instances:
+    svc:
+      type: test_service
+      label: main
 filter_chains:
   - name: api_chain
     filters:
@@ -4245,6 +4515,11 @@ listeners:
   - name: api
     address: "127.0.0.1:9090"
     filter_chains: [api_chain]
+services:
+  instances:
+    svc:
+      type: test_service
+      label: main
 filter_chains:
   - name: api_chain
     filters:
@@ -4399,6 +4674,89 @@ filter_chains:
             &PipelineComposition::default(),
             None,
         )
+    }
+
+    /// A composition whose `test_service` factory backs declared `svc`
+    /// instances.
+    fn service_composition(control: &TestServiceControl) -> PipelineComposition {
+        ServerComposition::standard()
+            .add_service_factory("test_service", TestServiceFactory::new(control.clone()))
+            .into_parts()
+            .1
+    }
+
+    /// Like [`setup_live_pipelines_from`], resolving the startup pipelines
+    /// under `composition` so a config declaring `services:` validates.
+    fn setup_live_pipelines_with(
+        config: Config,
+        composition: &PipelineComposition,
+    ) -> (
+        ListenerPipelines,
+        Config,
+        FilterRegistry,
+        Arc<Mutex<CancellationToken>>,
+        praxis_protocol::http::health::ListenerMetaStore,
+        praxis_protocol::http::health::ClusterMetaStore,
+    ) {
+        let registry = FilterRegistry::with_builtins();
+        let health_registry: HealthRegistry = Arc::new(HashMap::new());
+        let slow_start_registry = empty_slow_start_registry();
+        let pipelines = crate::pipelines::resolve_pipelines_with_composition(
+            &config,
+            &registry,
+            &health_registry,
+            &empty_kv_stores(),
+            &empty_session_stores(),
+            &slow_start_registry,
+            &empty_subrequest_client(),
+            composition,
+            None,
+        )
+        .unwrap();
+        let shutdown = Arc::new(Mutex::new(CancellationToken::new()));
+        let meta = praxis_protocol::http::health::new_listener_meta_store(
+            praxis_protocol::http::health::listener_meta_from_config(&config),
+        );
+        let cluster_meta = praxis_protocol::http::health::new_cluster_meta_store(
+            praxis_protocol::http::health::cluster_meta_from_config(&config),
+        );
+        (pipelines, config, registry, shutdown, meta, cluster_meta)
+    }
+
+    /// Run one reload against a persistent service-registry slot, with empty
+    /// runtime resources, awaiting the async reload directly.
+    #[expect(clippy::too_many_arguments, reason = "mirrors reload_pipelines")]
+    async fn reload_services(
+        new_config: &Config,
+        old_config: &Config,
+        registry: &FilterRegistry,
+        live: &ListenerPipelines,
+        meta: &praxis_protocol::http::health::ListenerMetaStore,
+        cluster_meta: &praxis_protocol::http::health::ClusterMetaStore,
+        shutdown: &Arc<Mutex<CancellationToken>>,
+        composition: &PipelineComposition,
+        slot: &Arc<ServiceRegistrySlot>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        super::reload_pipelines(
+            new_config,
+            old_config,
+            registry,
+            live,
+            meta,
+            cluster_meta,
+            shutdown,
+            None,
+            &empty_kv_stores(),
+            &empty_session_stores(),
+            &empty_slow_start_registry(),
+            &empty_subrequest_client(),
+            None,
+            composition,
+            None,
+            slot,
+            &CancellationToken::new(),
+        )
+        .await
     }
 
     fn health_checked_config() -> Config {

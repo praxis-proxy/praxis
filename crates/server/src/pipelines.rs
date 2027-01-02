@@ -34,6 +34,7 @@ use praxis_core::{
 };
 use praxis_filter::{
     FilterPipeline, FilterRegistry, PreparedPipeline, ServiceBuildView, ServiceGeneration, ServiceRegistry,
+    ValidatedServices,
 };
 use praxis_protocol::ListenerPipelines;
 
@@ -125,13 +126,80 @@ pub(crate) fn build_subrequest_client_with(
 }
 
 // -----------------------------------------------------------------------------
+// ServiceRegistrySlot
+// -----------------------------------------------------------------------------
+
+/// Lazy holder for the process-lifetime [`ServiceRegistry`].
+///
+/// A config with no `services:` section never constructs the dedicated
+/// [`praxis_filter::ServiceRuntime`] OS thread: the registry appears on first
+/// use — startup provisioning, a reload that references services, or
+/// retirement of an earlier generation — and lives until process shutdown.
+pub(crate) struct ServiceRegistrySlot {
+    /// Every registered service factory, shared with the pipeline
+    /// composition so validation and creation see one set of instances.
+    factories: Arc<praxis_filter::ServiceFactoryRegistry>,
+    /// Worker threads for the dedicated service runtime.
+    runtime_threads: usize,
+    /// The registry, constructed on first use.
+    registry: std::sync::Mutex<Option<Arc<ServiceRegistry>>>,
+}
+
+impl ServiceRegistrySlot {
+    /// A slot over the composition's shared factories and the configured
+    /// service runtime thread count.
+    pub(crate) fn new(factories: Arc<praxis_filter::ServiceFactoryRegistry>, runtime_threads: usize) -> Self {
+        Self {
+            factories,
+            runtime_threads,
+            registry: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// The registry, constructing it (and its dedicated runtime thread) on
+    /// first use.
+    ///
+    /// The state lock is held across the check and the insertion, so
+    /// concurrent callers cannot double-initialize the runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns the io error of building the dedicated service runtime.
+    pub(crate) fn ensure(&self) -> Result<Arc<ServiceRegistry>, Box<dyn std::error::Error + Send + Sync>> {
+        let mut guard = self.registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(registry) = guard.as_ref() {
+            return Ok(Arc::clone(registry));
+        }
+        let runtime = praxis_filter::ServiceRuntime::new(praxis_filter::RuntimeMode::Owned {
+            threads: self.runtime_threads,
+        })?;
+        let registry = Arc::new(ServiceRegistry::shared(runtime, Arc::clone(&self.factories)));
+        *guard = Some(Arc::clone(&registry));
+        drop(guard);
+        Ok(registry)
+    }
+
+    /// The registry, when one was already constructed.
+    pub(crate) fn get(&self) -> Option<Arc<ServiceRegistry>> {
+        let guard = self.registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().map(Arc::clone)
+    }
+}
+
+// -----------------------------------------------------------------------------
 // Pipeline Resolution
 // -----------------------------------------------------------------------------
 
-/// Unpublished listener pipelines and their shared health registry.
+/// An unpublished pipeline candidate: prepared per-listener pipelines, the
+/// validated `services:` section, and the resources activation commits.
 pub(crate) struct PipelineCandidate {
-    /// Candidate pipelines, keyed by listener name.
-    pub(crate) pipelines: ListenerPipelines,
+    /// Prepared, not-yet-activated pipelines, keyed by listener name.
+    pub(crate) pipelines: HashMap<String, PreparedPipeline>,
+    /// The validated `services:` section, for closure computation and
+    /// registry provisioning.
+    pub(crate) validated: ValidatedServices,
+    /// Each referenced service mapped to the listener pipelines that use it.
+    pub(crate) usage: BTreeMap<String, BTreeSet<String>>,
     /// Health registry shared by the candidate pipelines.
     pub(crate) health_registry: praxis_core::health::HealthRegistry,
 }
@@ -150,7 +218,7 @@ pub(crate) fn resolve_pipeline_candidate(
 ) -> Result<PipelineCandidate, crate::StartupError> {
     praxis_protocol::tcp::validate_tcp_groups(config)?;
     let health_registry = praxis_core::health::build_health_registry(&config.clusters);
-    let pipelines = resolve_pipelines_with_composition(
+    let prepared = resolve_prepared_pipelines_with_composition(
         config,
         registry,
         &health_registry,
@@ -162,9 +230,80 @@ pub(crate) fn resolve_pipeline_candidate(
         job_handle,
     )?;
     Ok(PipelineCandidate {
-        pipelines,
+        pipelines: prepared.pipelines,
+        validated: prepared.validated,
+        usage: prepared.usage,
         health_registry,
     })
+}
+
+/// Activate each prepared pipeline against `generation`, preserving
+/// configuration order, and return the serving pipelines per listener.
+///
+/// Activation is the caller's step so offline validation can build every
+/// factory and validator without binding a single handle; a failed
+/// activation drops the partially activated pipeline, releasing any leases
+/// it already acquired through RAII. Listeners `skip` names are left
+/// unactivated (a reload skips listeners with no bound handler; startup
+/// and offline validation skip nothing).
+///
+/// # Errors
+///
+/// Returns the activation error, naming the listener and the unbindable
+/// service, when `generation` does not serve a referenced service or the
+/// activated payload no longer matches the reference's type.
+pub(crate) fn activate_prepared(
+    candidate: HashMap<String, PreparedPipeline>,
+    config: &Config,
+    generation: &ServiceGeneration,
+    skip: impl Fn(&str) -> bool,
+) -> Result<HashMap<String, Arc<FilterPipeline>>, crate::StartupError> {
+    let mut prepared_by_listener = candidate;
+    let mut pipelines = HashMap::with_capacity(config.listeners.len());
+    for listener in &config.listeners {
+        // A skipped listener's prepared pipeline is never activated: it has
+        // no bound handler, so activating would acquire leases nothing can
+        // serve. The pipeline drops with the map, never having held one.
+        if skip(listener.name.as_str()) {
+            continue;
+        }
+        // Consume the prepared pipelines in configuration order: the map is
+        // only a carrier, never an iteration order.
+        let prepared = prepared_by_listener
+            .remove(listener.name.as_str())
+            .ok_or_else(|| format!("listener '{}': no prepared pipeline was built", listener.name))?;
+        let pipeline = prepared
+            .activate(generation)
+            .map_err(|err| format!("listener '{}': {err}", listener.name))?;
+        pipelines.insert(listener.name.clone(), pipeline);
+    }
+    Ok(pipelines)
+}
+
+/// Publish generation one of the serving snapshot from activated pipelines.
+///
+/// The snapshot carries the startup service usage and the service generation
+/// the pipelines were activated against, so traffic and admin views start on
+/// one coherent generation.
+#[must_use]
+pub(crate) fn serving_pipelines(
+    config: &Config,
+    pipelines: HashMap<String, Arc<FilterPipeline>>,
+    usage: BTreeMap<String, BTreeSet<String>>,
+    services: Arc<ServiceGeneration>,
+) -> ListenerPipelines {
+    let protocols = config
+        .listeners
+        .iter()
+        .map(|listener| (listener.name.clone(), (listener.protocol, listener.http1_only)))
+        .collect();
+    ListenerPipelines::with_serving_generation(
+        pipelines,
+        protocols,
+        praxis_protocol::http::health::listener_meta_from_config(config),
+        usage,
+        services,
+    )
 }
 
 /// Build a [`FilterPipeline`] for each listener by resolving named chains.
@@ -204,18 +343,18 @@ pub fn resolve_pipelines(
     )
 }
 
-/// Per-listener prepared pipelines plus the aggregated service usage map
-/// (crate-internal).
+/// Per-listener prepared pipelines plus the validated services and the
+/// aggregated service usage map (crate-internal).
 pub(crate) struct PreparedPipelines {
     /// The built, not-yet-activated pipeline with its service-reference
     /// ledger, per listener name.
     pub(crate) pipelines: HashMap<String, PreparedPipeline>,
 
+    /// The validated `services:` section the pipelines were built against,
+    /// for closure computation and registry provisioning.
+    pub(crate) validated: ValidatedServices,
+
     /// Each referenced service mapped to the listener pipelines that use it.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "consumed by the serving snapshot from S4-2 on")
-    )]
     pub(crate) usage: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -409,7 +548,11 @@ pub(crate) fn resolve_prepared_pipelines_with_composition(
         }
         pipelines.insert(listener.name.clone(), prepared);
     }
-    Ok(PreparedPipelines { pipelines, usage })
+    Ok(PreparedPipelines {
+        pipelines,
+        validated,
+        usage,
+    })
 }
 
 /// Build a [`FilterPipeline`] for each listener, applying a downstream
@@ -433,11 +576,7 @@ pub(crate) fn resolve_prepared_pipelines_with_composition(
 ///
 /// [`FilterPipeline`]: praxis_filter::FilterPipeline
 /// [`ServerComposition`]: crate::ServerComposition
-#[expect(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "pipeline wiring passes multiple registries"
-)]
+#[expect(clippy::too_many_arguments, reason = "pipeline wiring passes multiple registries")]
 pub(crate) fn resolve_pipelines_with_composition(
     config: &Config,
     registry: &FilterRegistry,
@@ -460,32 +599,21 @@ pub(crate) fn resolve_pipelines_with_composition(
         composition,
         job_handle,
     )?;
-    let empty = ServiceGeneration::empty(0);
-    let mut prepared_by_listener = candidate.pipelines;
-    let mut pipelines = HashMap::with_capacity(config.listeners.len());
-    for listener in &config.listeners {
-        // Consume the prepared pipelines in configuration order: the map is
-        // only a carrier, never an iteration order.
-        let prepared = prepared_by_listener
-            .remove(listener.name.as_str())
-            .ok_or_else(|| format!("listener '{}': no prepared pipeline was built", listener.name))?;
-        let pipeline = prepared
-            .activate(&empty)
-            .map_err(|err| format!("listener '{}': {err}", listener.name))?;
-        pipelines.insert(listener.name.clone(), pipeline);
-    }
-    let protocols = config
-        .listeners
-        .iter()
-        .map(|listener| (listener.name.clone(), (listener.protocol, listener.http1_only)))
-        .collect();
+    let empty = Arc::new(ServiceGeneration::empty(0));
+    let pipelines = activate_prepared(candidate.pipelines, config, &empty, |_| false)?;
     // Generation one carries the configured metadata so `GET /api/pipelines`
-    // can describe every bound listener before the first reload; usage stays
-    // empty until the service registry (S4-2) starts computing it.
-    Ok(ListenerPipelines::with_serving_state(
+    // can describe every bound listener before the first reload. A pipeline
+    // referencing services fails activation above, so usage is empty here.
+    Ok(ListenerPipelines::with_serving_generation(
         pipelines,
-        protocols,
+        config
+            .listeners
+            .iter()
+            .map(|listener| (listener.name.clone(), (listener.protocol, listener.http1_only)))
+            .collect(),
         praxis_protocol::http::health::listener_meta_from_config(config),
+        candidate.usage,
+        empty,
     ))
 }
 
@@ -760,7 +888,7 @@ filter_chains:
             );
             if suffix.is_empty() {
                 assert!(
-                    result?.pipelines.get("dns").is_some(),
+                    result?.pipelines.contains_key("dns"),
                     "the original candidate must resolve"
                 );
             } else {
