@@ -327,6 +327,12 @@ pub(crate) async fn reload_pipelines(
         .iter()
         .find(|service| !new_config.services.instances.contains_key(*service))
     {
+        praxis_protocol::http::metrics::record_service_event(
+            &praxis_filter::service::registry::ServiceMetricEvent::RestartBlocked {
+                service: service.as_str(),
+                reason: "restart_required",
+            },
+        );
         return Err(ReloadError::RestartRequired(Box::new(
             praxis_filter::ServiceError::RestartRequired {
                 reason: format!(

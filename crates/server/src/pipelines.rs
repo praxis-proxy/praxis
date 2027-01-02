@@ -141,26 +141,41 @@ pub(crate) struct ServiceRegistrySlot {
     factories: Arc<praxis_filter::ServiceFactoryRegistry>,
     /// Worker threads for the dedicated service runtime.
     runtime_threads: usize,
+    /// Overlap counters shared with the lazily constructed registry. Exists
+    /// before the registry does, so admin endpoints can hold the view on a
+    /// services-free server and still observe the counters once a registry
+    /// appears.
+    overlap: praxis_filter::ServiceOverlapView,
     /// The registry, constructed on first use.
     registry: std::sync::Mutex<Option<Arc<ServiceRegistry>>>,
 }
 
 impl ServiceRegistrySlot {
-    /// A slot over the composition's shared factories and the configured
-    /// service runtime thread count.
+    /// A slot over the composition's shared factories, the configured
+    /// service runtime thread count, and a fresh overlap view it will share
+    /// with the registry.
     pub(crate) fn new(factories: Arc<praxis_filter::ServiceFactoryRegistry>, runtime_threads: usize) -> Self {
         Self {
             factories,
             runtime_threads,
+            overlap: praxis_filter::ServiceOverlapView::new(),
             registry: std::sync::Mutex::new(None),
         }
+    }
+
+    /// The shared overlap view, valid before any registry exists.
+    #[cfg(feature = "admin-api")]
+    pub(crate) fn overlap_view(&self) -> praxis_filter::ServiceOverlapView {
+        self.overlap.clone()
     }
 
     /// The registry, constructing it (and its dedicated runtime thread) on
     /// first use.
     ///
     /// The state lock is held across the check and the insertion, so
-    /// concurrent callers cannot double-initialize the runtime.
+    /// concurrent callers cannot double-initialize the runtime. The new
+    /// registry shares this slot's overlap map, so the view handed to the
+    /// admin endpoints keeps observing its counters.
     ///
     /// # Errors
     ///
@@ -173,7 +188,12 @@ impl ServiceRegistrySlot {
         let runtime = praxis_filter::ServiceRuntime::new(praxis_filter::RuntimeMode::Owned {
             threads: self.runtime_threads,
         })?;
-        let registry = Arc::new(ServiceRegistry::shared(runtime, Arc::clone(&self.factories)));
+        let registry = Arc::new(ServiceRegistry::shared_with_overlap(
+            runtime,
+            Arc::clone(&self.factories),
+            self.overlap.clone(),
+        ));
+        registry.set_metric_observer(crate::server::service_metric_observer());
         *guard = Some(Arc::clone(&registry));
         drop(guard);
         Ok(registry)
@@ -576,7 +596,10 @@ pub(crate) fn resolve_prepared_pipelines_with_composition(
 ///
 /// [`FilterPipeline`]: praxis_filter::FilterPipeline
 /// [`ServerComposition`]: crate::ServerComposition
-#[expect(clippy::too_many_arguments, reason = "pipeline wiring passes multiple registries")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pipeline wiring passes multiple registries; activation loop is part of the bridge contract"
+)]
 pub(crate) fn resolve_pipelines_with_composition(
     config: &Config,
     registry: &FilterRegistry,

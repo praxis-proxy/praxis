@@ -100,6 +100,39 @@ const UPSTREAM_HEALTH_TRANSITIONS_TOTAL: &str = "praxis_upstream_health_transiti
 /// Counter for config reload attempts.
 const CONFIG_RELOAD_TOTAL: &str = "praxis_config_reload_total";
 
+/// Counter for startup namespace-migration executions per service.
+const SERVICE_PROVISION_TOTAL: &str = "praxis_service_provision_total";
+
+/// Histogram for startup namespace-migration duration in seconds.
+const SERVICE_PROVISION_DURATION_SECONDS: &str = "praxis_service_provision_duration_seconds";
+
+/// Counter for service `create` invocations across startup and reload.
+const SERVICE_STARTUP_TOTAL: &str = "praxis_service_startup_total";
+
+/// Histogram for service `create` duration in seconds.
+const SERVICE_STARTUP_DURATION_SECONDS: &str = "praxis_service_startup_duration_seconds";
+
+/// Counter for reloads that reused an unchanged live service instance.
+const SERVICE_REUSED_TOTAL: &str = "praxis_service_reused_total";
+
+/// Counter for reloads rejected per service by the overlap cap or a
+/// restart-only transition.
+const SERVICE_RESTART_BLOCKED_TOTAL: &str = "praxis_service_restart_blocked_total";
+
+/// Counter for completed service retirements by stop outcome.
+const SERVICE_STOPPED_TOTAL: &str = "praxis_service_stopped_total";
+
+/// Gauge for a service's currently draining (retiring) instances.
+const SERVICE_DRAINING_INSTANCES: &str = "praxis_service_draining_instances";
+
+/// Gauge for a service's retired instances abandoned by an exhausted stop
+/// budget while leases were outstanding.
+const SERVICE_ABANDONED_INSTANCES: &str = "praxis_service_abandoned_instances";
+
+/// Gauge for a live service's current health state; `1` on the current
+/// `(state, stale)` series, `0` on the others.
+const SERVICE_HEALTH_STATE: &str = "praxis_service_health_state";
+
 /// Gauge for unix timestamp of last successful config reload.
 const CONFIG_RELOAD_LAST_SUCCESS_TIMESTAMP: &str = "praxis_config_reload_last_success_timestamp";
 
@@ -180,6 +213,11 @@ const BODY_SIZE_BUCKETS_BYTES: &[f64] = &[
     10_485_760.0,
 ];
 
+/// Histogram bucket upper bounds for service durations (startup migrations
+/// and `create` calls) in seconds, spanning fast in-process starts through
+/// the default 30s startup deadline.
+const SERVICE_DURATION_BUCKETS_SECONDS: &[f64] = &[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0];
+
 // -----------------------------------------------------------------------------
 // Recorder Installation
 // -----------------------------------------------------------------------------
@@ -252,6 +290,16 @@ pub fn install_prometheus_recorder() -> &'static PrometheusHandle {
                 BODY_SIZE_BUCKETS_BYTES,
             )
             .expect("body response histogram buckets must be non-empty")
+            .set_buckets_for_metric(
+                Matcher::Full(SERVICE_PROVISION_DURATION_SECONDS.to_owned()),
+                SERVICE_DURATION_BUCKETS_SECONDS,
+            )
+            .expect("service provision histogram buckets must be non-empty")
+            .set_buckets_for_metric(
+                Matcher::Full(SERVICE_STARTUP_DURATION_SECONDS.to_owned()),
+                SERVICE_DURATION_BUCKETS_SECONDS,
+            )
+            .expect("service startup histogram buckets must be non-empty")
             .install_recorder()
             .expect("failed to install Prometheus recorder")
     })
@@ -1113,6 +1161,154 @@ pub fn record_config_reload_failure() {
 }
 
 // -----------------------------------------------------------------------------
+// Service Registry
+// -----------------------------------------------------------------------------
+
+/// Record one registry metric event against the `praxis_service_*`
+/// counters and histograms.
+///
+/// This is the observer the embedding server installs on the service
+/// registry; labels carry configured service names, static factory ids, and
+/// fixed outcome tokens only — never client input, raw error text, or
+/// configuration values (SEC-SECRET-LEAK).
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm per frozen metric family keeps the labels next to their series"
+)]
+pub fn record_service_event(event: &praxis_filter::service::registry::ServiceMetricEvent<'_>) {
+    use praxis_filter::service::registry::ServiceMetricEvent;
+
+    if !is_recorder_installed() {
+        return;
+    }
+    match *event {
+        ServiceMetricEvent::Provision {
+            service,
+            factory,
+            success,
+            duration_secs,
+        } => {
+            let result = if success { "success" } else { "failure" };
+            counter!(
+                SERVICE_PROVISION_TOTAL,
+                "service" => service.to_owned(),
+                "factory" => factory.to_owned(),
+                "result" => result
+            )
+            .increment(1);
+            histogram!(
+                SERVICE_PROVISION_DURATION_SECONDS,
+                "service" => service.to_owned(),
+                "factory" => factory.to_owned()
+            )
+            .record(duration_secs);
+        },
+        ServiceMetricEvent::Startup {
+            service,
+            factory,
+            result,
+            duration_secs,
+        } => {
+            counter!(
+                SERVICE_STARTUP_TOTAL,
+                "service" => service.to_owned(),
+                "factory" => factory.to_owned(),
+                "result" => result
+            )
+            .increment(1);
+            histogram!(
+                SERVICE_STARTUP_DURATION_SECONDS,
+                "service" => service.to_owned(),
+                "factory" => factory.to_owned()
+            )
+            .record(duration_secs);
+        },
+        ServiceMetricEvent::Reused { service, factory } => {
+            counter!(SERVICE_REUSED_TOTAL, "service" => service.to_owned(), "factory" => factory.to_owned())
+                .increment(1);
+        },
+        ServiceMetricEvent::RestartBlocked { service, reason } => {
+            counter!(SERVICE_RESTART_BLOCKED_TOTAL, "service" => service.to_owned(), "reason" => reason).increment(1);
+        },
+        ServiceMetricEvent::Stopped {
+            service,
+            outcome,
+            reason,
+        } => {
+            counter!(
+                SERVICE_STOPPED_TOTAL,
+                "service" => service.to_owned(),
+                "outcome" => outcome,
+                "reason" => reason
+            )
+            .increment(1);
+        },
+        ServiceMetricEvent::Overlap {
+            service,
+            draining,
+            abandoned,
+        } => set_service_overlap_gauges(service, draining, abandoned),
+    }
+}
+
+/// Publish a service's current overlap counts as the
+/// `praxis_service_draining_instances` and `praxis_service_abandoned_instances`
+/// gauges.
+pub fn set_service_overlap_gauges(service: &str, draining: usize, abandoned: usize) {
+    if !is_recorder_installed() {
+        return;
+    }
+    #[expect(clippy::cast_precision_loss, reason = "instance counts fit f64 exactly below 2^53")]
+    {
+        gauge!(SERVICE_DRAINING_INSTANCES, "service" => service.to_owned()).set(draining as f64);
+        gauge!(SERVICE_ABANDONED_INSTANCES, "service" => service.to_owned()).set(abandoned as f64);
+    }
+}
+
+/// Publish one live service's health-state gauge: `1` on its current
+/// `(state, stale)` series, `0` on the others, so a scrape shows the whole
+/// state domain per service.
+pub fn set_service_health_state(service: &str, ready: bool, stale: bool) {
+    if !is_recorder_installed() {
+        return;
+    }
+    let service = SharedString::from(service.to_owned());
+    for (state, state_current) in [("ready", ready), ("degraded", !ready)] {
+        for (stale_value, stale_current) in [("true", stale), ("false", !stale)] {
+            gauge!(
+                SERVICE_HEALTH_STATE,
+                "service" => service.clone(),
+                "state" => state,
+                "stale" => stale_value
+            )
+            .set(f64::from(state_current && stale_current));
+        }
+    }
+}
+
+/// Zero every `praxis_service_health_state` series for `service`, for a
+/// service that left the serving snapshot: Prometheus never drops series on
+/// its own, so the last `(state, stale)` verdict must be cleared rather
+/// than left to linger.
+pub fn clear_service_health_state(service: &str) {
+    if !is_recorder_installed() {
+        return;
+    }
+    let service = SharedString::from(service.to_owned());
+    for state in ["ready", "degraded"] {
+        for stale in ["true", "false"] {
+            gauge!(
+                SERVICE_HEALTH_STATE,
+                "service" => service.clone(),
+                "state" => state,
+                "stale" => stale
+            )
+            .set(0.0);
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
 // Shared Label Values
 // -----------------------------------------------------------------------------
 
@@ -1136,7 +1332,13 @@ pub(crate) fn route_unknown() -> SharedString {
 
 #[cfg(test)]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, reason = "tests")]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    reason = "tests"
+)]
 mod tests {
     use super::*;
 
@@ -1396,6 +1598,111 @@ mod tests {
         record_config_reload_failure();
         clear_stale_upstream_health_gauges(["gone"], std::iter::empty::<&str>());
         let _request_guard = ActiveRequestGuard::acquire(SharedString::const_str("test"));
+    }
+
+    /// Startup, reload reuse, an overlap block, and a retirement must each
+    /// land their `praxis_service_*` series with secret-free fixed labels.
+    #[test]
+    fn service_metrics_record_provision_startup_reuse_blocks_and_stop_outcomes() {
+        use praxis_filter::service::registry::ServiceMetricEvent;
+
+        install_prometheus_recorder();
+        let events = [
+            ServiceMetricEvent::Provision {
+                service: "pg_pool:main",
+                factory: "pg_pool",
+                success: true,
+                duration_secs: 0.05,
+            },
+            ServiceMetricEvent::Provision {
+                service: "pg_pool:main",
+                factory: "pg_pool",
+                success: false,
+                duration_secs: 0.01,
+            },
+            ServiceMetricEvent::Startup {
+                service: "pg_pool:main",
+                factory: "pg_pool",
+                result: "success",
+                duration_secs: 0.02,
+            },
+            ServiceMetricEvent::Startup {
+                service: "pg_pool:main",
+                factory: "pg_pool",
+                result: "cancelled",
+                duration_secs: 0.0,
+            },
+            ServiceMetricEvent::Reused {
+                service: "audit_sink:main",
+                factory: "audit_sink",
+            },
+            ServiceMetricEvent::RestartBlocked {
+                service: "pg_pool:main",
+                reason: "overlap",
+            },
+            ServiceMetricEvent::RestartBlocked {
+                service: "old_pool:legacy",
+                reason: "restart_required",
+            },
+            ServiceMetricEvent::Stopped {
+                service: "old_pool:legacy",
+                outcome: "stopped",
+                reason: "none",
+            },
+            ServiceMetricEvent::Stopped {
+                service: "old_pool:legacy",
+                outcome: "failed",
+                reason: "backend_unreachable",
+            },
+            ServiceMetricEvent::Stopped {
+                service: "old_pool:legacy",
+                outcome: "timed_out",
+                reason: "none",
+            },
+            ServiceMetricEvent::Stopped {
+                service: "old_pool:legacy",
+                outcome: "cancelled",
+                reason: "none",
+            },
+            ServiceMetricEvent::Overlap {
+                service: "old_pool:legacy",
+                draining: 1,
+                abandoned: 0,
+            },
+        ];
+        for event in &events {
+            record_service_event(event);
+        }
+        set_service_overlap_gauges("old_pool:legacy", 1, 2);
+        set_service_health_state("pg_pool:main", false, true);
+        set_service_health_state("removed:main", true, false);
+        clear_service_health_state("removed:main");
+
+        let body = render_prometheus().expect("recorder should render");
+        let expected_series = [
+            r#"praxis_service_provision_total{service="pg_pool:main",factory="pg_pool",result="success"}"#,
+            r#"praxis_service_provision_total{service="pg_pool:main",factory="pg_pool",result="failure"}"#,
+            r#"praxis_service_provision_duration_seconds_bucket{service="pg_pool:main",factory="pg_pool",le="#,
+            r#"praxis_service_startup_total{service="pg_pool:main",factory="pg_pool",result="success"}"#,
+            r#"praxis_service_startup_total{service="pg_pool:main",factory="pg_pool",result="cancelled"}"#,
+            r#"praxis_service_startup_duration_seconds_bucket{service="pg_pool:main",factory="pg_pool",le="#,
+            r#"praxis_service_reused_total{service="audit_sink:main",factory="audit_sink"}"#,
+            r#"praxis_service_restart_blocked_total{service="pg_pool:main",reason="overlap"}"#,
+            r#"praxis_service_restart_blocked_total{service="old_pool:legacy",reason="restart_required"}"#,
+            r#"praxis_service_stopped_total{service="old_pool:legacy",outcome="stopped",reason="none"}"#,
+            r#"praxis_service_stopped_total{service="old_pool:legacy",outcome="failed",reason="backend_unreachable"}"#,
+            r#"praxis_service_stopped_total{service="old_pool:legacy",outcome="timed_out",reason="none"}"#,
+            r#"praxis_service_stopped_total{service="old_pool:legacy",outcome="cancelled",reason="none"}"#,
+            r#"praxis_service_draining_instances{service="old_pool:legacy"} 1"#,
+            r#"praxis_service_abandoned_instances{service="old_pool:legacy"} 2"#,
+            r#"praxis_service_health_state{service="pg_pool:main",state="degraded",stale="true"} 1"#,
+            r#"praxis_service_health_state{service="pg_pool:main",state="ready",stale="false"} 0"#,
+            r#"praxis_service_health_state{service="removed:main",state="ready",stale="false"} 0"#,
+            r#"praxis_service_health_state{service="removed:main",state="degraded",stale="true"} 0"#,
+        ];
+        for needle in expected_series {
+            assert!(body.contains(needle), "expected `{needle}` in scrape:\n{body}");
+        }
     }
 
     #[test]

@@ -33,6 +33,9 @@ pub mod runner;
 /// Admin API and health/metrics HTTP services.
 #[cfg(feature = "admin-api")]
 mod service;
+/// `GET /api/services` admin dispatch.
+#[cfg(feature = "admin-api")]
+mod services_admin;
 #[cfg(feature = "admin-api")]
 mod stats_admin;
 /// TLS transport adapter for active probes.
