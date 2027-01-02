@@ -1,0 +1,41 @@
+# Upstream Header Duration
+#
+# Compare the wait for final upstream response headers with total HTTP
+# request duration. A 503 followed by a successful retry adds two header
+# samples and one request sample.
+#
+# Usage:
+#   cargo run -p praxis-proxy -- -c examples/configs/observability/upstream-header-duration.yaml
+#
+# Run HTTP backends on ports 3000 and 3001, then try:
+#   curl -s http://127.0.0.1:8080/api/hello
+#   curl -s http://127.0.0.1:9902/metrics | grep -E '(upstream_header|http_request)_duration_seconds'
+
+admin:
+  metrics_address: "127.0.0.1:9902"
+
+insecure_options:
+  allow_private_endpoints: true
+
+listeners:
+  - name: web
+    address: "127.0.0.1:8080"
+    filter_chains: [routing]
+
+filter_chains:
+  - name: routing
+    filters:
+      - filter: router
+        routes:
+          - path_prefix: "/api/"
+            cluster: header_timing
+      - filter: load_balancer
+        clusters:
+          - name: header_timing
+            endpoints:
+              - "127.0.0.1:3000"
+              - "127.0.0.1:3001"
+            load_balancer_strategy: round_robin
+            retry_policy:
+              max_retries: 1
+              retriable_conditions: [status_5xx]

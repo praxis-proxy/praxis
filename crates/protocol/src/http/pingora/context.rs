@@ -240,6 +240,10 @@ pub struct PingoraRequestCtx {
     /// When the current upstream connect attempt started.
     pub upstream_connect_start: Option<Instant>,
 
+    /// Wait for this attempt's final response headers across Pingora hooks.
+    #[cfg(feature = "pingora")]
+    pub(super) upstream_header_timer: Option<super::metrics::UpstreamHeaderTimer>,
+
     /// Pre-read body chunks (`StreamBuffer` mode). When `StreamBuffer` is
     /// active, the body is read during `request_filter` (before upstream
     /// selection) so that body-based routing can influence `upstream_peer`.
@@ -872,6 +876,8 @@ impl Default for PingoraRequestCtx {
             _active_request: None,
             fd_admission: None,
             upstream_connect_start: None,
+            #[cfg(feature = "pingora")]
+            upstream_header_timer: None,
             pre_read_body: None,
             retained_pre_read_body: None,
             adapted_request_body: None,

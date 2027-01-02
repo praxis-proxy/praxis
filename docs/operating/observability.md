@@ -457,6 +457,32 @@ does not, since it covers only an absent or zero timestamp.
 
 ### Upstream Metrics
 
+#### `praxis_upstream_header_duration_seconds` (summary)
+
+Seconds from when Praxis has a connection and the HTTP request headers are
+ready to send until Praxis starts processing the final upstream response
+headers. This includes any request upload during that interval. It excludes
+connection setup and response body transfer.
+
+If an upstream replies during an upload, Pingora can queue the headers while
+a request body filter runs. The sample includes that wait, so it can exceed
+the time the upstream took to reply.
+
+Attempts sent as subrequests contribute no samples. This includes iterative
+request router steps and every attempt handled by Pingora’s hedge dispatcher,
+even when no second attempt starts.
+
+Each attempt that receives final headers adds one sample, even if Praxis
+retries the status. A `503` followed by a `200` adds two samples. Interim
+responses such as `100 Continue` leave the timer running. A `101 Switching
+Protocols` ends it. An attempt that disconnects before final headers adds
+no sample.
+
+The `cluster` label is the configured cluster name or `"none"`. Set
+`metrics.labels.cluster: false` to combine clusters. Compare the summary
+with `praxis_http_request_duration_seconds` in the
+[header timing example](../../examples/configs/observability/upstream-header-duration.yaml).
+
 #### `praxis_upstream_requests_total` (counter)
 
 Requests that reached an upstream endpoint.

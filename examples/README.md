@@ -78,6 +78,7 @@ Options are in
 | [tls-health-check.yaml](configs/observability/tls-health-check.yaml) | Check upstream certificates with a TLS handshake or verify an HTTPS health endpoint with the experimental tls-health-check feature |
 | [trace-context.yaml](configs/observability/trace-context.yaml) | W3C Trace Context header propagation |
 | [tracing-otlp.yaml](configs/observability/tracing-otlp.yaml) | Exports distributed tracing spans to an OpenTelemetry Collector via OTLP/gRPC |
+| [upstream-header-duration.yaml](configs/observability/upstream-header-duration.yaml) | Compare the wait for final upstream response headers with total HTTP request duration |
 | [upstream-requests-total.yaml](configs/observability/upstream-requests-total.yaml) | Prometheus counter for requests that reached an upstream endpoint, labeled by cluster, endpoint and status class |
 
 ### Operations
