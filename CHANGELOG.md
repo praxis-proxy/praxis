@@ -192,6 +192,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   option turns head admission off, as `context_headers` does. A value that is
   not a valid header name, or that names a credential header such as
   `authorization` or `cookie`, fails the load.
+- Praxis warns at startup and on reload when its config file, or a document
+  it references such as a policy file, is writable by group or others.
 
 ### Changed
 
@@ -304,6 +306,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   no limit on the TLS handshake. The hyper backend already applied this
   budget. (#1599)
 
+- **Breaking:** `body_limits.max_request_bytes` and `max_response_bytes` set
+  to `18446744073709551615` (`usize::MAX`) are rejected like `null` unless
+  `insecure_options.allow_unbounded_body` is `true`. Set a real byte limit, or
+  set the flag to keep the old behaviour.
+
+- On the Pingora backend, SIGQUIT now drains and shuts down like SIGTERM
+  instead of offering the listening sockets to another process, which Praxis
+  never accepts.
+
 ### Fixed
 
 - `trace_context` reuses an inbound `x-request-id` only when the `request_id`
@@ -392,6 +403,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `DeadlineExceeded`. Output and download charges held by a timed-out pass are
   discarded, and so are those of a pass whose pull is dropped mid-hook; the
   next pull then cancels the body instead of resuming.
+- Hot reload picks up edits to a config file given as a bare filename, such
+  as `praxis -c praxis.yaml`, and to referenced documents given the same way.
+  Before, those edits were ignored until restart.
 
 ### Security
 

@@ -27,6 +27,7 @@ use crate::{
     composition::PipelineComposition,
     reload::{ReloadTarget, WatcherReloadTarget, reload_pipelines},
     server::HealthTaskLifecycle,
+    startup_checks::warn_writable_config_file,
 };
 
 // -----------------------------------------------------------------------------
@@ -153,9 +154,18 @@ pub(crate) fn spawn_config_watcher(params: WatcherParams) -> std::thread::JoinHa
 async fn watch_loop(params: WatcherParams) {
     let (tx, mut rx) = mpsc::channel::<()>(16);
 
-    let watch_dirs = watch_dirs_for(&params.config_path, &params.referenced_files);
+    // One spelling per directory: notify merges `/etc/praxis` and `.` into one watch
+    // and reports events under whichever it saw last. Only the watch uses these;
+    // hashing keeps the given spelling, which the startup baseline was computed with.
+    let config_path = absolute_or_same(&params.config_path);
+    let referenced: Vec<PathBuf> = params
+        .referenced_files
+        .iter()
+        .map(|path| absolute_or_same(path))
+        .collect();
+    let watch_dirs = watch_dirs_for(&config_path, &referenced);
 
-    let _watcher = match setup_watcher(tx, &watch_dirs, &params.config_path, &params.referenced_files) {
+    let _watcher = match setup_watcher(tx, &watch_dirs, &config_path, &referenced) {
         Ok(w) => w,
         Err(err) => {
             error!(error = %err, "failed to start config file watcher");
@@ -170,6 +180,11 @@ async fn watch_loop(params: WatcherParams) {
         "config file watcher started",
     );
     run_event_loop(&mut rx, params).await;
+}
+
+/// `path` made absolute against the working directory, or unchanged if that fails.
+fn absolute_or_same(path: &std::path::Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// How long remains before another reload attempt is allowed.
@@ -364,6 +379,11 @@ fn handle_reload(
     if new_hash == *content_hash {
         tracing::debug!("config file content unchanged, skipping reload");
         return true;
+    }
+
+    warn_writable_config_file(config_path);
+    for doc in referenced_files {
+        warn_writable_config_file(doc);
     }
 
     // The hash is recorded only once the reload succeeds. Recording it up front
@@ -1383,7 +1403,7 @@ mod tests {
     }
 
     #[test]
-    fn watcher_starts_with_bare_filename() {
+    fn watcher_reloads_with_bare_filename() {
         let _lock = CWD_MUTEX.get_or_init(Mutex::default).lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let _cwd = CwdGuard::new(dir.path());
@@ -1406,6 +1426,7 @@ mod tests {
             )
             .unwrap(),
         );
+        let old_ptr = Arc::as_ptr(&pipelines.get("web").unwrap().load());
         let health_shutdown = Arc::new(Mutex::new(CancellationToken::new()));
         let shutdown = CancellationToken::new();
 
@@ -1418,7 +1439,7 @@ mod tests {
             kv_stores,
             session_stores: Arc::new(praxis_filter::SessionStoreRegistry::new()),
             slow_start_registry: Arc::new(praxis_filter::SlowStartRegistry::new()),
-            pipelines: Arc::new(WatcherReloadTarget::new(pipelines)),
+            pipelines: Arc::new(WatcherReloadTarget::new(Arc::clone(&pipelines))),
             referenced_files: Vec::new(),
             listener_meta: praxis_protocol::http::health::new_listener_meta_store(
                 praxis_protocol::http::health::listener_meta_from_config(&config),
@@ -1442,6 +1463,89 @@ mod tests {
                 "watcher exited early: bare filename caused empty-path notify error"
             );
         }
+
+        std::fs::write("praxis.yaml", VALID_YAML_CHANGED).unwrap();
+        poll_until(Duration::from_secs(5), || {
+            Arc::as_ptr(&pipelines.get("web").unwrap().load()) != old_ptr
+        });
+        assert_ne!(
+            old_ptr,
+            Arc::as_ptr(&pipelines.get("web").unwrap().load()),
+            "editing a config given as a bare filename must reload it"
+        );
+
+        shutdown.cancel();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn watcher_reloads_absolute_config_beside_bare_document() {
+        let _lock = CWD_MUTEX.get_or_init(Mutex::default).lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let _cwd = CwdGuard::new(dir.path());
+
+        let config_path = dir.path().join("praxis.yaml");
+        let doc = PathBuf::from("policy.yaml");
+        std::fs::write(&config_path, VALID_YAML).unwrap();
+        std::fs::write(&doc, "plugins: []\n").unwrap();
+
+        let config = Config::from_yaml(VALID_YAML).unwrap();
+        let registry = Arc::new(FilterRegistry::with_builtins());
+        let health_registry = Arc::new(std::collections::HashMap::new());
+        let kv_stores = praxis_core::kv::KvStoreRegistry::new();
+        let subrequest_client = praxis_core::subrequest::SubRequestClient::new(crate::test_support::connector(8));
+        let pipelines = Arc::new(
+            crate::pipelines::resolve_pipelines(
+                &config,
+                &registry,
+                &health_registry,
+                &kv_stores,
+                &Arc::new(praxis_filter::SessionStoreRegistry::new()),
+                &subrequest_client,
+            )
+            .unwrap(),
+        );
+        let health_shutdown = Arc::new(Mutex::new(CancellationToken::new()));
+        let shutdown = CancellationToken::new();
+
+        let handle = spawn_config_watcher(WatcherParams {
+            config_path: config_path.clone(),
+            health_shutdown,
+            health_lifecycle: None,
+            initial_content_hash: composite_hash(VALID_YAML, std::slice::from_ref(&doc)),
+            initial_config: config.clone(),
+            kv_stores,
+            session_stores: Arc::new(praxis_filter::SessionStoreRegistry::new()),
+            slow_start_registry: Arc::new(praxis_filter::SlowStartRegistry::new()),
+            pipelines: Arc::new(WatcherReloadTarget::new(Arc::clone(&pipelines))),
+            referenced_files: vec![doc],
+            listener_meta: praxis_protocol::http::health::new_listener_meta_store(
+                praxis_protocol::http::health::listener_meta_from_config(&config),
+            ),
+            cluster_meta: praxis_protocol::http::health::new_cluster_meta_store(
+                praxis_protocol::http::health::cluster_meta_from_config(&config),
+            ),
+            registry,
+            shutdown: shutdown.clone(),
+            subrequest_client,
+            log_level: None,
+            pipeline_composition: PipelineComposition::default(),
+            job_handle: None,
+        });
+
+        std::thread::sleep(Duration::from_millis(WATCHER_STARTUP_MS));
+        // Baseline after startup, so only the edit below can swap the pipeline.
+        let old_ptr = Arc::as_ptr(&pipelines.get("web").unwrap().load());
+        std::fs::write(&config_path, VALID_YAML_CHANGED).unwrap();
+        poll_until(Duration::from_secs(5), || {
+            Arc::as_ptr(&pipelines.get("web").unwrap().load()) != old_ptr
+        });
+        assert_ne!(
+            old_ptr,
+            Arc::as_ptr(&pipelines.get("web").unwrap().load()),
+            "editing an absolute config beside a bare referenced document must reload it"
+        );
+
         shutdown.cancel();
         handle.join().unwrap();
     }

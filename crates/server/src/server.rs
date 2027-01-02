@@ -52,6 +52,7 @@ use crate::{
     startup_checks::{
         enforce_root_check, fips_blocker, warn_insecure_key_permissions, warn_insecure_log_file_permissions,
         warn_insecure_options, warn_insecure_sink_file_permissions, warn_overload_gauges_without_exporter,
+        warn_writable_config_file,
     },
 };
 
@@ -352,6 +353,13 @@ fn try_run_server_with_composition_and_shutdown(
         (composition, runtime_services)
     };
     let (mut state, registry) = build_server_state(&config, composition, log_level)?;
+    if let Some(file) = &config_file {
+        warn_writable_config_file(&file.path);
+        for doc in state.pipelines.referenced_files() {
+            warn_writable_config_file(&doc);
+        }
+    }
+
     let tasks = state
         .tasks
         .take()
