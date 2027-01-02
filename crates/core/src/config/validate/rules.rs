@@ -135,6 +135,12 @@ impl Config {
         #[cfg(feature = "udp-proxy")]
         crate::config::udp::validate_pool_permissions(self)?;
         validate_selected_upstream_matchers(&self.filter_chains, &self.clusters)?;
+        self.services.validate()?;
+        if !self.services.instances.is_empty() {
+            return Err(ProxyError::Config(
+                "services.instances requires composition-aware service activation, which is not enabled yet".to_owned(),
+            ));
+        }
         self.validate_runtime()?;
         validate_shutdown_drain_delay(self.shutdown_drain_delay_secs, self.shutdown_timeout_secs)?;
         validate_shutdown_timeout(self.shutdown_timeout_secs)?;

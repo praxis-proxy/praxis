@@ -453,7 +453,7 @@ insecure_options:
     /// This bypasses `Config::from_yaml` validation which rejects TCP
     /// listeners without an upstream.
     fn config_with_tcp_no_upstream() -> Config {
-        use praxis_core::config::{MetricsConfig, TelemetryConfig};
+        use praxis_core::config::{MetricsConfig, ServicesConfig, TelemetryConfig};
         let orphan_listener = orphan_tcp_listener();
         Config {
             admin: AdminConfig::default(),
@@ -465,6 +465,7 @@ insecure_options:
             listeners: vec![orphan_listener],
             metrics: MetricsConfig::default(),
             runtime: RuntimeConfig::default(),
+            services: ServicesConfig::default(),
             shutdown_drain_delay_secs: 0,
             shutdown_timeout_secs: 10,
             telemetry: TelemetryConfig::default(),
