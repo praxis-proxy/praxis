@@ -15,6 +15,9 @@
     reason = "build script: panics are the only error path; println is cargo directives"
 )]
 
+#[path = "build/git.rs"]
+mod git;
+
 use std::{collections::HashMap, fmt::Write as _};
 
 use cargo_metadata::{CargoOpt, DependencyKind, Metadata, NodeDep, Package, PackageId, Resolve};
@@ -235,17 +238,6 @@ fn write_generated_file(code: &str) {
 /// when there are uncommitted changes. Falls back to the plain package version
 /// when git is unavailable.
 fn emit_version_env() {
-    let git_dir = std::path::Path::new("../../.git");
-    let head_path = git_dir.join("HEAD");
-    println!("cargo:rerun-if-changed={}", head_path.display());
-
-    if let Ok(head) = std::fs::read_to_string(&head_path)
-        && let Some(ref_path) = head.strip_prefix("ref: ")
-    {
-        println!("cargo:rerun-if-changed={}", git_dir.join(ref_path.trim()).display());
-    }
-    println!("cargo:rerun-if-changed={}", git_dir.join("index").display());
-
     let pkg_version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
     println!("cargo:rustc-env=PRAXIS_VERSION_SEMVER={pkg_version}");
     let git_suffix = git_version_suffix();
@@ -301,15 +293,16 @@ fn policy_features() -> String {
 
 /// Return the git short SHA, optionally suffixed with `-dirty`.
 fn git_version_suffix() -> Option<String> {
-    let sha = std::process::Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())?;
+    let (sha, inputs) = git::revision(std::path::Path::new("."), || std::process::Command::new("git"))?;
+    for input in inputs {
+        println!("cargo:rerun-if-changed={}", input.display());
+    }
 
+    let sha = sha?;
+
+    // A status refresh must not rewrite the index we just asked Cargo to watch.
     let dirty = std::process::Command::new("git")
-        .args(["status", "--porcelain"])
+        .args(["--no-optional-locks", "status", "--porcelain"])
         .output()
         .ok()
         .filter(|out| out.status.success())
