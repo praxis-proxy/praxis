@@ -234,10 +234,11 @@ pub use route_decision::{
 };
 pub use service::{
     BoxFuture, ConfigChange, HealthFreshness, HealthSnapshot, MAX_SERVICE_DEPTH, NamespaceKey,
-    PreparedServiceGeneration, RuntimeMode, Service, ServiceCtx, ServiceDeps, ServiceEntry, ServiceError,
-    ServiceFactory, ServiceFactoryRegistry, ServiceGeneration, ServiceHandle, ServiceHealth, ServiceLease,
-    ServiceNotActive, ServiceReason, ServiceRef, ServiceRegistry, ServiceRuntime, StartupMigration, StopContext,
-    StopError, StopOutcome, ValidatedServices,
+    PreparedServiceGeneration, RetiringServiceView, RuntimeMode, Service, ServiceCtx, ServiceDeps, ServiceEntry,
+    ServiceError, ServiceFactory, ServiceFactoryRegistry, ServiceGeneration, ServiceHandle, ServiceHealth,
+    ServiceLease, ServiceNotActive, ServiceOverlapView, ServiceReason, ServiceRef, ServiceRegistry, ServiceRuntime,
+    ServiceSnapshot, ServiceView, StartupMigration, StopContext, StopError, StopOutcome, TestEvent, TestHealthKind,
+    TestService, TestServiceConfig, TestServiceControl, TestServiceFactory, TestStopKind, ValidatedServices,
 };
 #[cfg(feature = "bandwidth")]
 pub use tcp_filter::TcpConnectState;

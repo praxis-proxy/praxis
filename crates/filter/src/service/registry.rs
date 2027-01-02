@@ -23,7 +23,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use dashmap::DashMap;
@@ -31,18 +31,18 @@ use parking_lot::Mutex;
 use praxis_core::config::{ServicePolicy, ServicesConfig};
 use tokio::{runtime::Handle, task::JoinSet, time::timeout};
 use tokio_util::sync::CancellationToken;
-use tracing::trace;
 
 use super::{
     cleanup::{CleanupAbortGuard, CleanupScope, ServiceCtx},
     factory::{
-        ConfigChange, DependencyInstances, ErasedFactory, ErasedService, ErasedStopFn, NamespaceKey, ServiceError,
+        ConfigChange, DependencyInstances, ErasedFactory, ErasedService, NamespaceKey, ServiceError,
         ServiceFactoryRegistry, StartupMigration,
     },
-    health::ServiceReason,
+    health::{HealthSnapshot, ServiceReason},
     registry_validate::{ValidatedEntry, ValidatedServices},
+    retire,
     runtime::ServiceRuntime,
-    stop::{StopContext, StopError, StopOutcome},
+    stop::{StopContext, StopError, StopOutcome, add_clamped_duration},
 };
 
 // -----------------------------------------------------------------------------
@@ -86,10 +86,11 @@ impl OverlapTracker {
 /// Releases one retirement's `draining_instances` reservation exactly once
 /// (crate-internal).
 ///
-/// Normal completion calls [`Self::finish`] so the counter drops; if the
-/// retirement future is dropped or panics, `Drop` still releases the
-/// reservation and records the abandonment, keeping the guards' view
-/// fail-closed.
+/// Normal completion calls [`Self::finish`] (or [`Self::abandon`] when the
+/// retirement timed out or was cancelled) so the abandoned count is
+/// published before the draining count drops. If the retirement future is
+/// dropped or panics, `Drop` still releases the reservation and records the
+/// abandonment, keeping the guards' view fail-closed.
 pub(crate) struct DrainingGuard {
     /// Tracker holding the reservation.
     tracker: Arc<OverlapTracker>,
@@ -112,7 +113,6 @@ impl DrainingGuard {
     }
 
     /// Publish an abandoned instance, then release the reservation.
-    #[expect(dead_code, reason = "S2-2 uses it for timed-out and cancelled retirements")]
     pub(crate) fn abandon(mut self) {
         self.tracker.abandoned_instances.fetch_add(1, Ordering::SeqCst);
         self.completed = true;
@@ -156,12 +156,48 @@ pub struct ServiceEntry {
     pub created_generation: u64,
 }
 
+impl ServiceEntry {
+    /// The service's current health and how fresh that answer is.
+    ///
+    /// Fails closed to `Degraded(ShuttingDown)` once the instance's live
+    /// payload has been cleared at retirement.
+    #[must_use]
+    pub fn snapshot(&self) -> HealthSnapshot {
+        self.instance.snapshot()
+    }
+
+    /// The registered `type:` name of the factory that built the instance.
+    #[must_use]
+    pub fn factory_id(&self) -> &'static str {
+        self.instance.factory_id
+    }
+
+    /// The payload type name, for diagnostics.
+    #[must_use]
+    pub fn type_name(&self) -> &'static str {
+        self.instance.type_name
+    }
+
+    /// The dependency names the instance declared in `validate_config`.
+    #[must_use]
+    pub fn dependencies(&self) -> &BTreeSet<String> {
+        &self.instance.dependencies
+    }
+
+    /// Whether both entries carry the exact same activated instance.
+    #[must_use]
+    pub fn same_instance(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.instance, &other.instance)
+    }
+}
+
 /// One generation of service instances, committed or candidate.
 pub struct ServiceGeneration {
     /// Monotonic generation id, starting at `0`.
     pub id: u64,
-    /// The named instances in this generation (crate-internal: look up by
-    /// name, never iterate).
+    /// The named instances in this generation (crate-internal: the read API
+    /// below wraps it; iterate via [`Self::iter`] and sort when order
+    /// matters).
     pub(crate) entries: HashMap<String, ServiceEntry>,
 }
 
@@ -174,11 +210,50 @@ impl ServiceGeneration {
             entries: HashMap::new(),
         }
     }
+
+    /// The named entry, if this generation serves it.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&ServiceEntry> {
+        self.entries.get(name)
+    }
+
+    /// Iterate `(name, entry)` pairs. The order is unspecified: sort by name
+    /// wherever the result feeds an API or an assertion.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &ServiceEntry)> {
+        self.entries.iter().map(|(name, entry)| (name.as_str(), entry))
+    }
+
+    /// Whether this generation serves the named service.
+    #[must_use]
+    pub fn contains(&self, name: &str) -> bool {
+        self.entries.contains_key(name)
+    }
+
+    /// How many named instances this generation serves.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether this generation serves no services at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
 }
 
 // -----------------------------------------------------------------------------
 // PreparedServiceGeneration
 // -----------------------------------------------------------------------------
+
+/// Receivers a dependency waits on for its retiring dependents (crate-internal).
+type RetireReceivers = Vec<tokio::sync::oneshot::Receiver<()>>;
+/// Senders a dependent drops when its retirement concludes (crate-internal).
+type RetireSenders = Vec<tokio::sync::oneshot::Sender<()>>;
+/// One retirement's ordering edges: dependents to wait for, dependencies to signal.
+type RetirementOrder = (RetireReceivers, RetireSenders);
+/// Per-name ordering edges for a batch of retirements (crate-internal).
+type RetirementChannels = (BTreeMap<String, RetireReceivers>, BTreeMap<String, RetireSenders>);
 
 /// What an uncommitted [`PreparedServiceGeneration`] needs to roll itself
 /// back (crate-internal).
@@ -263,7 +338,9 @@ impl PreparedServiceGeneration {
                 // Dependents before leaves: creation ran leaf-first, so the
                 // reverse order releases upstream leases in order. Guards
                 // are created before spawning so an abort cannot leak a
-                // reservation or leave background tasks running.
+                // reservation or leave background tasks running; lease
+                // draining is bounded, but the stop hook keeps its own
+                // progress-extension budget.
                 for (((instance, policy), draining), cleanup_guard) in instances
                     .into_iter()
                     .zip(policies)
@@ -271,8 +348,13 @@ impl PreparedServiceGeneration {
                     .zip(cleanup_guards)
                     .rev()
                 {
-                    retire_instance(&instance, policy, Some(policy.stop_deadline), cleanup_guard).await;
-                    draining.finish();
+                    let drain_ceiling = add_clamped_duration(Instant::now(), policy.stop_deadline);
+                    let outcome =
+                        retire::retire_instance(&instance, policy, Some(drain_ceiling), None, cleanup_guard).await;
+                    match outcome {
+                        StopOutcome::TimedOut { .. } | StopOutcome::Cancelled => draining.abandon(),
+                        StopOutcome::Stopped | StopOutcome::Failed(_) => draining.finish(),
+                    }
                 }
                 let _sent = tx.send(());
             },
@@ -330,8 +412,10 @@ pub struct ServiceRegistry {
     runtime: ServiceRuntime,
     /// Every registered service factory, keyed by its `type:` name.
     factories: ServiceFactoryRegistry,
-    /// Per-service-name overlap bookkeeping.
-    overlap: DashMap<String, Arc<OverlapTracker>>,
+    /// Per-service-name overlap bookkeeping, shared with
+    /// [`ServiceOverlapView`] clones so serving-path readers never hold the
+    /// registry itself.
+    overlap: Arc<DashMap<String, Arc<OverlapTracker>>>,
     /// Mutable control-plane state. Shared (`Arc`) so an uncommitted
     /// [`PreparedServiceGeneration`] can spawn its rollback onto the state's
     /// retire task sink when dropped outside a registry method.
@@ -345,7 +429,7 @@ impl ServiceRegistry {
         Self {
             runtime,
             factories,
-            overlap: DashMap::new(),
+            overlap: Arc::new(DashMap::new()),
             state: Arc::new(Mutex::new(RegistryState::default())),
         }
     }
@@ -470,24 +554,60 @@ impl ServiceRegistry {
     }
 
     /// Commit `prepared` as the serving generation and retire what it
-    /// replaced (minimal form; S2-2 expands this into the full drain-gated
-    /// retirement — waiting for outstanding leases, counting abandoned
-    /// instances, and retiring de-referenced services).
+    /// replaced or removed.
     ///
     /// Disarms the drop rollback first, then swaps the committed generation
-    /// under the state lock and stops each replaced instance on the retire
-    /// task sink.
+    /// under the state lock. Every instance the candidate replaced (recorded
+    /// in `prepared.retired_on_commit`) and every name that left the serving
+    /// generation entirely then starts its drain-gated retirement on the
+    /// retire task sink: the overlap counter marks it draining synchronously
+    /// (so an immediately following [`Self::prepare`] sees the overlap), its
+    /// lease tracker retires, and the spawned task waits for the last handle
+    /// to drop before running the stop hook inside the instance's stop
+    /// budget. A replaced instance's own dependencies stay live until its
+    /// payload clears, so retirements drain in reverse topological order
+    /// without a topological pass here.
     pub fn commit_and_retire(&self, mut prepared: PreparedServiceGeneration) {
         prepared.committed = true;
-        let retired = std::mem::take(&mut prepared.retired_on_commit);
+        let replaced = std::mem::take(&mut prepared.retired_on_commit);
         let old = self.swap_committed(Arc::clone(&prepared.candidate));
-        for (name, instance) in retired {
-            let policy = old
-                .as_ref()
-                .and_then(|generation| generation.entries.get(&name).map(|entry| entry.policy))
-                .unwrap_or_default();
-            self.spawn_retire(&name, instance, policy);
+        let retiring = retiring_instances(replaced, old.as_deref(), &prepared.candidate);
+        let (mut waiters, mut senders) = retirement_channels(&retiring, old.as_deref());
+        for (name, instance, policy) in retiring {
+            let waiters = waiters.remove(&name).unwrap_or_default();
+            let done = senders.remove(&name).unwrap_or_default();
+            self.spawn_retire(&name, instance, policy, None, (waiters, done));
         }
+    }
+
+    /// Retire the committed generation and await every pending retirement,
+    /// bounded by `remaining`.
+    ///
+    /// Marks every live instance retired — its overlap counter draining
+    /// synchronously and its lease tracker retired — with the process
+    /// shutdown deadline as each retirement's ceiling: both the lease drain
+    /// and the stop sequence are clamped to it. Joining the retire task sink
+    /// (including tasks an earlier reload or rollback left in it) is bounded
+    /// by the same deadline, so a leaked handle or a hung stop can never
+    /// wedge process exit.
+    pub async fn shutdown(&self, remaining: Duration) {
+        let deadline = add_clamped_duration(Instant::now(), remaining);
+        let committed = self.state.lock().committed.take();
+        if let Some(generation) = committed {
+            let mut retiring: Vec<(String, Arc<ErasedService>, ServicePolicy)> = generation
+                .entries
+                .iter()
+                .map(|(name, entry)| (name.clone(), Arc::clone(&entry.instance), entry.policy))
+                .collect();
+            sort_retiring(&mut retiring, Some(&generation));
+            let (mut waiters, mut senders) = retirement_channels(&retiring, Some(&generation));
+            for (name, instance, policy) in retiring {
+                let waiters = waiters.remove(&name).unwrap_or_default();
+                let done = senders.remove(&name).unwrap_or_default();
+                self.spawn_retire(&name, instance, policy, Some(deadline), (waiters, done));
+            }
+        }
+        poll_on_runtime(self.runtime.handle(), retire::join_retire_tasks(&self.state, deadline)).await;
     }
 
     /// Prepare one service: guards, classification against the committed
@@ -671,23 +791,221 @@ impl ServiceRegistry {
         self.state.lock().committed.replace(candidate)
     }
 
-    /// Spawn one instance's retirement onto the retire task sink, reserving
-    /// the draining counter synchronously before spawning.
-    fn spawn_retire(&self, name: &str, instance: Arc<ErasedService>, policy: ServicePolicy) {
+    /// Spawn one instance's retirement onto the retire task sink: mark it
+    /// draining synchronously (so an immediately following prepare sees the
+    /// overlap), retire its lease tracker, wait for any retiring dependents
+    /// to finish, then run the drain-gated teardown bounded by
+    /// `outer_ceiling` (the process shutdown deadline, or `None` for reload
+    /// retirement, which waits for leases unbounded).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the retirement task carries its ordering edges and deadline"
+    )]
+    fn spawn_retire(
+        &self,
+        name: &str,
+        instance: Arc<ErasedService>,
+        policy: ServicePolicy,
+        outer_ceiling: Option<Instant>,
+        order: RetirementOrder,
+    ) {
+        let (waiters, done) = order;
         let tracker = self.tracker_for(name);
         tracker.draining_instances.fetch_add(1, Ordering::SeqCst);
-        let draining = DrainingGuard::new(Arc::clone(&tracker));
+        let draining = DrainingGuard::new(tracker);
         let cleanup_guard = CleanupAbortGuard::new(&instance.cleanup);
         instance.tracker.retire();
         let handle = self.runtime.handle().clone();
+        let name = name.to_owned();
         self.state.lock().retire_tasks.spawn_on(
             async move {
-                let _draining = draining;
-                retire_instance(&instance, policy, None, cleanup_guard).await;
+                // Declared dependents retire first even when they hold no
+                // lease on this instance; a dropped sender means the
+                // dependent finished or was aborted at the deadline.
+                for waiter in waiters {
+                    if let Some(deadline) = outer_ceiling {
+                        let _waited = tokio::time::timeout_at(deadline.into(), waiter).await;
+                    } else {
+                        let _waited = waiter.await;
+                    }
+                }
+                retire::retire_with_accounting(name, instance, policy, draining, outer_ceiling, cleanup_guard).await;
+                drop(done);
             },
             &handle,
         );
     }
+
+    /// The `(draining, abandoned)` overlap counts for the service `name`.
+    ///
+    /// Lock-free — the counters are atomics, so serving-path readers
+    /// (readiness, the services API) never contend on registry state.
+    /// Unknown names report `(0, 0)`.
+    #[must_use]
+    pub fn overlap_counts(&self, name: &str) -> (usize, usize) {
+        overlap_counts(&self.overlap, name)
+    }
+
+    /// Overlap views for service names that are absent from `generation` but
+    /// still have draining or abandoned instances, sorted by name.
+    ///
+    /// A name only in the overlap map is a removed or fully replaced service
+    /// whose old instances have not finished retiring yet.
+    #[must_use]
+    pub fn retiring_only_views(&self, generation: &ServiceGeneration) -> Vec<RetiringServiceView> {
+        retiring_only_views(&self.overlap, generation)
+    }
+
+    /// A cloneable, lock-free view of this registry's overlap counters, for
+    /// serving-path readers (readiness, the services API) that must not hold
+    /// the registry itself.
+    #[must_use]
+    pub fn overlap_view(&self) -> ServiceOverlapView {
+        ServiceOverlapView {
+            overlap: Arc::clone(&self.overlap),
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// ServiceOverlapView, ServiceView, ServiceSnapshot
+// -----------------------------------------------------------------------------
+
+/// Cloneable, lock-free view of the registry's per-service overlap counters:
+/// draining and abandoned instances across reloads and shutdown (crate-internal
+/// shared with `ServiceRegistry` through one map).
+///
+/// Serving-path readers hold one of these (via
+/// [`ServiceRegistry::overlap_view`]) instead of the registry: the counters
+/// are atomics in a sharded map, so reads never contend on registry state and
+/// never observe a lock.
+#[derive(Clone)]
+pub struct ServiceOverlapView {
+    /// The registry's overlap counters, shared by reference.
+    overlap: Arc<DashMap<String, Arc<OverlapTracker>>>,
+}
+
+impl ServiceOverlapView {
+    /// The `(draining, abandoned)` overlap counts for the service `name`;
+    /// `(0, 0)` for unknown names.
+    #[must_use]
+    pub fn counts(&self, name: &str) -> (usize, usize) {
+        overlap_counts(&self.overlap, name)
+    }
+
+    /// Overlap views for service names that are absent from `generation` but
+    /// still have draining or abandoned instances, sorted by name.
+    #[must_use]
+    pub fn retiring_only_views(&self, generation: &ServiceGeneration) -> Vec<RetiringServiceView> {
+        retiring_only_views(&self.overlap, generation)
+    }
+
+    /// One serving-wide snapshot of `generation`, as the services API and
+    /// readiness report it.
+    ///
+    /// `usage` maps a service name to the pipeline names that reference it;
+    /// a service no pipeline references reports an empty set. `now` stamps
+    /// heartbeat staleness against each entry's `health_max_age`.
+    #[must_use]
+    pub fn snapshot(
+        &self,
+        generation: &ServiceGeneration,
+        usage: &BTreeMap<String, BTreeSet<String>>,
+        now: Instant,
+    ) -> ServiceSnapshot {
+        let inputs = SnapshotInputs {
+            dependents: &dependents_by_name(generation),
+            usage,
+            now,
+        };
+        let mut services: Vec<ServiceView> = generation
+            .iter()
+            .map(|(name, entry)| self.service_view(name, entry, &inputs))
+            .collect();
+        services.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+        ServiceSnapshot {
+            generation: generation.id,
+            services,
+            retiring_only: self.retiring_only_views(generation),
+        }
+    }
+
+    /// One entry's serving view (crate-internal).
+    fn service_view(&self, name: &str, entry: &ServiceEntry, inputs: &SnapshotInputs<'_>) -> ServiceView {
+        let health = entry.snapshot();
+        let (draining_instances, abandoned_instances) = self.counts(name);
+        ServiceView {
+            name: name.to_owned(),
+            type_name: entry.type_name().to_owned(),
+            health,
+            stale: health.is_stale(inputs.now, entry.policy.health_max_age),
+            policy: entry.policy,
+            created_generation: entry.created_generation,
+            pipelines: inputs.usage.get(name).cloned().unwrap_or_default(),
+            dependencies: entry.dependencies().clone(),
+            dependents: inputs.dependents.get(name).cloned().unwrap_or_default(),
+            draining_instances,
+            abandoned_instances,
+        }
+    }
+}
+
+/// What one snapshot build reads besides the generation itself
+/// (crate-internal).
+struct SnapshotInputs<'a> {
+    /// Dependents by service name: for every live entry, each declared
+    /// dependency maps to the set of names that declared it.
+    dependents: &'a BTreeMap<String, BTreeSet<String>>,
+    /// Pipeline names by referencing service name.
+    usage: &'a BTreeMap<String, BTreeSet<String>>,
+    /// The instant heartbeat staleness is measured against.
+    now: Instant,
+}
+
+/// Read-only observability view of one live service, as the services API
+/// reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ServiceView {
+    /// The service's configured name.
+    pub name: String,
+    /// The payload type name, for diagnostics.
+    pub type_name: String,
+    /// The service's current health and how fresh that answer is.
+    pub health: HealthSnapshot,
+    /// Whether `health` is stale against the entry's `health_max_age`.
+    pub stale: bool,
+    /// The effective operating policy for this instance.
+    pub policy: ServicePolicy,
+    /// Generation id in which this instance was created.
+    pub created_generation: u64,
+    /// Pipeline names referencing this service.
+    pub pipelines: BTreeSet<String>,
+    /// Dependency names this instance declared in `validate_config`.
+    pub dependencies: BTreeSet<String>,
+    /// Live services that declared this one as a dependency.
+    pub dependents: BTreeSet<String>,
+    /// Old-generation instances currently draining (retired but not yet
+    /// fully stopped).
+    pub draining_instances: usize,
+    /// Retiring instances that hit their stop budget without finishing and
+    /// are kept alive only by outstanding leases.
+    pub abandoned_instances: usize,
+}
+
+/// One serving-wide snapshot of the service registry: every live service's
+/// view plus the retiring-only overlap views, as the services API and
+/// readiness report them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ServiceSnapshot {
+    /// The snapshot's serving generation id.
+    pub generation: u64,
+    /// Views of the live services, sorted by name.
+    pub services: Vec<ServiceView>,
+    /// Removed services absent from the serving generation that still have
+    /// draining or abandoned instances.
+    pub retiring_only: Vec<RetiringServiceView>,
 }
 
 // -----------------------------------------------------------------------------
@@ -736,6 +1054,62 @@ impl Drop for CreateCleanupGuard {
             &runtime,
         );
     }
+}
+
+/// The lock-free `(draining, abandoned)` overlap counts for `name` in
+/// `overlap`; `(0, 0)` for unknown names (crate-internal).
+fn overlap_counts(overlap: &DashMap<String, Arc<OverlapTracker>>, name: &str) -> (usize, usize) {
+    overlap.get(name).map_or((0, 0), |tracker| {
+        (
+            tracker.draining_instances.load(Ordering::SeqCst),
+            tracker.abandoned_instances.load(Ordering::SeqCst),
+        )
+    })
+}
+
+/// Overlap views for names in `overlap` that are absent from `generation` but
+/// still have draining or abandoned instances, sorted by name
+/// (crate-internal).
+fn retiring_only_views(
+    overlap: &DashMap<String, Arc<OverlapTracker>>,
+    generation: &ServiceGeneration,
+) -> Vec<RetiringServiceView> {
+    let mut views: Vec<RetiringServiceView> = overlap
+        .iter()
+        .filter_map(|entry| {
+            let name = entry.key();
+            if generation.contains(name) {
+                return None;
+            }
+            let tracker = entry.value();
+            let (draining_instances, abandoned_instances) = (
+                tracker.draining_instances.load(Ordering::SeqCst),
+                tracker.abandoned_instances.load(Ordering::SeqCst),
+            );
+            (draining_instances > 0 || abandoned_instances > 0).then(|| RetiringServiceView {
+                name: name.clone(),
+                draining_instances,
+                abandoned_instances,
+            })
+        })
+        .collect();
+    views.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+    views
+}
+
+/// Dependents by service name: for every live entry, each declared dependency
+/// maps to the set of names that declared it (crate-internal).
+fn dependents_by_name(generation: &ServiceGeneration) -> BTreeMap<String, BTreeSet<String>> {
+    let mut dependents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (name, entry) in generation.iter() {
+        for dependency in entry.dependencies() {
+            dependents
+                .entry(dependency.clone())
+                .or_default()
+                .insert(name.to_owned());
+        }
+    }
+    dependents
 }
 
 /// Poll `fut` with `handle` entered on every poll (crate-internal).
@@ -886,46 +1260,127 @@ async fn run_migration(
     }
 }
 
-/// Run an instance's type-erased stop hook, if one was registered.
-async fn run_stop_hook(stop: Option<ErasedStopFn>, ctx: StopContext) -> Result<(), StopError> {
-    match stop {
-        Some(hook) => hook(ctx).await,
-        None => Ok(()),
+/// The instances a commit retires, with the policy that governed them
+/// (crate-internal): those `replaced` (the candidate rebuilt them, recorded
+/// by prepare) plus every name that left the serving generation entirely
+/// (absent from the candidate), ordered dependents before dependencies.
+fn retiring_instances(
+    replaced: Vec<(String, Arc<ErasedService>)>,
+    old: Option<&ServiceGeneration>,
+    candidate: &ServiceGeneration,
+) -> Vec<(String, Arc<ErasedService>, ServicePolicy)> {
+    let mut retiring: Vec<(String, Arc<ErasedService>, ServicePolicy)> = Vec::new();
+    for (name, instance) in replaced {
+        let policy = old
+            .and_then(|generation| generation.entries.get(&name).map(|entry| entry.policy))
+            .unwrap_or_default();
+        retiring.push((name, instance, policy));
     }
+    if let Some(generation) = old {
+        for (name, entry) in &generation.entries {
+            if !candidate.entries.contains_key(name) {
+                retiring.push((name.clone(), Arc::clone(&entry.instance), entry.policy));
+            }
+        }
+    }
+    sort_retiring(&mut retiring, old);
+    retiring
 }
 
-/// Stop and clear one instance outside the serving generation: retire its
-/// lease tracker, wait for outstanding leases to drain, run its stop hook
-/// inside the policy's stop budget, then drop the live payload when the stop
-/// hook concluded so upstream dependency leases release in order.
-async fn retire_instance(
-    instance: &Arc<ErasedService>,
-    policy: ServicePolicy,
-    drain_timeout: Option<Duration>,
-    mut cleanup_guard: CleanupAbortGuard,
-) {
-    instance.tracker.retire();
-    let drained = if let Some(limit) = drain_timeout {
-        timeout(limit, instance.tracker.wait_drained()).await.is_ok()
-    } else {
-        instance.tracker.wait_drained().await;
-        true
-    };
-    if !drained {
-        drop(cleanup_guard);
+/// Order `retiring` dependents before their dependencies using the declared
+/// dependency graph, independent of retained handles (crate-internal).
+///
+/// Depth is the longest path to a dependency; dependents have a greater
+/// depth than their dependencies, so sorting by descending depth stops
+/// dependents first. Names absent from `generation` sort last.
+fn sort_retiring(retiring: &mut [(String, Arc<ErasedService>, ServicePolicy)], generation: Option<&ServiceGeneration>) {
+    let Some(generation) = generation else {
+        retiring.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         return;
+    };
+    let mut memo = HashMap::new();
+    let mut depths = BTreeMap::new();
+    for (name, ..) in retiring.iter() {
+        let depth = retirement_depth(name, &generation.entries, &mut memo);
+        depths.insert(name.clone(), depth);
     }
-    let stop = instance.take_stop();
-    let outer = CancellationToken::new();
-    let outcome = instance
-        .cleanup
-        .shutdown_and_stop(move |ctx: StopContext| run_stop_hook(stop, ctx), policy, &outer, None)
-        .await;
-    cleanup_guard.disarm();
-    trace!(?outcome, "service instance stopped outside the serving generation");
-    if matches!(outcome, StopOutcome::Stopped | StopOutcome::Failed(_)) {
-        instance.clear_payload();
+    retiring.sort_by(|left, right| {
+        let left_depth = depths.get(&left.0).copied().unwrap_or(0);
+        let right_depth = depths.get(&right.0).copied().unwrap_or(0);
+        right_depth.cmp(&left_depth).then_with(|| left.0.cmp(&right.0))
+    });
+}
+
+/// Build dependent-completion channels for `retiring` (crate-internal).
+///
+/// For every declared edge from a retiring dependent to a retiring
+/// dependency, one oneshot sender is held by the dependent's retirement task
+/// and its receiver by the dependency's task. The dependency waits for all
+/// such receivers before stopping, so declared ordering holds even when the
+/// dependent dropped its handle after `create`.
+fn retirement_channels(
+    retiring: &[(String, Arc<ErasedService>, ServicePolicy)],
+    generation: Option<&ServiceGeneration>,
+) -> RetirementChannels {
+    let names: BTreeSet<String> = retiring.iter().map(|(name, ..)| name.clone()).collect();
+    let mut waiters: BTreeMap<String, RetireReceivers> = BTreeMap::new();
+    let mut senders: BTreeMap<String, RetireSenders> = BTreeMap::new();
+    let Some(generation) = generation else {
+        return (waiters, senders);
+    };
+    for (name, ..) in retiring {
+        let Some(entry) = generation.entries.get(name) else {
+            continue;
+        };
+        for dependency in entry.dependencies() {
+            if !names.contains(dependency) {
+                continue;
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            senders.entry(name.clone()).or_default().push(tx);
+            waiters.entry(dependency.clone()).or_default().push(rx);
+        }
     }
+    (waiters, senders)
+}
+
+/// Longest dependency path from `name` within `entries` (crate-internal).
+fn retirement_depth(name: &str, entries: &HashMap<String, ServiceEntry>, memo: &mut HashMap<String, usize>) -> usize {
+    if let Some(depth) = memo.get(name) {
+        return *depth;
+    }
+    let depth = entries.get(name).map_or(0, |entry| {
+        entry
+            .dependencies()
+            .iter()
+            .filter(|dependency| entries.contains_key(*dependency))
+            .map(|dependency| 1 + retirement_depth(dependency, entries, memo))
+            .max()
+            .unwrap_or(0)
+    });
+    memo.insert(name.to_owned(), depth);
+    depth
+}
+
+/// Read-only observability view of one service name whose old instances are
+/// retiring outside the serving generation.
+///
+/// Sourced from the registry's lock-free overlap counters, so serving-path
+/// readers never contend on registry state. A name appears here (through
+/// [`ServiceRegistry::retiring_only_views`] or
+/// [`ServiceOverlapView::retiring_only_views`]) only while it has draining or
+/// abandoned instances and is absent from the live serving view.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive]
+pub struct RetiringServiceView {
+    /// The retiring service's configured name.
+    pub name: String,
+    /// Old-generation instances currently draining (retired but not yet
+    /// fully stopped).
+    pub draining_instances: usize,
+    /// Retiring instances that hit their stop budget without finishing and
+    /// are kept alive only by outstanding leases.
+    pub abandoned_instances: usize,
 }
 
 // -----------------------------------------------------------------------------
@@ -944,14 +1399,17 @@ async fn retire_instance(
     reason = "tests use unwrap/expect/indexing/panic for brevity; `create` keeps the frozen RPITIT signature and tests exceed the function-size lint"
 )]
 mod tests {
-    use std::{sync::atomic::AtomicBool, time::Instant};
+    use std::sync::atomic::AtomicBool;
 
     use praxis_core::config::{ServiceInstanceConfig, ServicePolicyOverrides};
     use serde::{Deserialize, Serialize};
     use tokio::time::sleep;
 
     use super::*;
-    use crate::service::{RuntimeMode, Service, ServiceDeps, ServiceFactory};
+    use crate::service::{
+        RuntimeMode, Service, ServiceDeps, ServiceFactory, ServiceHandle, ServiceHealth,
+        test_service::{TestEvent, TestService, TestServiceControl, TestServiceFactory},
+    };
 
     /// Recorder shared by the `probe` factories.
     #[derive(Default)]
@@ -1959,6 +2417,650 @@ mod tests {
                 state.retire_tasks.is_empty()
             },
             "the bounded cleanup task to leave the retire sink",
+        )
+        .await;
+    }
+    // -------------------------------------------------------------------------
+    // S2-2: commit_and_retire, bounded shutdown (TestServiceFactory slices)
+    // -------------------------------------------------------------------------
+
+    /// A registry with one `test_service` factory, plus its control.
+    fn test_service_registry() -> (ServiceRegistry, TestServiceControl) {
+        let control = TestServiceControl::new();
+        let mut factories = ServiceFactoryRegistry::new();
+        factories
+            .register("test_service", TestServiceFactory::new(control.clone()))
+            .unwrap();
+        (shared_registry(factories), control)
+    }
+
+    /// One `test_service` instance entry from a YAML body.
+    fn test_instance(name: &str, body: &str) -> (String, ServiceInstanceConfig) {
+        instance(name, "test_service", body)
+    }
+
+    /// Validate and prepare the next generation for `cfg` against `registry`.
+    async fn reload(
+        registry: &ServiceRegistry,
+        cfg: &ServicesConfig,
+        direct: &[&str],
+    ) -> Result<PreparedServiceGeneration, ServiceError> {
+        let validated = ServiceRegistry::validate(cfg, &registry.factories)?;
+        let refs = closure(&validated, direct);
+        let retained = BTreeSet::new();
+        registry
+            .prepare(validated, &refs, &retained, &CancellationToken::new())
+            .await
+    }
+
+    /// Mint a leased handle to the committed instance `name`, the way a
+    /// serving pipeline's activation slot holds one.
+    fn committed_handle(registry: &ServiceRegistry, name: &str) -> ServiceHandle<TestService> {
+        let state = registry.state.lock();
+        state
+            .committed
+            .as_ref()
+            .and_then(|generation| generation.entries.get(name))
+            .map(|entry| entry.instance.handle::<TestService>(name))
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn long_lived_handle_from_older_generation_keeps_reused_instance_alive() {
+        let (registry, control) = test_service_registry();
+
+        // Generation 1 creates the instance.
+        let cfg = services_config(vec![test_instance("s", "label: s\nepoch: 0")]);
+        registry.commit_and_retire(reload(&registry, &cfg, &["s"]).await.unwrap());
+        let gen1_handle = committed_handle(&registry, "s");
+
+        // Generation 2 reuses the exact instance.
+        let prepared = reload(&registry, &cfg, &["s"]).await.unwrap();
+        assert!(prepared.restarted.is_empty(), "an unchanged reload reuses the instance");
+        registry.commit_and_retire(prepared);
+        let reused_handle = committed_handle(&registry, "s");
+
+        // Generation 3 removes the name entirely.
+        let removed = services_config(vec![]);
+        registry.commit_and_retire(reload(&registry, &removed, &[]).await.unwrap());
+
+        // Dropping the newer handle must not stop the instance while the
+        // older handle still holds a lease.
+        drop(reused_handle);
+        sleep(Duration::from_millis(100)).await;
+        assert!(
+            !control
+                .events()
+                .iter()
+                .any(|event| *event == TestEvent::StopStarted("s".to_owned())),
+            "the reused instance must not stop while its generation-1 handle is still held"
+        );
+
+        drop(gen1_handle);
+        assert!(
+            control.wait_for(&TestEvent::StopOk("s".to_owned())).await,
+            "on_stop runs immediately once the last handle drops"
+        );
+        wait_until(
+            || registry.overlap_counts("s") == (0, 0),
+            "the removal retirement to finish",
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dependent_services_drain_in_reverse_topological_order() {
+        let (registry, control) = test_service_registry();
+        let cfg = services_config(vec![
+            test_instance("a", "label: a\ndepends_on: b\nepoch: 0"),
+            test_instance("b", "label: b\nepoch: 0"),
+        ]);
+        registry.commit_and_retire(reload(&registry, &cfg, &["a"]).await.unwrap());
+        let handle_a = committed_handle(&registry, "a");
+        let handle_b = committed_handle(&registry, "b");
+
+        // Restarting b cascades a restart to its dependent a; both old
+        // instances retire together.
+        let cfg2 = services_config(vec![
+            test_instance("a", "label: a\ndepends_on: b\nepoch: 0"),
+            test_instance("b", "label: b\nepoch: 1"),
+        ]);
+        let prepared = reload(&registry, &cfg2, &["a"]).await.unwrap();
+        assert_eq!(
+            prepared.restarted,
+            BTreeSet::from(["a".to_owned(), "b".to_owned()]),
+            "restarting b cascades a restart to its dependent a"
+        );
+        registry.commit_and_retire(prepared);
+        drop((handle_a, handle_b));
+
+        assert!(
+            control.wait_for(&TestEvent::StopOk("b".to_owned())).await,
+            "both retirements must conclude"
+        );
+        let saw = TestEvent::StopSawDependencyStopped {
+            stopper: "a".to_owned(),
+            dependency: "b".to_owned(),
+            dependency_stopped: false,
+        };
+        let events = control.events();
+        let position = |event: &TestEvent| events.iter().position(|recorded| recorded == event);
+        let (Some(stop_a), Some(saw_dep), Some(stop_ok_a), Some(stop_b), Some(stop_ok_b)) = (
+            position(&TestEvent::StopStarted("a".to_owned())),
+            position(&saw),
+            position(&TestEvent::StopOk("a".to_owned())),
+            position(&TestEvent::StopStarted("b".to_owned())),
+            position(&TestEvent::StopOk("b".to_owned())),
+        ) else {
+            panic!("every lifecycle event must be recorded: {events:?}");
+        };
+        assert!(
+            stop_a < saw_dep && saw_dep < stop_ok_a && stop_ok_a < stop_b && stop_b < stop_ok_b,
+            "a stops against a still-live b, and b stops only after a's payload cleared: {events:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn draining_instances_blocks_overlap_and_clears_on_stop_completion() {
+        let (registry, _control) = test_service_registry();
+        let mut inst = test_instance("s", "label: s\nepoch: 0");
+        inst.1.policy.max_overlapping_instances = Some(2);
+        let cfg = services_config(vec![inst]);
+        registry.commit_and_retire(reload(&registry, &cfg, &["s"]).await.unwrap());
+        assert_eq!(
+            registry.overlap_counts("s"),
+            (0, 0),
+            "steady state has no draining instances"
+        );
+        let handle = committed_handle(&registry, "s");
+
+        // A restart replaces the instance, which drains while the handle lives.
+        let mut inst = test_instance("s", "label: s\nepoch: 1");
+        inst.1.policy.max_overlapping_instances = Some(2);
+        let cfg2 = services_config(vec![inst]);
+        registry.commit_and_retire(reload(&registry, &cfg2, &["s"]).await.unwrap());
+        assert_eq!(
+            registry.overlap_counts("s"),
+            (1, 0),
+            "the replaced instance is draining"
+        );
+
+        // A second restart at max_overlapping_instances == 2 must fail while
+        // one live and one draining instance exist.
+        let mut inst = test_instance("s", "label: s\nepoch: 2");
+        inst.1.policy.max_overlapping_instances = Some(2);
+        let cfg3 = services_config(vec![inst]);
+        let Err(err) = reload(&registry, &cfg3, &["s"]).await else {
+            panic!("the overlap bound must reject the second restart");
+        };
+        assert!(
+            matches!(&err, ServiceError::OverlapLimit { name, max } if name == "s" && *max == 2),
+            "one live plus one draining instance reports the transient OverlapLimit, got: {err:?}"
+        );
+
+        // Once the lease drops and the stop completes, the retry succeeds.
+        drop(handle);
+        wait_until(
+            || registry.overlap_counts("s") == (0, 0),
+            "the first replacement's retirement to finish",
+        )
+        .await;
+        registry.commit_and_retire(reload(&registry, &cfg3, &["s"]).await.unwrap());
+        wait_until(
+            || registry.overlap_counts("s") == (0, 0),
+            "the second replacement's retirement to finish",
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_error_clears_payload_and_decrements_draining_without_abandoning() {
+        let (registry, control) = test_service_registry();
+        let cfg = services_config(vec![test_instance("s", "label: s\nstop: fail\nepoch: 0")]);
+        registry.commit_and_retire(reload(&registry, &cfg, &["s"]).await.unwrap());
+
+        let cfg2 = services_config(vec![test_instance("s", "label: s\nstop: fail\nepoch: 1")]);
+        registry.commit_and_retire(reload(&registry, &cfg2, &["s"]).await.unwrap());
+
+        assert!(
+            control.wait_for(&TestEvent::StopFailed("s".to_owned())).await,
+            "the replaced instance's stop hook runs and fails"
+        );
+        assert!(
+            control.wait_for(&TestEvent::PayloadDropped("s".to_owned())).await,
+            "a failed stop still clears the live payload"
+        );
+        wait_until(
+            || registry.overlap_counts("s") == (0, 0),
+            "the retirement accounting to finish",
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hung_stop_moves_to_abandoned_and_trips_restart_required() {
+        let (registry, control) = test_service_registry();
+        let mut inst = test_instance("s", "label: s\nstop: hang\nepoch: 0");
+        inst.1.policy.stop_deadline = Some(Duration::from_millis(100));
+        let cfg = services_config(vec![inst]);
+        registry.commit_and_retire(reload(&registry, &cfg, &["s"]).await.unwrap());
+
+        let mut inst = test_instance("s", "label: s\nstop: hang\nepoch: 1");
+        inst.1.policy.stop_deadline = Some(Duration::from_millis(100));
+        let cfg2 = services_config(vec![inst]);
+        registry.commit_and_retire(reload(&registry, &cfg2, &["s"]).await.unwrap());
+
+        wait_until(
+            || registry.overlap_counts("s") == (0, 1),
+            "the hung stop to move from draining to abandoned",
+        )
+        .await;
+        let events = control.events();
+        assert!(
+            events
+                .iter()
+                .any(|event| *event == TestEvent::StopStarted("s".to_owned())),
+            "the hung stop hook did start: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|event| *event == TestEvent::StopOk("s".to_owned())),
+            "a hung stop never concludes: it is abandoned at the stop deadline, not completed: {events:?}"
+        );
+
+        // The next restart must refuse while the abandoned instance counts
+        // against max_abandoned_instances (default 1).
+        let mut inst = test_instance("s", "label: s\nstop: hang\nepoch: 2");
+        inst.1.policy.stop_deadline = Some(Duration::from_millis(100));
+        let cfg3 = services_config(vec![inst]);
+        let Err(err) = reload(&registry, &cfg3, &["s"]).await else {
+            panic!("the abandonment bound must reject the restart");
+        };
+        assert!(
+            matches!(err, ServiceError::RestartRequired { .. }),
+            "one abandoned instance at max_abandoned_instances == 1 trips RestartRequired, got: {err:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_retires_never_reloaded_dag_and_bounds_leaked_lease_or_hung_stop() {
+        // A never-reloaded A -> B registry retires in reverse topological order.
+        let (registry, control) = test_service_registry();
+        let cfg = services_config(vec![
+            test_instance("a", "label: a\ndepends_on: b\nepoch: 0"),
+            test_instance("b", "label: b\nepoch: 0"),
+        ]);
+        registry.commit_and_retire(reload(&registry, &cfg, &["a"]).await.unwrap());
+        let handle_a = committed_handle(&registry, "a");
+        let handle_b = committed_handle(&registry, "b");
+        drop((handle_a, handle_b));
+        let started = Instant::now();
+        registry.shutdown(Duration::from_secs(5)).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "shutdown returns as soon as every stop concludes"
+        );
+        let events = control.events();
+        let position = |event: &TestEvent| events.iter().position(|recorded| recorded == event);
+        let (Some(stop_a), Some(stop_b)) = (
+            position(&TestEvent::StopStarted("a".to_owned())),
+            position(&TestEvent::StopStarted("b".to_owned())),
+        ) else {
+            panic!("both stops must run under shutdown: {events:?}");
+        };
+        assert!(
+            stop_a < stop_b,
+            "the dependent a stops before its dependency b: {events:?}"
+        );
+
+        // A leaked handle holds wait_drained past the shutdown budget.
+        let (registry, control) = test_service_registry();
+        let cfg = services_config(vec![test_instance("s", "label: s\nepoch: 0")]);
+        registry.commit_and_retire(reload(&registry, &cfg, &["s"]).await.unwrap());
+        let instance = {
+            let state = registry.state.lock();
+            Arc::clone(&state.committed.as_ref().unwrap().entries.get("s").unwrap().instance)
+        };
+        let leaked = committed_handle(&registry, "s");
+        let started = Instant::now();
+        registry.shutdown(Duration::from_millis(100)).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(1_000),
+            "shutdown must never exceed its budget on a leaked handle"
+        );
+        wait_until(
+            || registry.overlap_counts("s") == (0, 1),
+            "the detached retirement to record the abandonment",
+        )
+        .await;
+        assert!(
+            !control
+                .events()
+                .iter()
+                .any(|event| *event == TestEvent::StopStarted("s".to_owned())),
+            "a leaked lease skips on_stop entirely: never close a resource under an active holder"
+        );
+        assert!(
+            !control
+                .events()
+                .iter()
+                .any(|event| *event == TestEvent::PayloadDropped("s".to_owned())),
+            "the live payload is never cleared while the leaked handle still holds it"
+        );
+        assert_eq!(
+            instance.snapshot().state,
+            ServiceHealth::Ready,
+            "the abandoned instance keeps its live payload under the active lease"
+        );
+        drop((leaked, instance));
+
+        // A hung stop is bounded by the same ceiling.
+        let (registry, _control) = test_service_registry();
+        let cfg = services_config(vec![test_instance("s", "label: s\nstop: hang\nepoch: 0")]);
+        registry.commit_and_retire(reload(&registry, &cfg, &["s"]).await.unwrap());
+        let started = Instant::now();
+        registry.shutdown(Duration::from_millis(100)).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(1_000),
+            "shutdown must never exceed its budget on a hung stop"
+        );
+        wait_until(
+            || registry.overlap_counts("s") == (0, 1),
+            "the hung stop to be recorded as abandoned",
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hung_dependent_gates_its_dependency_until_the_ceiling_bounds_it() {
+        let (registry, control) = test_service_registry();
+        let mut a = test_instance("a", "label: a\ndepends_on: b\nstop: hang\nepoch: 0");
+        a.1.policy.stop_deadline = Some(Duration::from_millis(100));
+        // b hangs too, so its stop can only conclude through the shutdown
+        // ceiling: the order of the two stop-start events is what proves a
+        // kept b leased while a's stop was pending.
+        let b = test_instance("b", "label: b\nstop: hang\nepoch: 0");
+        let cfg = services_config(vec![a, b]);
+        registry.commit_and_retire(reload(&registry, &cfg, &["a"]).await.unwrap());
+        let handle_a = committed_handle(&registry, "a");
+        let handle_b = committed_handle(&registry, "b");
+        drop((handle_a, handle_b));
+
+        let started = Instant::now();
+        registry.shutdown(Duration::from_millis(200)).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "shutdown stays inside its budget even with a hung dependent chain"
+        );
+
+        wait_until(
+            || registry.overlap_counts("a") == (0, 1),
+            "the hung dependent to be abandoned",
+        )
+        .await;
+        wait_until(
+            || registry.overlap_counts("b") == (0, 1),
+            "the dependency to be abandoned at the same ceiling",
+        )
+        .await;
+        let events = control.events();
+        let position = |event: &TestEvent| events.iter().position(|recorded| recorded == event);
+        let (Some(stop_a), Some(stop_b)) = (
+            position(&TestEvent::StopStarted("a".to_owned())),
+            position(&TestEvent::StopStarted("b".to_owned())),
+        ) else {
+            panic!("both stop hooks must start: {events:?}");
+        };
+        assert!(
+            stop_a < stop_b,
+            "b's stop starts only after a's hung stop gave up and released the lease: {events:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn overlap_view_snapshot_reports_live_services_and_retiring_only_overlap() {
+        let (registry, _control) = test_service_registry();
+        let cfg = services_config(vec![
+            test_instance("s", "label: s\nepoch: 0"),
+            test_instance("t", "label: t\ndepends_on: s\nepoch: 0"),
+        ]);
+        registry.commit_and_retire(reload(&registry, &cfg, &["t"]).await.unwrap());
+        let handle = committed_handle(&registry, "s");
+        let committed = {
+            let state = registry.state.lock();
+            Arc::clone(state.committed.as_ref().unwrap())
+        };
+
+        // The cross-crate read API on the committed generation.
+        assert_eq!(committed.len(), 2, "the committed generation serves both instances");
+        assert!(
+            committed.contains("s") && committed.contains("t"),
+            "contains answers by name"
+        );
+        assert_eq!(committed.iter().count(), 2, "iter visits every entry once");
+        let s_entry = committed.get("s").unwrap();
+        let t_entry = committed.get("t").unwrap();
+        assert_eq!(
+            s_entry.factory_id(),
+            "test_service",
+            "factory_id exposes the registered type"
+        );
+        assert!(
+            s_entry.type_name().contains("TestService"),
+            "type_name exposes the payload type, got: {}",
+            s_entry.type_name()
+        );
+        assert!(s_entry.dependencies().is_empty(), "s declares no dependencies");
+        assert_eq!(
+            t_entry.dependencies(),
+            &BTreeSet::from(["s".to_owned()]),
+            "t declares its s dependency"
+        );
+        assert_eq!(
+            s_entry.snapshot().state,
+            ServiceHealth::Ready,
+            "entry snapshot reports health"
+        );
+        assert!(
+            !s_entry.same_instance(t_entry),
+            "distinct instances are not pointer-equal"
+        );
+        assert!(
+            s_entry.same_instance(committed.get("s").unwrap()),
+            "the same entry is pointer-equal"
+        );
+
+        // Remove s and t; the held handle keeps s draining past the commit.
+        let cfg2 = services_config(vec![test_instance("t2", "label: t2\nepoch: 0")]);
+        registry.commit_and_retire(reload(&registry, &cfg2, &["t2"]).await.unwrap());
+        let committed2 = {
+            let state = registry.state.lock();
+            Arc::clone(state.committed.as_ref().unwrap())
+        };
+
+        let view = registry.overlap_view();
+        assert_eq!(
+            view.counts("s"),
+            (1, 0),
+            "the overlap view shares the registry's counters"
+        );
+        wait_until(|| view.counts("t") == (0, 0), "t's unheld retirement to finish").await;
+        let usage = BTreeMap::from([
+            ("s".to_owned(), BTreeSet::from(["pipe_s".to_owned()])),
+            ("t2".to_owned(), BTreeSet::from(["pipe_t".to_owned()])),
+        ]);
+        let snapshot = view.snapshot(&committed2, &usage, Instant::now());
+        assert_eq!(snapshot.generation, 1, "the snapshot carries the serving generation id");
+        assert_eq!(
+            snapshot.services.len(),
+            1,
+            "only t2 is live in the committed generation"
+        );
+        let t2_view = snapshot.services.iter().find(|service| service.name == "t2").unwrap();
+        assert_eq!(
+            t2_view.pipelines,
+            BTreeSet::from(["pipe_t".to_owned()]),
+            "usage maps pipelines onto the view"
+        );
+        assert!(
+            t2_view.dependencies.is_empty() && t2_view.dependents.is_empty(),
+            "t2 has no dependency edges"
+        );
+        assert_eq!(t2_view.health.state, ServiceHealth::Ready, "health flows into the view");
+        assert!(!t2_view.stale, "state-driven health is never stale");
+        assert_eq!(
+            snapshot.retiring_only,
+            vec![RetiringServiceView {
+                name: "s".to_owned(),
+                draining_instances: 1,
+                abandoned_instances: 0,
+            }],
+            "the removed, still-draining s shows as retiring-only"
+        );
+
+        drop(handle);
+        wait_until(|| view.counts("s") == (0, 0), "the removal retirement to finish").await;
+        let settled = view.snapshot(&committed2, &usage, Instant::now());
+        assert!(
+            settled.retiring_only.is_empty(),
+            "nothing is retiring once the drain finishes: {:?}",
+            settled.retiring_only
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_orders_dependents_before_dependencies_without_retained_handles() {
+        let (factories, shared, _classify_called) = probe_factories();
+        let cfg = services_config(vec![
+            instance("a", "probe", "value: 1\ndeps: [b]"),
+            instance("b", "probe", "value: 2"),
+        ]);
+        let validated = ServiceRegistry::validate(&cfg, &factories).unwrap();
+        let refs = closure(&validated, &["a"]);
+        let registry = shared_registry(factories);
+        let prepared = registry
+            .prepare(validated, &refs, &BTreeSet::new(), &CancellationToken::new())
+            .await
+            .unwrap();
+        registry.commit_and_retire(prepared);
+
+        // ProbeFactory resolves its dependency handle during create and drops
+        // it immediately, so no lease enforces the order; the declared graph
+        // must.
+        registry.shutdown(Duration::from_secs(5)).await;
+        assert_eq!(
+            *shared.stopped.lock(),
+            vec![1, 2],
+            "the dependent a stops before its dependency b"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_with_extreme_duration_does_not_panic() {
+        let registry = shared_registry(ServiceFactoryRegistry::new());
+        registry.shutdown(Duration::from_secs(u64::MAX)).await;
+    }
+
+    #[test]
+    fn shutdown_polls_from_a_thread_without_a_tokio_runtime() {
+        let runtime = ServiceRuntime::new(RuntimeMode::Owned { threads: 1 }).unwrap();
+        let registry = ServiceRegistry::new(runtime, ServiceFactoryRegistry::new());
+        std::thread::spawn(move || {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let std::task::Poll::Ready(()) = std::pin::pin!(registry.shutdown(Duration::from_secs(1))).poll(&mut cx)
+            else {
+                panic!("shutdown must complete on a non-Tokio thread via ServiceRuntime");
+            };
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn draining_guard_drop_publishes_abandonment_before_releasing() {
+        let tracker = Arc::new(OverlapTracker::default());
+        tracker.draining_instances.store(1, Ordering::SeqCst);
+        let guard = DrainingGuard::new(Arc::clone(&tracker));
+        drop(guard);
+        assert_eq!(
+            tracker.draining_instances.load(Ordering::SeqCst),
+            0,
+            "the reservation is released"
+        );
+        assert_eq!(
+            tracker.abandoned_instances.load(Ordering::SeqCst),
+            1,
+            "an interrupted retirement is accounted as abandoned"
+        );
+    }
+
+    #[test]
+    fn overlap_snapshot_never_combines_stale_abandoned_with_released_draining() {
+        for _ in 0..1_000 {
+            let tracker = Arc::new(OverlapTracker::default());
+            tracker.draining_instances.store(1, Ordering::SeqCst);
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let writer = {
+                let tracker = Arc::clone(&tracker);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let guard = DrainingGuard::new(Arc::clone(&tracker));
+                    guard.abandon();
+                })
+            };
+            let reader = {
+                let tracker = Arc::clone(&tracker);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..100 {
+                        let (abandoned, draining) = tracker.snapshot();
+                        assert!(
+                            !(abandoned == 0 && draining == 0),
+                            "snapshot combined a stale abandoned count with a released draining count"
+                        );
+                    }
+                })
+            };
+            reader.join().unwrap();
+            writer.join().unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rollback_releases_every_reservation_for_multiple_instances() {
+        let (factories, shared, _classify_called) = probe_factories();
+        let cfg = services_config(vec![
+            instance("a", "probe", "value: 1\ndeps: [b, c]\nfail: true"),
+            instance("b", "probe", "value: 2"),
+            instance("c", "probe", "value: 3"),
+        ]);
+        let validated = ServiceRegistry::validate(&cfg, &factories).unwrap();
+        let refs = closure(&validated, &["a"]);
+        let registry = shared_registry(factories);
+        let Err(err) = registry
+            .prepare(validated, &refs, &BTreeSet::new(), &CancellationToken::new())
+            .await
+        else {
+            panic!("the root must fail after creating b and c");
+        };
+        assert!(
+            matches!(err, ServiceError::StartupFailed { .. }),
+            "the root create failure propagates, got: {err:?}"
+        );
+        wait_until(
+            || shared.stopped.lock().len() == 2,
+            "both created instances to roll back",
+        )
+        .await;
+        assert_eq!(
+            *shared.stopped.lock(),
+            vec![3, 2],
+            "rollback runs in reverse creation order"
+        );
+        wait_until(
+            || registry.overlap_counts("b") == (0, 0) && registry.overlap_counts("c") == (0, 0),
+            "every rollback reservation to be released",
         )
         .await;
     }
