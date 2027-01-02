@@ -135,7 +135,8 @@ mod tests {
     use std::collections::HashMap;
 
     use praxis_core::config::{
-        AdminConfig, BodyLimitsConfig, InsecureOptions, Listener, MetricsConfig, RuntimeConfig, TelemetryConfig,
+        AdminConfig, BodyLimitsConfig, InsecureOptions, Listener, MetricsConfig, RuntimeConfig, ServicesConfig,
+        TelemetryConfig,
     };
     use praxis_filter::{FilterPipeline, FilterRegistry};
 
@@ -153,6 +154,7 @@ mod tests {
             listeners,
             metrics: MetricsConfig::default(),
             runtime: RuntimeConfig::default(),
+            services: ServicesConfig::default(),
             shutdown_drain_delay_secs: 0,
             shutdown_timeout_secs: 30,
             telemetry: TelemetryConfig::default(),
