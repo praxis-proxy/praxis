@@ -20,7 +20,6 @@ use std::{
     time::Duration,
 };
 
-use arc_swap::ArcSwap;
 use praxis_core::{
     ProxyError,
     config::{Config, Listener},
@@ -99,7 +98,7 @@ impl HyperTcp {
             .map_err(|err| ProxyError::Config(format!("TCP fallback pipeline: {err}")))?;
         let group = GroupContext {
             config,
-            fallback_pipeline: Arc::new(ArcSwap::from_pointee(fallback_pipeline)),
+            fallback_pipeline: Arc::new(crate::ListenerPipelineHandle::from_pointee(fallback_pipeline)),
             pipelines,
         };
 
@@ -172,7 +171,7 @@ struct GroupContext<'reg> {
     config: &'reg Config,
 
     /// Pipeline for a group whose first listener has none.
-    fallback_pipeline: Arc<ArcSwap<FilterPipeline>>,
+    fallback_pipeline: Arc<crate::ListenerPipelineHandle>,
 
     /// Each listener's pipeline.
     pipelines: &'reg ListenerPipelines,

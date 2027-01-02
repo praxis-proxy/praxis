@@ -706,21 +706,21 @@ impl PingoraRequestCtx {
 
     /// Pin the current pipeline for this request's entire lifecycle.
     ///
-    /// Clones the [`Arc`] from the [`ArcSwap`] and stores it in
-    /// [`pinned_pipeline`]. All subsequent hooks should call
-    /// [`pipeline`] instead of re-loading from the [`ArcSwap`].
+    /// Loads this listener's pipeline from its [`ListenerPipelineHandle`]
+    /// and stores it in [`pinned_pipeline`]. All subsequent hooks should
+    /// call [`pipeline`] instead of re-loading from the handle.
     ///
     /// Called by `early_request_filter` before compression negotiation;
     /// repeated calls in later hooks reuse the same generation.
     ///
-    /// [`ArcSwap`]: arc_swap::ArcSwap
+    /// [`ListenerPipelineHandle`]: crate::ListenerPipelineHandle
     /// [`pinned_pipeline`]: Self::pinned_pipeline
     /// [`pipeline`]: Self::pipeline
-    pub fn pin_pipeline(&mut self, swap: &arc_swap::ArcSwap<FilterPipeline>) -> Arc<FilterPipeline> {
+    pub fn pin_pipeline(&mut self, handle: &crate::ListenerPipelineHandle) -> Arc<FilterPipeline> {
         if let Some(existing) = &self.pinned_pipeline {
             return Arc::clone(existing);
         }
-        let pipeline = swap.load_full();
+        let pipeline = handle.load_full();
         // Extension preparation is once per request, when the pipeline is
         // pinned — not per filter context (body chunks build one each).
         pipeline.prepare_extensions(&mut self.extensions);
@@ -738,17 +738,17 @@ impl PingoraRequestCtx {
     }
 
     /// Return the pinned pipeline, falling back to a fresh
-    /// [`ArcSwap`] load when no pipeline was pinned.
+    /// handle load when no pipeline was pinned.
     ///
     /// The fallback covers early-failure paths where a lifecycle
     /// hook runs before `request_filter` (e.g. after
     /// `early_request_filter` rejection triggers `logging`).
     ///
-    /// [`ArcSwap`]: arc_swap::ArcSwap
-    pub fn pipeline(&self, swap: &arc_swap::ArcSwap<FilterPipeline>) -> Arc<FilterPipeline> {
+    /// [`ListenerPipelineHandle`]: crate::ListenerPipelineHandle
+    pub fn pipeline(&self, handle: &crate::ListenerPipelineHandle) -> Arc<FilterPipeline> {
         self.pinned_pipeline
             .as_ref()
-            .map_or_else(|| swap.load_full(), Arc::clone)
+            .map_or_else(|| handle.load_full(), Arc::clone)
     }
 }
 
@@ -1302,14 +1302,21 @@ mod tests {
     // Hot-Reload Pipeline Pinning (via production utilities)
     // -------------------------------------------------------------------------
 
+    /// A one-listener `ListenerPipelines` and its handle, for reload tests.
+    fn web_handle(pipeline: Arc<FilterPipeline>) -> (crate::ListenerPipelines, Arc<crate::ListenerPipelineHandle>) {
+        let pipelines = crate::ListenerPipelines::new(std::collections::HashMap::from([("web".to_owned(), pipeline)]));
+        let handle = Arc::clone(pipelines.get("web").expect("web handle"));
+        (pipelines, handle)
+    }
+
     #[test]
     fn pin_pipeline_captures_current_arc() {
         let registry = FilterRegistry::with_builtins();
         let pipeline_a = Arc::new(FilterPipeline::build(&mut [], &registry).unwrap());
-        let swap = arc_swap::ArcSwap::from(Arc::clone(&pipeline_a));
+        let (_, handle) = web_handle(Arc::clone(&pipeline_a));
 
         let mut ctx = default_ctx();
-        let pinned = ctx.pin_pipeline(&swap);
+        let pinned = ctx.pin_pipeline(&handle);
         assert!(
             Arc::ptr_eq(&pinned, &pipeline_a),
             "pin_pipeline should return the current pipeline"
@@ -1342,15 +1349,15 @@ mod tests {
     fn pipeline_returns_pinned_after_reload() {
         let registry = FilterRegistry::with_builtins();
         let pipeline_a = Arc::new(FilterPipeline::build(&mut [], &registry).unwrap());
-        let swap = arc_swap::ArcSwap::from(Arc::clone(&pipeline_a));
+        let (pipelines, handle) = web_handle(Arc::clone(&pipeline_a));
 
         let mut ctx = default_ctx();
-        ctx.pin_pipeline(&swap);
+        ctx.pin_pipeline(&handle);
 
         let pipeline_b = Arc::new(FilterPipeline::build(&mut [], &registry).unwrap());
-        swap.store(pipeline_b);
+        pipelines.swap("web", pipeline_b);
 
-        let later = ctx.pipeline(&swap);
+        let later = ctx.pipeline(&handle);
         assert!(
             Arc::ptr_eq(&later, &pipeline_a),
             "later hooks should still return pipeline A after reload"
@@ -1361,23 +1368,23 @@ mod tests {
     fn new_request_after_reload_pins_new_pipeline() {
         let registry = FilterRegistry::with_builtins();
         let pipeline_a = Arc::new(FilterPipeline::build(&mut [], &registry).unwrap());
-        let swap = arc_swap::ArcSwap::from(Arc::clone(&pipeline_a));
+        let (pipelines, handle) = web_handle(Arc::clone(&pipeline_a));
 
         let mut ctx_a = default_ctx();
-        ctx_a.pin_pipeline(&swap);
+        ctx_a.pin_pipeline(&handle);
 
         let pipeline_b = Arc::new(FilterPipeline::build(&mut [], &registry).unwrap());
-        swap.store(Arc::clone(&pipeline_b));
+        pipelines.swap("web", Arc::clone(&pipeline_b));
 
         let mut ctx_b = default_ctx();
-        ctx_b.pin_pipeline(&swap);
+        ctx_b.pin_pipeline(&handle);
 
         assert!(
-            Arc::ptr_eq(&ctx_a.pipeline(&swap), &pipeline_a),
+            Arc::ptr_eq(&ctx_a.pipeline(&handle), &pipeline_a),
             "request A should use old pipeline"
         );
         assert!(
-            Arc::ptr_eq(&ctx_b.pipeline(&swap), &pipeline_b),
+            Arc::ptr_eq(&ctx_b.pipeline(&handle), &pipeline_b),
             "request B should use new pipeline"
         );
     }
@@ -1387,12 +1394,12 @@ mod tests {
         let registry = FilterRegistry::with_builtins();
         let pipeline_a = Arc::new(FilterPipeline::build(&mut [], &registry).unwrap());
         let weak_a = Arc::downgrade(&pipeline_a);
-        let swap = arc_swap::ArcSwap::from(pipeline_a);
+        let (pipelines, handle) = web_handle(pipeline_a);
 
         let mut ctx = default_ctx();
-        ctx.pin_pipeline(&swap);
+        ctx.pin_pipeline(&handle);
 
-        swap.store(Arc::new(FilterPipeline::build(&mut [], &registry).unwrap()));
+        pipelines.swap("web", Arc::new(FilterPipeline::build(&mut [], &registry).unwrap()));
 
         assert!(weak_a.upgrade().is_some(), "old pipeline alive while ctx exists");
 
@@ -1405,15 +1412,15 @@ mod tests {
     fn pipeline_utility_returns_pinned_for_every_phase() {
         let registry = FilterRegistry::with_builtins();
         let pipeline_a = Arc::new(FilterPipeline::build(&mut [], &registry).unwrap());
-        let swap = arc_swap::ArcSwap::from(Arc::clone(&pipeline_a));
+        let (pipelines, handle) = web_handle(Arc::clone(&pipeline_a));
 
         let mut ctx = default_ctx();
-        ctx.pin_pipeline(&swap);
+        ctx.pin_pipeline(&handle);
 
-        swap.store(Arc::new(FilterPipeline::build(&mut [], &registry).unwrap()));
+        pipelines.swap("web", Arc::new(FilterPipeline::build(&mut [], &registry).unwrap()));
 
         for phase in ["request_body", "response", "response_body", "logging"] {
-            let p = ctx.pipeline(&swap);
+            let p = ctx.pipeline(&handle);
             assert!(
                 Arc::ptr_eq(&p, &pipeline_a),
                 "{phase}: should still return pinned pipeline A"
@@ -1425,14 +1432,14 @@ mod tests {
     fn pipeline_fallback_when_not_pinned() {
         let registry = FilterRegistry::with_builtins();
         let pipeline_a = Arc::new(FilterPipeline::build(&mut [], &registry).unwrap());
-        let swap = arc_swap::ArcSwap::from(Arc::clone(&pipeline_a));
+        let (_, handle) = web_handle(Arc::clone(&pipeline_a));
 
         let ctx = default_ctx();
 
-        let loaded = ctx.pipeline(&swap);
+        let loaded = ctx.pipeline(&handle);
         assert!(
             Arc::ptr_eq(&loaded, &pipeline_a),
-            "unpinned ctx should fall back to current ArcSwap value"
+            "unpinned ctx should fall back to the handle load"
         );
     }
 
@@ -1440,15 +1447,15 @@ mod tests {
     fn pin_pipeline_is_idempotent_after_reload() {
         let registry = FilterRegistry::with_builtins();
         let pipeline_a = Arc::new(FilterPipeline::build(&mut [], &registry).unwrap());
-        let swap = arc_swap::ArcSwap::from(Arc::clone(&pipeline_a));
+        let (pipelines, handle) = web_handle(Arc::clone(&pipeline_a));
 
         let mut ctx = default_ctx();
-        ctx.pin_pipeline(&swap);
+        ctx.pin_pipeline(&handle);
 
         let pipeline_b = Arc::new(FilterPipeline::build(&mut [], &registry).unwrap());
-        swap.store(pipeline_b);
+        pipelines.swap("web", pipeline_b);
 
-        let second_pin = ctx.pin_pipeline(&swap);
+        let second_pin = ctx.pin_pipeline(&handle);
         assert!(
             Arc::ptr_eq(&second_pin, &pipeline_a),
             "repeated pin_pipeline after reload should return the original pin"

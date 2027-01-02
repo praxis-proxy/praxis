@@ -56,11 +56,11 @@ pub use cert_watcher_shutdowns::CertWatcherShutdowns;
 
 /// Transport admission and timeout policy for server-scoped overload actions.
 mod overload;
-mod pipelines;
-pub use pipelines::ListenerPipelines;
-
 mod protocol;
 pub use protocol::Protocol;
+
+mod pipelines;
+pub use pipelines::{ListenerPipelineHandle, ListenerPipelines, ServingSnapshot};
 
 /// Process-wide connection limit.
 pub mod connections;

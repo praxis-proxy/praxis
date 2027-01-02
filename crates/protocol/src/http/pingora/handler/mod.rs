@@ -10,8 +10,8 @@
 //! hooks are always available so hot reload can add body filters and
 //! Pingora compression init remains one-shot.
 //!
-//! Each submodule implements one Pingora hook. The pipeline is held
-//! behind `Arc<ArcSwap<FilterPipeline>>` for lock-free hot reload.
+//! Each submodule implements one Pingora hook. The pipeline is read
+//! through `ListenerPipelineHandle` for lock-free hot reload.
 
 #[cfg(feature = "pingora")]
 use std::{sync::Arc, time::Duration};
@@ -249,6 +249,10 @@ impl HttpHandlerOptions {
     clippy::too_many_arguments,
     reason = "the listener, its pipeline and shutdown list, the shared lifecycle, and the options"
 )]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "kept by value for the embedding API; the wrapper only reads the current pipeline"
+)]
 pub fn load_http_handler_with_options(
     server: &mut Server,
     listener: &praxis_core::config::Listener,
@@ -257,6 +261,7 @@ pub fn load_http_handler_with_options(
     lifecycle: LifecycleHandle,
     options: &HttpHandlerOptions,
 ) -> Result<(), praxis_core::ProxyError> {
+    let pipeline = Arc::new(crate::ListenerPipelineHandle::from(pipeline.load_full()));
     let config = Arc::clone(&server.configuration);
     let service = build_http_proxy_service(
         &config,
@@ -274,7 +279,7 @@ pub fn load_http_handler_with_options(
 pub(super) fn register_http_handler(
     runtime: &mut PingoraServerRuntime,
     listener: &praxis_core::config::Listener,
-    pipeline: Arc<ArcSwap<FilterPipeline>>,
+    pipeline: Arc<crate::ListenerPipelineHandle>,
     cert_watcher_shutdowns: &mut Vec<tokio::sync::watch::Sender<bool>>,
     (overload, options): (Arc<praxis_core::overload::Signal>, &HttpHandlerOptions),
 ) -> Result<(), praxis_core::ProxyError> {
@@ -301,7 +306,7 @@ type OverloadProxyService =
 fn build_http_proxy_service(
     config: &Arc<pingora_core::server::configuration::ServerConf>,
     listener: &praxis_core::config::Listener,
-    pipeline: Arc<ArcSwap<FilterPipeline>>,
+    pipeline: Arc<crate::ListenerPipelineHandle>,
     cert_watcher_shutdowns: &mut Vec<tokio::sync::watch::Sender<bool>>,
     (lifecycle, overload, options): (LifecycleHandle, Arc<praxis_core::overload::Signal>, &HttpHandlerOptions),
 ) -> Result<OverloadProxyService, praxis_core::ProxyError> {
@@ -423,7 +428,7 @@ mod tests {
 
         let pipeline = FilterPipeline::build(&mut [], &praxis_filter::FilterRegistry::with_builtins()).unwrap();
         let handler = PingoraHttpHandler::new(
-            Arc::new(ArcSwap::from_pointee(pipeline)),
+            Arc::new(crate::ListenerPipelineHandle::from_pointee(pipeline)),
             None,
             None,
             None,
@@ -441,7 +446,7 @@ mod tests {
 
         let pipeline = FilterPipeline::build(&mut [], &praxis_filter::FilterRegistry::with_builtins()).unwrap();
         let handler = PingoraHttpHandler::new(
-            Arc::new(ArcSwap::from_pointee(pipeline)),
+            Arc::new(crate::ListenerPipelineHandle::from_pointee(pipeline)),
             None,
             None,
             None,
@@ -1818,7 +1823,7 @@ mod tests {
     fn handler_for_retry_tests() -> PingoraHttpHandler {
         let pipeline = FilterPipeline::build(&mut [], &praxis_filter::FilterRegistry::with_builtins()).unwrap();
         PingoraHttpHandler::new(
-            Arc::new(ArcSwap::from_pointee(pipeline)),
+            Arc::new(crate::ListenerPipelineHandle::from_pointee(pipeline)),
             None,
             None,
             None,

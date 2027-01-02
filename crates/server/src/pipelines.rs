@@ -433,7 +433,11 @@ pub(crate) fn resolve_prepared_pipelines_with_composition(
 ///
 /// [`FilterPipeline`]: praxis_filter::FilterPipeline
 /// [`ServerComposition`]: crate::ServerComposition
-#[expect(clippy::too_many_arguments, reason = "pipeline wiring passes multiple registries")]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "pipeline wiring passes multiple registries"
+)]
 pub(crate) fn resolve_pipelines_with_composition(
     config: &Config,
     registry: &FilterRegistry,
@@ -475,7 +479,14 @@ pub(crate) fn resolve_pipelines_with_composition(
         .iter()
         .map(|listener| (listener.name.clone(), (listener.protocol, listener.http1_only)))
         .collect();
-    Ok(ListenerPipelines::with_bound_protocols(pipelines, protocols))
+    // Generation one carries the configured metadata so `GET /api/pipelines`
+    // can describe every bound listener before the first reload; usage stays
+    // empty until the service registry (S4-2) starts computing it.
+    Ok(ListenerPipelines::with_serving_state(
+        pipelines,
+        protocols,
+        praxis_protocol::http::health::listener_meta_from_config(config),
+    ))
 }
 
 /// Unique mutable access to a freshly built prepared pipeline.
