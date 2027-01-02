@@ -62,10 +62,22 @@ pub mod cluster_grpc;
 mod cluster_ref;
 mod condition;
 mod context;
+mod context_build;
 #[cfg(feature = "chain-binding")]
 mod credentials;
 mod error_response;
 mod extensions;
+/// Filter factory closures and the protocol-tagged [`FilterFactory`] enum.
+///
+/// [`FilterFactory`]: crate::FilterFactory
+#[cfg_attr(
+    all(not(test), not(feature = "bandwidth")),
+    expect(
+        dead_code,
+        reason = "`FilterFactory::create` stays the construction seam for `Dual` protocol selection; without \
+                  `bandwidth` the unified context path wraps only its inner closures"
+    )
+)]
 mod factory;
 mod filter;
 mod filtered_subrequest;
@@ -188,6 +200,12 @@ pub use condition::{should_execute, should_execute_response, should_execute_resp
 pub use context::{
     HttpFilterContext, PendingHeaderResult, Request, Response, StreamTermination, StreamTerminationCause,
     SubRequestResponseMode, TrustedHeaderMutation,
+};
+#[cfg(feature = "udp-proxy")]
+pub use context_build::UdpContextFilterFactory;
+pub use context_build::{
+    ContextFilterFactory, ErasedRef, HttpContextFilterFactory, PipelineBuildContext, PipelineBuildState,
+    PreparedPipeline, ServerBuildContext, ServiceBuildView, TcpContextFilterFactory,
 };
 #[cfg(feature = "chain-binding")]
 pub use credentials::{DeferredCredential, PendingCredentials};

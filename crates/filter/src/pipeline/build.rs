@@ -3,21 +3,29 @@
 
 //! Pipeline construction and ordering diagnostics.
 //!
-//! Provides [`FilterPipeline::build`] and [`FilterPipeline::build_with_chains`],
+//! Provides [`FilterPipeline::build`] and [`FilterPipeline::build_with_chains`]
+//! (and its service-aware counterpart [`FilterPipeline::prepare_with_context`]),
 //! which instantiate filters from [`FilterEntry`] slices via the
-//! [`FilterRegistry`], compute [`BodyCapabilities`], and run ordering
+//! [`FilterRegistry`] through the unified
+//! [`PipelineBuildContext`],
+//! compute [`BodyCapabilities`], and run ordering
 //! validation checks. Branch-aware builds delegate to
-//! [`build_branch::resolve_chain_filters_in`] for recursive resolution.
+//! [`build_branch::resolve_chain_filters_with_stack`] for recursive resolution.
 //!
 //! [`FilterEntry`]: praxis_core::config::FilterEntry
 //! [`FilterRegistry`]: crate::registry::FilterRegistry
 //! [`BodyCapabilities`]: crate::body::BodyCapabilities
-//! [`build_branch::resolve_chain_filters_in`]: super::build_branch::resolve_chain_filters_in
+//! [`build_branch::resolve_chain_filters_with_stack`]: super::build_branch::resolve_chain_filters_with_stack
 
-use std::{collections::HashMap, mem, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeSet, HashMap, HashSet},
+    mem,
+    sync::Arc,
+};
 
 use praxis_core::{
-    config::{FilterEntry, InsecureOptions, SkipPipelineChecks},
+    config::{Cluster, FilterEntry, InsecureOptions, SkipPipelineChecks, count_build_branches},
     id::IdGenerator,
     time::SystemTimeSource,
 };
@@ -33,11 +41,20 @@ use super::{
     },
     filter::PipelineFilter,
 };
-use crate::{FilterError, any_filter::AnyFilter, registry::FilterRegistry};
+use crate::{
+    FilterError,
+    any_filter::AnyFilter,
+    context_build::{ErasedRef, PipelineBuildContext, PreparedPipeline, ServiceBuildView},
+    registry::FilterRegistry,
+};
 
 // -----------------------------------------------------------------------------
 // FilterPipeline Factory
 // -----------------------------------------------------------------------------
+
+/// One listener resolve: the built pipeline plus the service-reference
+/// ledger its filters recorded (crate-internal).
+type ResolvedWithLedger = Result<(FilterPipeline, Vec<ErasedRef>, BTreeSet<String>), FilterError>;
 
 impl FilterPipeline {
     /// Build a pipeline by instantiating each filter entry via the registry.
@@ -103,29 +120,94 @@ impl FilterPipeline {
     /// whole-config validation and so cannot be filled there. It may be an
     /// empty slice when the configuration declares no top-level clusters.
     ///
+    /// Builds through the unified [`PipelineBuildContext`] like
+    /// [`prepare_with_context`], discarding the service-reference ledger: no
+    /// validated `services:` section is supplied, so `ctx.reference` calls
+    /// fail with `UnknownService` here.
+    ///
     /// # Errors
     ///
     /// Returns [`FilterError`] if any filter fails to instantiate
     /// or any branch chain reference is unresolvable.
     ///
     /// [`build`]: FilterPipeline::build
+    /// [`prepare_with_context`]: FilterPipeline::prepare_with_context
     pub fn build_with_chains(
         entries: &mut [FilterEntry],
         registry: &FilterRegistry,
         chains: &HashMap<&str, &[FilterEntry]>,
         insecure_options: &InsecureOptions,
-        top_level_clusters: &[praxis_core::config::Cluster],
+        top_level_clusters: &[Cluster],
     ) -> Result<Self, FilterError> {
-        let stack = crate::binding::ResolutionStack::new();
-        let filters = super::build_branch::resolve_chain_filters_in(
+        let (pipeline, _refs, _usage) = Self::resolve_with_chains(
             entries,
             registry,
             chains,
-            0,
             insecure_options,
             top_level_clusters,
-            &stack,
+            "",
+            ServiceBuildView::empty(),
         )?;
+        Ok(pipeline)
+    }
+
+    /// Resolve a listener pipeline through the unified build context,
+    /// returning the pipeline plus the service-reference ledger its filters
+    /// recorded.
+    ///
+    /// One [`PipelineBuildContext`] (and its shared budgets, cycle stack,
+    /// and service ledger) spans the whole build tree: top-level entries,
+    /// branch sub-chains, IRR step pipelines, and chain-binding outbound
+    /// callouts.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors build_with_chains plus the listener name and service view"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "assembles every shared build resource once per listener"
+    )]
+    fn resolve_with_chains(
+        entries: &mut [FilterEntry],
+        registry: &FilterRegistry,
+        chains: &HashMap<&str, &[FilterEntry]>,
+        insecure_options: &InsecureOptions,
+        top_level_clusters: &[Cluster],
+        listener: &str,
+        services: ServiceBuildView<'_>,
+    ) -> ResolvedWithLedger {
+        let stack = crate::binding::ResolutionStack::new();
+        let instance_budget = Cell::new(0);
+        // Seed the shared branch budget with the configuration-wide branch count —
+        // this pipeline's own entries plus every named chain — so bound outbound
+        // chains are counted on top of the whole configuration rather than each
+        // starting from zero. A named outbound chain the listener never references
+        // still materializes when bound and is already counted config-wide by
+        // `validate_branch_chains`, so seeding config-wide (not listener-scoped)
+        // keeps the named pool and the later-accumulated inline pool from each
+        // sitting under the ceiling while exceeding it together. `Named` refs resolve
+        // to chains counted here, so they are not counted again when bound.
+        let known: HashSet<&str> = chains.keys().copied().collect();
+        let chain_slices: Vec<&[FilterEntry]> = chains.values().copied().collect();
+        let branch_budget = Cell::new(count_build_branches(entries, &chain_slices, &known));
+        let service_refs = RefCell::new(Vec::new());
+        let usage = RefCell::new(BTreeSet::new());
+        let clusters = praxis_core::config::ClusterDeclarations::new(top_level_clusters);
+        let ctx = PipelineBuildContext::new(
+            registry,
+            services,
+            chains,
+            listener,
+            insecure_options,
+            &clusters,
+            &stack,
+            &instance_budget,
+            &branch_budget,
+            &service_refs,
+            &usage,
+        );
+        let mut next_filter_id: usize = 0;
+        let filters = super::build_branch::resolve_chain_filters_with_stack(entries, &ctx, 0, &mut next_filter_id)?;
         #[cfg_attr(
             not(all(feature = "chain-binding", feature = "slow-start")),
             expect(unused_mut, reason = "only bound clusters are attached after construction")
@@ -135,7 +217,60 @@ impl FilterPipeline {
         {
             pipeline.bound_clusters = stack.into_clusters();
         }
-        Ok(pipeline)
+        Ok((pipeline, service_refs.into_inner(), usage.into_inner()))
+    }
+
+    /// Build a listener pipeline together with its service activation
+    /// ledger, through the unified [`PipelineBuildContext`].
+    ///
+    /// Like [`build_with_chains`], but the build carries the listener's name
+    /// and a [`ServiceBuildView`] over the validated `services:` section, so
+    /// filters registered via
+    /// [`register_with_context`](crate::FilterRegistry::register_with_context)
+    /// can resolve `ctx.reference::<T>(name)` — at the top level, inside
+    /// branch chains, IRR steps, or `bind_chain` outbound callouts — with
+    /// every recorded reference landing on the returned
+    /// [`PreparedPipeline`]. The composition layer provisions the `usage`
+    /// closure and binds the activated instances into `refs` after this
+    /// build; until then the filters'
+    /// [`ServiceRef`](crate::service::ServiceRef)s report
+    /// [`ServiceNotActive`](crate::service::ServiceNotActive).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError`] if any filter fails to instantiate, any
+    /// branch chain reference is unresolvable, or a filter's service
+    /// reference names an undeclared or mistyped service.
+    ///
+    /// [`build_with_chains`]: FilterPipeline::build_with_chains
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors build_with_chains plus the listener name and service view"
+    )]
+    pub fn prepare_with_context(
+        entries: &mut [FilterEntry],
+        registry: &FilterRegistry,
+        chains: &HashMap<&str, &[FilterEntry]>,
+        insecure_options: &InsecureOptions,
+        top_level_clusters: &[Cluster],
+        listener: &str,
+        services: ServiceBuildView<'_>,
+    ) -> Result<PreparedPipeline, FilterError> {
+        let (pipeline, refs, usage) = Self::resolve_with_chains(
+            entries,
+            registry,
+            chains,
+            insecure_options,
+            top_level_clusters,
+            listener,
+            services,
+        )?;
+        Ok(PreparedPipeline {
+            listener: listener.to_owned(),
+            pipeline: Arc::new(pipeline),
+            refs,
+            usage,
+        })
     }
 
     /// Compile route ownership once before a resolved pipeline can serve traffic.
